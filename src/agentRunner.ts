@@ -1,5 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import { getRun, updateRun, createLog, getLogs, addCollectedItem, updateLogApproval, getSetting, setSetting, getProjectMemory, upsertProjectMemory, addSubTask, updateSubTask, getSubTasks } from './db/sqlite';
+import { getRun, getRuns, updateRun, createLog, getLogs, addCollectedItem, updateLogApproval, getSetting, setSetting, getProjectMemory, upsertProjectMemory, addSubTask, updateSubTask, getSubTasks, db } from './db/sqlite';
 import { CollectedItem, AgentRun, AgentLog, SubTask } from './types';
 import { executeMcpCall, mcpToolsList } from './mcpserver';
 import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
@@ -379,7 +379,6 @@ export function compactHistoryForRun(runId: string, keepLast: number = CONTEXT_F
 
   // Remove old logs from DB (they were already summarized in the cache)
   try {
-    const { db } = require('./db/sqlite');
     db.prepare('DELETE FROM logs WHERE runId = ? AND timestamp < ?').run(runId, cutoffTs);
   } catch (e: any) {
     console.warn(`[compactHistoryForRun] Failed to delete old logs: ${e?.message}`);
@@ -472,7 +471,6 @@ Respond with a concise paragraph (max 300 chars). Do NOT include timestamps or l
       const cutoffTs = oldLogs[oldLogs.length - 1]?.timestamp;
       if (cutoffTs) {
         try {
-          const { db } = require('./db/sqlite');
           db.prepare('DELETE FROM logs WHERE runId = ? AND timestamp <= ?').run(runId, cutoffTs);
         } catch (e: any) {
           console.warn(`[llmSummarizeContext] Failed to delete old logs: ${e?.message}`);
@@ -1544,7 +1542,6 @@ process.on('exit', () => { shutdownPool(); });
 // their in-memory state (connections, child processes, monitoring).
 // This function cleans up stale runs and optionally resumes them.
 export function recoverAfterRestart(): void {
-  const { getRuns } = require('./db/sqlite');
   let allRuns: AgentRun[] = [];
   try {
     allRuns = getRuns();
@@ -1573,7 +1570,6 @@ export function recoverAfterRestart(): void {
     unregisterMonitoredRun(run.id);
 
     // 4. Mark run as interrupted (not failed, so user can resume)
-    const { updateRun, createLog } = require('./db/sqlite');
     updateRun({ id: run.id, status: 'interrupted' });
     createLog({
       id: Math.random().toString(36).substring(2, 9),

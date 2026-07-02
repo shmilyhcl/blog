@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { AgentRun, AgentLog, CronSchedule, CollectedItem, SubTask } from '../types';
 import path from 'path';
 
-let db: any;
+export let db: any;
 
 export function initDb() {
   if (db) return db;
