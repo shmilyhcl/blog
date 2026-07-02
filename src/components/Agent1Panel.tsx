@@ -32,6 +32,8 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   // "Continue an existing run" controls — appear when a (non-running) run is selected from history
   const [supplementText, setSupplementText] = useState('');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showConfirmModal, setShowConfirmModal] = useState(false);
+  const [requirements, setRequirements] = useState<any>(null);
   // Editable parameter snapshot used by the settings modal + supplement launch
   const [contCfg, setContCfg] = useState<{
     maxChats: number;
@@ -159,6 +161,22 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
       setShowScrollBottom(false);
     }
   };
+
+  // Parse requirements from planDoc when awaiting confirmation
+  useEffect(() => {
+    if (activeRun?.status === 'awaiting_requirements_confirm' && activeRun.planDoc) {
+      try {
+        const req = JSON.parse(activeRun.planDoc);
+        setRequirements(req);
+        setShowConfirmModal(true);
+      } catch {
+        setRequirements(null);
+      }
+    } else {
+      setRequirements(null);
+      setShowConfirmModal(false);
+    }
+  }, [activeRun?.status, activeRun?.planDoc, activeRun?.id]);
 
   const scrollToBottom = () => {
     consoleEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -797,6 +815,45 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
                   </pre>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Requirements Confirmation Modal */}
+          {showConfirmModal && requirements && activeRun && (
+            <div className="bg-white rounded-xl border-2 border-purple-300 overflow-hidden shadow-lg">
+              <div className="bg-gradient-to-r from-purple-50 to-purple-100/50 px-5 py-3 border-b border-purple-200">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-display font-black uppercase text-purple-800 flex items-center gap-2">📋 需求分析报告</h3>
+                  <span className={`px-2 py-0.5 rounded-md text-xs font-mono font-bold ${(requirements.certaintyScore || 0) >= 75 ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700 animate-soft-pulse'}`}>
+                    {(requirements.certaintyScore || 0) >= 75 ? '✅' : '⚠️'} {requirements.certaintyScore || 0}/100
+                  </span>
+                </div>
+              </div>
+              <div className="p-5 space-y-4 max-h-[500px] overflow-y-auto custom-scrollbar">
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="bg-slate-50 border border-slate-200 p-2">
+                    <div className="text-slate-500 font-bold uppercase tracking-wider text-[10px]">项目类型</div>
+                    <div className="text-slate-800 font-bold mt-0.5">{requirements.projectType || 'general'}</div>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 p-2">
+                    <div className="text-slate-500 font-bold uppercase tracking-wider text-[10px]">摘要</div>
+                    <div className="text-slate-800 mt-0.5">{requirements.summary || '-'}</div>
+                  </div>
+                </div>
+                {requirements.features?.length > 0 && <div><div className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-1">功能点</div><div className="space-y-1">{requirements.features.map((f: string, i: number) => <div key={i} className="text-xs text-slate-700 flex items-start gap-2"><span className="text-emerald-500 mt-0.5 flex-shrink-0">●</span><span>{f}</span></div>)}</div></div>}
+                {requirements.ambiguities?.length > 0 && <div className="bg-amber-50 border border-amber-200 p-3"><div className="text-xs font-bold text-amber-700 uppercase tracking-wider mb-1">⚠️ 不明确的点</div><div className="space-y-1">{requirements.ambiguities.map((a: string, i: number) => <div key={i} className="text-xs text-amber-800 flex items-start gap-2"><span className="text-amber-500 mt-0.5 flex-shrink-0">!</span><span>{a}</span></div>)}</div></div>}
+                {requirements.assumptions?.length > 0 && <div className="bg-blue-50 border border-blue-200 p-3"><div className="text-xs font-bold text-blue-700 uppercase tracking-wider mb-1">📌 AI 假设</div><div className="space-y-1">{requirements.assumptions.map((a: string, i: number) => <div key={i} className="text-xs text-blue-800 flex items-start gap-2"><span className="text-blue-500 mt-0.5 flex-shrink-0">●</span><span>{a}</span></div>)}</div></div>}
+                {requirements.risks?.length > 0 && <div className="bg-rose-50 border border-rose-200 p-3"><div className="text-xs font-bold text-rose-700 uppercase tracking-wider mb-1">🚨 潜在风险</div><div className="space-y-1">{requirements.risks.map((r: string, i: number) => <div key={i} className="text-xs text-rose-800 flex items-start gap-2"><span className="text-rose-500 mt-0.5 flex-shrink-0">!</span><span>{r}</span></div>)}</div></div>}
+                {requirements.techStack && <div className="bg-slate-50 border border-slate-200 p-3"><div className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-1">建议技术栈</div><div className="text-xs text-slate-800 font-mono">{requirements.techStack}</div></div>}
+                {requirements.deliverables?.length > 0 && <div><div className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-1">预期交付物</div><div className="space-y-1">{requirements.deliverables.map((d: string, i: number) => <div key={i} className="text-xs text-slate-700 flex items-start gap-2"><span className="text-indigo-500 mt-0.5 flex-shrink-0">📄</span><span>{d}</span></div>)}</div></div>}
+              </div>
+              <div className="bg-slate-50 border-t border-slate-200 px-5 py-3 flex items-center justify-between gap-3">
+                <p className="text-[10px] text-slate-500">{(requirements.certaintyScore || 0) >= 75 ? '确定性较高，确认后将直接进入架构设计阶段。' : '确定性较低，确认后 Claude 将基于当前理解继续开发。'}</p>
+                <div className="flex gap-2 flex-shrink-0">
+                  <button onClick={() => setShowConfirmModal(false)} className="px-3 py-1.5 text-xs font-bold border-2 border-slate-300 bg-white hover:bg-slate-100 text-slate-600 rounded-md cursor-pointer transition-all">取消</button>
+                  <button onClick={async () => { try { await fetch(`/api/agent/runs/${activeRun.id}/requirements-confirm`, { method: 'POST' }); setShowConfirmModal(false); const res = await fetch('/api/agent/runs'); const data = await res.json(); const devRuns = ((data?.runs) || []).filter((run: AgentRun) => run.agentType === 'claude-developer'); setRunsHistory(devRuns); const running = devRuns.find((run: AgentRun) => run.status === 'running' || run.status === 'awaiting_requirements_confirm'); if (running) { setActiveRun(running); fetchLogs(running.id); } } catch (err) { console.error('Failed', err); } }} className="px-3 py-1.5 text-xs font-bold bg-purple-600 hover:bg-purple-700 text-white rounded-md cursor-pointer transition-all flex items-center gap-1.5"><CheckCircle className="w-3.5 h-3.5" />确认并继续</button>
+                </div>
+              </div>
             </div>
           )}
 
