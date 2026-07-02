@@ -2588,6 +2588,13 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
       }
     }
 
+    // Inject confirmed requirements into Claude's prompt (set during resume)
+    const reqBlock = (run as any)._requirementsBlock;
+    if (reqBlock) {
+      promptForClaude = `${reqBlock}\n\n---\n\n${promptForClaude}`;
+      delete (run as any)._requirementsBlock;
+    }
+
     // Log the AGENT→Claude prompt verbatim
     logHere(runId, 'agent_to_claude', `📤 发送给 Claude:\n${promptForClaude}`);
 
@@ -2622,19 +2629,22 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
     }
 
     // Resume from requirements confirmation
-    if (run.currentChats === 1 && (run as any).status === 'awaiting_requirements_confirm') {
-      // Parse requirements from planDoc
+    if ((run as any).status === 'awaiting_requirements_confirm') {
+      // Parse requirements from planDoc and inject into Claude's prompt
       try {
         const req = JSON.parse(run.planDoc || '{}') as RequirementsAnalysis;
         if (req.summary) {
-          // Inject a confirmation message into the prompt
-          promptForClaude = `用户需求已确认以下需求分析：\n\n${formatRequirements(req)}\n\n请根据以上确认的需求，继续执行后续的架构设计和编码实现。`;
-          logHere(runId, 'system', `📋 需求已确认，继续进入设计阶段。`);
+          // Inject confirmed requirements as a system directive for Claude
+          const reqBlock = `\n\n【已确认的需求 — 必须遵守】\n项目类型：${req.projectType}\n核心功能：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n预期交付：${req.deliverables.join('、')}\n${req.ambiguities?.length > 0 ? '\n注意：以下不明确的点尚未得到用户确认，请自行合理假设：' + req.ambiguities.join('、') : ''}\n${req.assumptions?.length > 0 ? '\n以下假设已被确认：' + req.assumptions.join('、') : ''}`;
+          // Store to be appended to promptForClaude after first-round processing
+          (run as any)._requirementsBlock = reqBlock;
+          logHere(runId, 'system', `📋 需求已确认，将注入到 Claude prompt 中。`);
         }
       } catch {
         logHere(runId, 'system', `📋 需求确认恢复（无法读取历史需求分析，继续执行）`);
       }
-      updateRun({ id: runId, status: 'running' });
+      // Increment currentChats to skip the first-round block on resume (avoid re-running preauth + requirements)
+      updateRun({ id: runId, status: 'running', currentChats: run.currentChats + 1 });
     }
 
     // Resume from design review
