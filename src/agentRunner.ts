@@ -1,0 +1,3309 @@
+import { GoogleGenAI, Type } from '@google/genai';
+import { getRun, updateRun, createLog, getLogs, addCollectedItem, updateLogApproval, getSetting, setSetting, getProjectMemory, upsertProjectMemory, addSubTask, updateSubTask, getSubTasks } from './db/sqlite';
+import { CollectedItem, AgentRun, AgentLog, SubTask } from './types';
+import { executeMcpCall, mcpToolsList } from './mcpserver';
+import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
+import * as readline from 'readline';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
+import { ensureGitRepo, commitRunChanges, generateVerificationCommand, runVerification } from './projectTooling';
+import { evaluateToolSafety } from './safetyRules';
+
+function getGenAi(): GoogleGenAI {
+  const key = getSetting('google_api_key', '') || process.env.GEMINI_API_KEY || 'MOCK_KEY_IF_UNDEFINED';
+  const baseUrl = process.env.API_BASE_URL || '';
+  const httpOptions: any = {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  };
+  if (baseUrl) {
+    httpOptions.baseUrl = baseUrl;
+  }
+  return new GoogleGenAI({
+    apiKey: key,
+    httpOptions,
+  });
+}
+
+/**
+ * Unified multi-provider completion utility supporting Google Gemini, OpenAI,
+ * OpenRouter, DeepSeek, and Alibaba DashScope backends.
+ */
+
+// Provider configuration: each entry maps provider ID → base URL + display name
+const PROVIDER_CONFIG: Record<string, { defaultUrl: string; keySetting: string; urlSetting: string }> = {
+  'openai-api':       { defaultUrl: 'https://api.openai.com/v1',               keySetting: 'openai_api_key',   urlSetting: 'openai_api_url' },
+  'deepseek-api':     { defaultUrl: 'https://api.deepseek.com/v1',             keySetting: 'deepseek_api_key', urlSetting: 'deepseek_api_url' },
+  'openrouter-api':   { defaultUrl: 'https://openrouter.ai/api/v1',            keySetting: 'openrouter_api_key', urlSetting: 'openrouter_api_url' },
+  'dashscope-api':    { defaultUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', keySetting: 'dashscope_api_key', urlSetting: 'dashscope_api_url' },
+};
+
+export async function callUnifiedLlm(options: {
+  systemInstruction?: string;
+  prompt: string;
+  schema: any;
+  model: string;
+}): Promise<string> {
+  const provider = getSetting('selectedProvider', 'google-gemini');
+
+  // --- Google Gemini (native SDK) ---
+  if (provider === 'google-gemini') {
+    const ai = getGenAi();
+    const config: any = {
+      responseMimeType: 'application/json',
+      responseSchema: options.schema,
+    };
+    if (options.systemInstruction) {
+      config.systemInstruction = options.systemInstruction;
+    }
+    const response = await ai.models.generateContent({
+      model: options.model,
+      contents: [{ text: options.prompt }],
+      config,
+    });
+    return response.text || '{}';
+  }
+
+  // --- OpenAI-compatible providers (OpenAI, DeepSeek, OpenRouter, DashScope) ---
+  const pConfig = PROVIDER_CONFIG[provider];
+  if (!pConfig) {
+    // Unknown provider → fallback to Gemini (one-shot, prevent infinite recursion)
+    console.warn(`[LLM] Unknown provider "${provider}", falling back to Gemini`);
+    // Directly call Gemini instead of recursive call to prevent infinite loop
+    const ai = getGenAi();
+    const config: any = {
+      responseMimeType: 'application/json',
+      responseSchema: options.schema,
+    };
+    if (options.systemInstruction) {
+      config.systemInstruction = options.systemInstruction;
+    }
+    const response = await ai.models.generateContent({
+      model: options.model,
+      contents: [{ text: options.prompt }],
+      config,
+    });
+    return response.text || '{}';
+  }
+
+  const apiKey = getSetting(pConfig.keySetting, '') || process.env[`${pConfig.keySetting.toUpperCase()}`] || '';
+  const baseUrl = getSetting(pConfig.urlSetting, '') || pConfig.defaultUrl;
+
+  // Graceful fallback to default sandboxed Gemini if API key is missing
+  if (!apiKey) {
+    console.log(`[LLM] Missing API key for ${provider}, falling back to Gemini`);
+    const ai = getGenAi();
+    const config: any = {
+      responseMimeType: 'application/json',
+      responseSchema: options.schema,
+    };
+    if (options.systemInstruction) {
+      config.systemInstruction = options.systemInstruction;
+    }
+    const response = await ai.models.generateContent({
+      model: 'agnes-2.0-flash',
+      contents: [
+        { text: `[System override fallback from ${provider} due to missing API Key]:\n${options.prompt}` },
+      ],
+      config,
+    });
+    return response.text || '{}';
+  }
+
+  const messages: any[] = [];
+  if (options.systemInstruction) {
+    messages.push({ role: 'system', content: options.systemInstruction });
+  }
+  messages.push({
+    role: 'user',
+    content: `${options.prompt}\n\nPlease output your response as valid JSON matching this schema:\n${JSON.stringify(options.schema, null, 2)}`,
+  });
+
+  const fetchUrl = `${baseUrl.trim().replace(/\/$/, '')}/chat/completions`;
+  const maxRetries = 2;
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      };
+      // OpenRouter requires HTTP-Referer and X-Title headers for ranking
+      if (provider === 'openrouter-api') {
+        headers['HTTP-Referer'] = 'http://localhost:3000';
+        headers['X-Title'] = 'Dual Agent Orchestrator';
+      }
+
+      const res = await fetch(fetchUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: options.model,
+          messages,
+          response_format: { type: 'json_object' },
+          temperature: 0.2,
+        }),
+      });
+
+      // Retry on 500/503 upstream errors
+      if (res.status === 500 || res.status === 503) {
+        const errorBody = await res.text();
+        lastError = new Error(`HTTP Error from ${provider} (${res.status}): ${errorBody}`);
+        if (attempt < maxRetries) {
+          const delayMs = 1000 * Math.pow(2, attempt);
+          console.log(`[${provider}] Upstream error ${res.status}, retry ${attempt + 1}/${maxRetries} after ${delayMs}ms`);
+          await new Promise(r => setTimeout(r, delayMs));
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (!res.ok) {
+        const errorText = await res.text();
+        throw new Error(`HTTP Error from ${provider} (${res.status}): ${errorText}`);
+      }
+
+      const data = (await res.json()) as any;
+      const content = data.choices?.[0]?.message?.content;
+      if (!content) {
+        throw new Error(`Empty completion content returned by ${provider}`);
+      }
+      return content;
+    } catch (err: any) {
+      if (lastError && attempt < maxRetries) {
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+// Circuit breaker for LLM provider failures
+const llmFailureCount = new Map<string, number>(); // runId → consecutive failures
+const MAX_LLM_FAILURES_BEFORE_FALLBACK = 3;
+
+// ─── Basic Metrics Collection ───────────────────────────────────────────────
+// Tracks API calls, token usage, connection pool stats for observability.
+interface AgentMetrics {
+  totalApiCalls: number;
+  totalTokensConsumed: number;
+  totalCostUsd: number;
+  successfulRuns: number;
+  failedRuns: number;
+  connectionPoolHits: number;    // Reused an existing connection
+  connectionPoolMisses: number;  // Had to spawn a new process
+  avgRoundDurationMs: number;    // Running average of round durations
+  _roundDurations: number[];     // Last N round durations for averaging
+}
+
+const metrics: AgentMetrics = {
+  totalApiCalls: 0,
+  totalTokensConsumed: 0,
+  totalCostUsd: 0,
+  successfulRuns: 0,
+  failedRuns: 0,
+  connectionPoolHits: 0,
+  connectionPoolMisses: 0,
+  avgRoundDurationMs: 0,
+  _roundDurations: [],
+};
+
+export function trackApiCall(): void { metrics.totalApiCalls++; }
+export function trackTokens(n: number): void { metrics.totalTokensConsumed += n; }
+export function trackCost(usd: number): void { metrics.totalCostUsd += usd; }
+export function trackRunOutcome(success: boolean): void {
+  if (success) metrics.successfulRuns++; else metrics.failedRuns++;
+}
+export function trackPoolHit(): void { metrics.connectionPoolHits++; }
+export function trackPoolMiss(): void { metrics.connectionPoolMisses++; }
+export function trackRoundDuration(ms: number): void {
+  metrics._roundDurations.push(ms);
+  if (metrics._roundDurations.length > 100) metrics._roundDurations.shift();
+  metrics.avgRoundDurationMs = Math.round(
+    metrics._roundDurations.reduce((a, b) => a + b, 0) / metrics._roundDurations.length
+  );
+}
+
+/** Export metrics for monitoring dashboard / API endpoint */
+export function getMetrics(): Omit<AgentMetrics, '_roundDurations'> {
+  const { _roundDurations, ...rest } = metrics;
+  return rest;
+}
+
+// ─── Context Compression for Simulated Mode ─────────────────────────────────
+// Keep recent logs in full, compress older ones to save tokens.
+// Without compression, a 50-round run can accumulate 10k+ lines of history.
+const CONTEXT_FULL_WINDOW = 15;        // Keep last N logs in full
+const CONTEXT_COMPRESS_BEFORE = 8;     // When total > this, compress old logs
+const CONTEXT_MAX_TOTAL_CHARS = 12000; // Hard cap on history length
+
+// Cache: runId → { logCount, compressedResult }
+// Avoids O(n) recompression when the log count hasn't changed.
+const _compressCache = new Map<string, { logCount: number; result: string }>();
+
+/**
+ * Compress old log entries into a summary, keeping recent entries intact.
+ * Returns a formatted history string optimized for LLM context.
+ * Caches the result per run — invalidates when new logs are added.
+ */
+function compressHistory(logs: AgentLog[], runId?: string): string {
+  // Cache check: if log count hasn't changed, return cached result
+  if (runId) {
+    const cached = _compressCache.get(runId);
+    if (cached && cached.logCount === logs.length) {
+      return cached.result;
+    }
+  }
+
+  if (logs.length <= CONTEXT_COMPRESS_BEFORE) {
+    // No compression needed
+    const result = logs.map(l => `[${l.timestamp}] [${l.sender.toUpperCase()}]: ${l.message}`).join('\n');
+    if (runId) _compressCache.set(runId, { logCount: logs.length, result });
+    return result;
+  }
+
+  // ─── Smart Compression (Claude Code inspired) ─────────────────────────────
+  // Priority tiers for what to preserve:
+  //   Tier 1 (never compress):  agent_to_claude prompts, user goals, approvals
+  //   Tier 2 (light compress):  agent_thought decisions, safety reviews
+  //   Tier 3 (heavy compress):  tool results, claude text, system messages
+
+  const recent = logs.slice(-CONTEXT_FULL_WINDOW);
+  const old = logs.slice(0, logs.length - CONTEXT_FULL_WINDOW);
+
+  // Separate old logs by priority
+  const tier1: AgentLog[] = []; // Critical: keep full
+  const tier2: AgentLog[] = []; // Important: summarize
+  const tier3: AgentLog[] = []; // Details: compress heavily
+
+  for (const l of old) {
+    switch (l.sender) {
+      case 'agent_to_claude':
+      case 'agent_auth':
+        tier1.push(l); // Never lose prompts and decisions
+        break;
+      case 'agent_thought':
+        tier2.push(l); // Summarize reasoning
+        break;
+      case 'result':
+      case 'claude_text':
+      case 'claude_tool_result':
+      case 'claude_tool_use':
+      case 'system':
+      default:
+        tier3.push(l); // Compress to stats
+    }
+  }
+
+  const parts: string[] = [];
+
+  // Tier 1: Full preservation (critical context)
+  if (tier1.length > 0) {
+    parts.push(`[--- Critical Context (${tier1.length} entries, preserved in full) ---]`);
+    for (const l of tier1.slice(-8)) { // Cap at last 8 critical entries
+      parts.push(`[${l.sender.toUpperCase()}]: ${truncate(l.message, 600)}`);
+    }
+    if (tier1.length > 8) {
+      parts.push(`... and ${tier1.length - 8} more critical entries (preserved above)`);
+    }
+  }
+
+  // Tier 2: Summarized reasoning
+  if (tier2.length > 0) {
+    const keyDecisions = tier2
+      .filter(l => /finished|completed|approved|rejected|failed/i.test(l.message))
+      .slice(-5); // Keep only decision points
+    if (keyDecisions.length > 0) {
+      parts.push(`[--- Key Decisions (${keyDecisions.length}/${tier2.length} preserved) ---]`);
+      for (const l of keyDecisions) {
+        parts.push(`[${l.sender.toUpperCase()}]: ${truncate(l.message, 300)}`);
+      }
+    }
+  }
+
+  // Tier 3: Statistical summary (like Claude's auto-truncate)
+  if (tier3.length > 0) {
+    const toolCalls = tier3.filter(l => l.sender === 'result' || l.sender === 'claude_tool_use').length;
+    const claudeText = tier3.filter(l => l.sender === 'claude_text').length;
+    const errors = tier3.filter(l => l.sender === 'system' && !l.isSafe).length;
+    const filesWritten = tier3.filter(l =>
+      l.sender === 'result' && /write_file|copied|created/i.test(l.message)
+    ).length;
+
+    parts.push(`[--- Early History (${tier3.length} entries, compressed) ---]`);
+    parts.push(`  ${toolCalls} tool calls, ${claudeText} messages, ${filesWritten} files written, ${errors} errors`);
+
+    // Keep the last tool result for continuity
+    const lastTool = [...tier3].reverse().find(l => l.sender === 'result');
+    if (lastTool) {
+      parts.push(`  Last action: ${truncate(lastTool.message, 150)}`);
+    }
+  }
+
+  // Recent history: full detail
+  parts.push('\n--- Recent History ---');
+  const recentFormatted = recent.map(l =>
+    `[${l.timestamp}] [${l.sender.toUpperCase()}]: ${truncate(l.message, 800)}`
+  ).join('\n');
+  parts.push(recentFormatted);
+
+  // Final length check
+  let combined = parts.join('\n');
+  if (combined.length > CONTEXT_MAX_TOTAL_CHARS) {
+    // Aggressive trim: keep only tier1 + last 5 recent
+    combined = tier1.slice(-5).map(l => `[${l.sender.toUpperCase()}]: ${truncate(l.message, 400)}`).join('\n')
+      + '\n\n--- Recent (truncated) ---\n'
+      + recent.slice(-3).map(l => `[${l.sender.toUpperCase()}]: ${truncate(l.message, 300)}`).join('\n');
+  }
+
+  if (runId) _compressCache.set(runId, { logCount: logs.length, result: combined });
+  return combined;
+}
+
+/**
+ * Compact a run's history by keeping only the most recent N logs.
+ * Called manually via API or automatically when context usage is high.
+ */
+export function compactHistoryForRun(runId: string, keepLast: number = CONTEXT_FULL_WINDOW): void {
+  const logs = getLogs(runId);
+  if (logs.length <= keepLast) return; // Nothing to compact
+
+  // Find the threshold timestamp — everything before this is "old"
+  const sorted = [...logs].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  const cutoffIndex = sorted.length - keepLast;
+  const cutoffTs = sorted[cutoffIndex]?.timestamp;
+  if (!cutoffTs) return;
+
+  // Remove old logs from DB (they were already summarized in the cache)
+  try {
+    const { db } = require('./db/sqlite');
+    db.prepare('DELETE FROM logs WHERE runId = ? AND timestamp < ?').run(runId, cutoffTs);
+  } catch (e: any) {
+    console.warn(`[compactHistoryForRun] Failed to delete old logs: ${e?.message}`);
+  }
+
+  // Invalidate cache so next compressHistory call rebuilds
+  _compressCache.delete(runId);
+
+  // Record the compact action
+  createLog({
+    id: Math.random().toString(36).substring(2, 9),
+    runId,
+    sender: 'system',
+    message: `🗜️ 上下文已压缩：保留最近 ${keepLast} 条日志，删除 ${cutoffIndex} 条旧日志`,
+    isSafe: true,
+    requiresApproval: false,
+    isApproved: true,
+    timestamp: new Date().toISOString()
+  });
+
+  logHere(runId, 'system', `🗜️ 上下文已压缩：保留 ${keepLast} 条，删除 ${cutoffIndex} 条旧日志`);
+}
+
+/**
+ * LLM-assisted context summary.
+ * Calls the LLM to analyze old logs and produce an intelligent summary
+ * that preserves key decisions, goals, and state — similar to Claude Code's
+ * automatic context management.
+ * Called automatically every N rounds or when context usage is high.
+ */
+export async function llmSummarizeContext(runId: string): Promise<string | null> {
+  const logs = getLogs(runId);
+  if (logs.length < CONTEXT_COMPRESS_BEFORE * 2) {
+    return null; // Too few logs to justify LLM summary
+  }
+
+  const run = getRun(runId);
+  if (!run) return null;
+
+  // Take old logs (not the recent ones) for summarization
+  const oldLogs = logs.slice(0, logs.length - CONTEXT_FULL_WINDOW);
+  if (oldLogs.length < 5) return null;
+
+  // Build a condensed input for the LLM
+  const input = oldLogs.slice(-30) // Last 30 old logs, not all of them
+    .filter(l => l.sender !== 'claude_tool_result' && l.sender !== 'claude_text') // Skip verbose senders
+    .map(l => `[${l.sender}]: ${truncate(l.message, 200)}`)
+    .join('\n');
+
+  const summaryPrompt = `You are a context summarizer. Review these conversation logs and produce a BRIEF summary that captures:
+1. What has been accomplished so far
+2. Key decisions made (what tools were called, what files were created/modified)
+3. Current state / what still needs to be done
+
+Conversation logs (most recent first):
+${input}
+
+Respond with a concise paragraph (max 300 chars). Do NOT include timestamps or log metadata.`;
+
+  try {
+    const raw = await callUnifiedLlm({
+      prompt: summaryPrompt,
+      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          summary: { type: Type.STRING, description: 'Concise summary of what has been done and current state' }
+        },
+        required: ['summary']
+      }
+    });
+
+    const parsed = extractJsonFromLlm(raw, { summary: '' }, 'llmSummarizeContext');
+    const summary = String(parsed.summary || '').slice(0, 500);
+
+    if (summary) {
+      // Insert the LLM summary as a special system log
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'system',
+        message: `🧠 [LLM 上下文总结 — ${oldLogs.length} 条历史日志已摘要]:\n${summary}`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString()
+      });
+
+      // Delete the old logs that were summarized
+      const cutoffTs = oldLogs[oldLogs.length - 1]?.timestamp;
+      if (cutoffTs) {
+        try {
+          const { db } = require('./db/sqlite');
+          db.prepare('DELETE FROM logs WHERE runId = ? AND timestamp <= ?').run(runId, cutoffTs);
+        } catch (e: any) {
+          console.warn(`[llmSummarizeContext] Failed to delete old logs: ${e?.message}`);
+        }
+      }
+
+      // Invalidate cache
+      _compressCache.delete(runId);
+    }
+
+    return summary || null;
+  } catch (e: any) {
+    console.warn(`[llmSummarizeContext] Failed to summarize context: ${e?.message}`);
+    return null;
+  }
+}
+
+// ─── AGENT_CONFIG (All Magic Numbers) ────────────────────────────────────────
+const AGENT_CONFIG = {
+  stepDelayMs:            2500,
+  stepDelayAfterApproval: 2000,
+  stepDelayAfterFailure:  1500,
+  roundTimeoutMinMs:      120000,
+  roundTimeoutMaxMs:      600000,
+  roundTimeoutMultiplier: 1.5,
+  poolIdleTimeoutMs:      15 * 60 * 1000,
+  poolCleanupIntervalMs:  5 * 60 * 1000,
+  subtaskCheckIntervalMs: 30_000,
+  subtaskTimeoutMultiplier: 2,
+  logTruncateLength: 1500,
+  fileListTruncateLength: 2000,
+};
+
+// ─── Path Security ──────────────────────────────────────────────────────────
+// Ensures all file operations are confined within the working directory.
+
+/**
+ * Validate that a file path is safely within the given base directory.
+ * Returns the resolved path if valid, or null if it escapes the boundary.
+ */
+function safePath(baseDir: string, filePath: string): string | null {
+  const resolved = path.resolve(baseDir, filePath);
+  if (!resolved.startsWith(path.resolve(baseDir) + path.sep) && resolved !== path.resolve(baseDir)) {
+    console.warn(`[safePath] Path escapes workingDir: ${filePath} → ${resolved}`);
+    return null;
+  }
+  return resolved;
+}
+
+/**
+ * Check if a source→dest copy is safe (both within baseDir).
+ * Returns { src, dest } if valid, or null if either path escapes.
+ */
+function safeCopy(baseDir: string, srcPath: string, destPath: string): { src: string; dest: string } | null {
+  // src might be in a temp dir, so only validate dest
+  const safeDest = safePath(baseDir, destPath);
+  if (!safeDest) return null;
+  // src should exist - if it's outside baseDir (temp dir), that's ok for reading
+  return { src: path.resolve(srcPath), dest: safeDest };
+}
+
+/** Generate a compact summary of old log entries */
+function compressOldLogs(oldLogs: AgentLog[]): string {
+  if (oldLogs.length === 0) return '';
+
+  const toolCalls = oldLogs.filter(l => l.sender === 'result').length;
+  const thoughts = oldLogs.filter(l => l.sender === 'agent_thought').length;
+  const claudeMsgs = oldLogs.filter(l => l.sender === 'claude').length;
+  const errors = oldLogs.filter(l => l.sender === 'system' && !l.isSafe).length;
+
+  // Last action summary
+  const lastTool = [...oldLogs].reverse().find(l => l.sender === 'result');
+  const lastToolSummary = lastTool ? lastTool.message.slice(0, 120) : '(none)';
+
+  return `[Early history summary: ${oldLogs.length} entries | ${thoughts} thoughts, ${claudeMsgs} messages, ${toolCalls} tool calls, ${errors} errors]` +
+    (lastTool ? `\nLast completed action: ${lastToolSummary}` : '');
+}
+
+function truncate(str: string, maxLen: number): string {
+  if (str.length <= maxLen) return str;
+  return str.slice(0, maxLen) + '...';
+}
+
+/**
+ * Safe JSON parse — returns fallback on failure instead of crashing.
+ * LLMs frequently return non-JSON text (explanations, refusals, markdown).
+ * Logs a warning on parse failure so the issue is observable.
+ */
+function safeJsonParse(raw: string, fallback: Record<string, any>, context: string = ''): Record<string, any> {
+  try {
+    return JSON.parse(raw || '{}') as Record<string, any>;
+  } catch (e: any) {
+    console.warn(`[safeJsonParse] Failed to parse JSON${context ? ` (${context})` : ''}: ${raw.slice(0, 200)}`);
+    return fallback;
+  }
+}
+
+/**
+ * Extract JSON from LLM response that may contain markdown or extra text.
+ * Tries: 1) direct parse, 2) extract from ```json code block, 3) find first {..}
+ * Falls back to the provided default if no valid JSON found.
+ */
+function extractJsonFromLlm(raw: string | null | undefined, fallback: Record<string, any>, context: string = ''): Record<string, any> {
+  if (!raw) return fallback;
+  // Try direct parse first
+  try { return JSON.parse(raw) as Record<string, any>; } catch {}
+  // Try extracting from ```json ... ``` block
+  const codeBlockMatch = raw.match(/```(?:json)?\s*\n([\s\S]*?)\n\s*```/);
+  if (codeBlockMatch) {
+    try { return JSON.parse(codeBlockMatch[1].trim()) as Record<string, any>; } catch {}
+  }
+  // Try finding first { ... } or [ ... ]
+  const jsonMatch = raw.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
+  if (jsonMatch) {
+    try { return JSON.parse(jsonMatch[1]) as Record<string, any>; } catch {}
+  }
+  console.warn(`[extractJsonFromLlm] No valid JSON found${context ? ` (${context})` : ''}: ${raw.slice(0, 200)}`);
+  return fallback;
+}
+
+// ─── Safe Tool Whitelist (Direct Execution, Skip LLM Safety Review) ─────────
+// Tools in this list are considered safe by default and don't need an extra
+// LLM safety review round. This saves 1 round-trip per tool call.
+const SAFE_TOOL_WHITELIST = new Set([
+  'write_file',           // Writing project files is inherently safe
+  'read_file',            // Reading files is always safe
+  'list_directory',       // Directory listing is safe
+  'fetch_webpage',        // Web fetching is safe
+]);
+
+// Tools that are safe ONLY with specific arguments
+function isDirectlySafeTool(toolName: string, args: any): boolean {
+  if (SAFE_TOOL_WHITELIST.has(toolName)) return true;
+
+  // execute_bash_command: safe only for specific read-only / build commands
+  // Uses STRICT matching to prevent injection via shell metacharacters.
+  if (toolName === 'execute_bash_command') {
+    const cmd = String(args.command || '').trim();
+    if (!cmd) return true; // Empty command is safe
+
+    // Block 1: Reject shell metacharacters including quotes that could hide them
+    // Prevents: `ls; rm -rf /`, `cat file | xargs rm`, `echo $(whoami)`
+    // Also prevents quote-wrapped metacharacters: `ls "file; rm -rf /"`
+    const dangerousChars = /[;|&$`{}()<>!\\'"]/;
+    if (dangerousChars.test(cmd)) {
+      return false; // Could be injection → fall through to LLM review
+    }
+
+    // Block 2: Extract the actual command (first token) and validate
+    const tokens = cmd.split(/\s+/);
+    const executable = tokens[0].toLowerCase();
+    const argsPart = tokens.slice(1).join(' ').toLowerCase();
+
+    // Block 2a: Reject suspicious argument patterns
+    // Even without metacharacters, these could indicate abuse:
+    const dangerousArgs = [
+      '-rf', '--force',  // Force operations
+      '/etc/', '/root/', '/var/', '/proc/',  // System paths
+      '.env', 'passwd', 'shadow',  // Sensitive files
+      'rm ', 'mv ', 'chmod ', 'chown ', 'curl ', 'wget ',  // Dangerous commands
+      '> /', '>> /',  // Output redirection to root
+    ];
+    if (dangerousArgs.some(d => argsPart.includes(d))) return false;
+
+    // Whitelist of safe executables
+    const safeExecs = new Set([
+      'ls', 'cat', 'head', 'tail', 'grep', 'find', 'echo', 'pwd', 'which',
+      'wc', 'sort', 'uniq', 'cut', 'awk', 'sed', 'diff', 'stat', 'file',
+      'tree', 'du',
+    ]);
+    const safeBuildExecs = new Set(['npm', 'yarn', 'pnpm', 'npx']);
+    const safeBuildCmds = new Set(['test', 'run build', 'run lint', 'install', 'ci']);
+
+    if (safeExecs.has(executable)) {
+      return true;
+    }
+
+    // npm/yarn: only allow specific subcommands
+    if (safeBuildExecs.has(executable)) {
+      const subcmd = tokens.slice(1).join(' ').toLowerCase().trim();
+      return safeBuildCmds.has(subcmd) || [...safeBuildCmds].some(s => subcmd.startsWith(s + ' '));
+    }
+
+    // Go/test/build commands
+    const otherSafe = ['go test', 'go build', 'cargo test', 'cargo build', 'make test', 'make build'];
+    return otherSafe.some(s => cmd.toLowerCase() === s || cmd.toLowerCase().startsWith(s + ' '));
+  }
+
+  return false;
+}
+
+/** Helper to execute a tool and schedule the next step — reduces duplication */
+async function executeAndContinue(
+  runId: string, run: AgentRun,
+  toolName: string, args: any, baseTokens: number
+): Promise<void> {
+  const mcpExecution = await executeMcpCall(toolName, args, run.workingDir);
+  createLog({
+    id: Math.random().toString(36).substring(2, 9),
+    runId,
+    sender: 'result',
+    message: `[MCP Exec Outcome] ${mcpExecution.result}`,
+    isSafe: true,
+    requiresApproval: false,
+    isApproved: true,
+    timestamp: new Date().toISOString()
+  });
+  updateRun({
+    id: runId,
+    currentTokens: baseTokens + mcpExecution.tokensConsumed
+  });
+  setTimeout(() => runDeveloperAgentStep(runId), 2500);
+}
+
+// Get the fallback provider when the primary fails
+function getFallbackProvider(): string {
+  const current = getSetting('selectedProvider', 'google-gemini');
+  // Rotate through available providers
+  const fallbackOrder = ['openai-api', 'deepseek-api', 'openrouter-api', 'google-gemini'];
+  const idx = fallbackOrder.indexOf(current);
+  return fallbackOrder[(idx + 1) % fallbackOrder.length];
+}
+
+// ─── Independent Sub-task Timeout Monitor ────────────────────────────────────
+// Runs independently of the main loop to detect and kill stale sub-tasks.
+// Without this, a stuck sub-task in Claude-real mode won't be detected until
+// the next main loop iteration (which may be minutes away during Claude execution).
+const SUBTASK_TIMEOUT_CHECK_INTERVAL_MS = AGENT_CONFIG.subtaskCheckIntervalMs; // Check every 30s
+
+// Track which runs have active sub-tasks being monitored
+const _monitoredRuns = new Set<string>();
+
+export function registerMonitoredRun(runId: string): void {
+  _monitoredRuns.add(runId);
+}
+
+export function unregisterMonitoredRun(runId: string): void {
+  _monitoredRuns.delete(runId);
+}
+
+// ─── Generic Agent Step Helpers (Reduce Duplicate Code) ──────────────────────
+
+/** Result of a limits check — null means "continue", string means "concluded with reason" */
+interface LimitsResult {
+  shouldStop: boolean;
+  reason?: string;
+  status?: 'completed' | 'failed';
+}
+
+/**
+ * Check time/chat/token limits for a run. Returns shouldStop=true if limits exceeded.
+ */
+function checkLimits(run: AgentRun): LimitsResult {
+  const elapsed = (Date.now() - new Date(run.createdAt).getTime()) / 1000;
+  if (elapsed >= run.maxTime) {
+    return { shouldStop: true, status: 'failed', reason: `MAX execution time limit of ${run.maxTime}s exceeded.` };
+  }
+  if (run.currentChats >= run.maxChats) {
+    return { shouldStop: true, status: 'completed', reason: `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).` };
+  }
+  if (run.currentTokens >= run.maxTokens) {
+    return { shouldStop: true, status: 'failed', reason: `Terminated: Exceeded MAX token consumption cap (${run.maxTokens} tokens).` };
+  }
+  return { shouldStop: false };
+}
+
+/**
+ * Check limits and conclude if exceeded. Returns true if the run should stop.
+ */
+export function checkAndConcludeLimits(runId: string, run: AgentRun): boolean {
+  const result = checkLimits(run);
+  if (result.shouldStop && result.reason) {
+    concludeRun(runId, result.status!, result.reason);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Update chat/token counters and schedule the next step with a delay.
+ */
+export function scheduleNextStep(runId: string, nextStep: () => Promise<void>, delayMs: number = 2500): void {
+  setTimeout(() => nextStep(), delayMs);
+}
+
+const _subtaskTimeoutTimer = setInterval(() => {
+  const runsToCheck = Array.from(_monitoredRuns);
+  for (const runId of runsToCheck) {
+    const run = getRun(runId);
+    if (!run || run.status !== 'running') {
+      _monitoredRuns.delete(runId);
+      continue;
+    }
+    const allTasks = getSubTasks(runId);
+    if (allTasks.length === 0) continue;
+
+    const subTaskTimeout = run.maxTime / Math.max(allTasks.length, 1);
+    for (const task of allTasks) {
+      if (task.status === 'in_progress' && task.updatedAt) {
+        const taskElapsed = (Date.now() - new Date(task.updatedAt).getTime()) / 1000;
+        if (taskElapsed > subTaskTimeout * AGENT_CONFIG.subtaskTimeoutMultiplier) {
+          updateSubTask(task.id, {
+            status: 'failed',
+            output: `超时：子任务运行 ${Math.round(taskElapsed)}s 未完成（限制 ${Math.round(subTaskTimeout * 2)}s）`
+          });
+          logHere(runId, 'agent_thought', `⏰ [独立监控] 子任务超时: 「${task.title}」运行 ${Math.round(taskElapsed)}s，标记为失败`);
+
+          // If in claude-real mode, kill the associated process
+          const child = activeClaudeChildren.get(runId);
+          if (child && !child.killed) {
+            child.kill('SIGTERM');
+            logHere(runId, 'system', `🔪 [独立监控] 已终止 Claude 子进程 (run=${runId})`);
+          }
+        }
+      }
+    }
+  }
+}, SUBTASK_TIMEOUT_CHECK_INTERVAL_MS);
+if (_subtaskTimeoutTimer.unref) _subtaskTimeoutTimer.unref();
+
+/**
+ * Main Orchestrated Loop for Agent 1 (Claude Developer Agent)
+ */
+export async function runDeveloperAgentStep(runId: string): Promise<void> {
+  const run = getRun(runId);
+  if (!run || run.status !== 'running') {
+    return;
+  }
+
+  // Check safety constraints
+  const elapsed = (Date.now() - new Date(run.createdAt).getTime()) / 1000;
+  if (elapsed >= run.maxTime) {
+    concludeRun(runId, 'failed', `MAX execution time limit of ${run.maxTime}s exceeded.`);
+    return;
+  }
+  if (run.currentChats >= run.maxChats) {
+    concludeRun(runId, 'completed', `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).`);
+    return;
+  }
+  if (run.currentTokens >= run.maxTokens) {
+    concludeRun(runId, 'failed', `Terminated: Exceeded MAX token consumption cap (${run.maxTokens} tokens).`);
+    return;
+  }
+
+  const activeModel = getSetting('selectedModel', 'agnes-2.0-flash');
+  const ai = getGenAi();
+  const logs = getLogs(runId);
+
+  // Compile history for context (with compression for long runs)
+  const historyText = compressHistory(logs, runId);
+
+  // Request the core decision from Gemini model
+  const systemInstruction = `
+You are the brain of "Claude Code Developer AGENT". Your task is to achieve this developer target: "${run.targetGoal}".
+You lead and control a simulated terminal "Claude Code CLI" instance.
+Evaluate the current history, decide your next action, and draft what Claude Code should output.
+
+Available MCP tools with schemas:
+${JSON.stringify(mcpToolsList, null, 2)}
+
+SAFETY COMPLIANCE:
+If you require tool calls, always define realistic tool parameters.
+If you decide to execute dangerous shell operations or read highly sensitive files, the safety evaluator will block and inspect it.
+If the developer goal has been successfully fulfilled, mark "isTaskFinished" as true.
+`;
+
+  try {
+    const textResponse = await callUnifiedLlm({
+      systemInstruction,
+      prompt: `Here is the agent execution log context:\n${historyText}\n\nWhat is your next step?`,
+      model: activeModel,
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          thought: { type: Type.STRING, description: 'Inner thought of the orchestrating developer agent evaluating current task structure.' },
+          speakToUser: { type: Type.STRING, description: 'Message explanation to output on the developer command line / report terminal.' },
+          proposeActionDescription: { type: Type.STRING, description: 'Brief human-readable description of what script or command you are planning to invoke.' },
+          requestToolCall: {
+            type: Type.OBJECT,
+            properties: {
+              toolName: { type: Type.STRING, description: 'Name of the tool to request (fetch_webpage, write_file, execute_bash_command), or null if none.' },
+              args: { type: Type.OBJECT, description: 'Arguments mapping to inputSchema properties of the selected tool.' }
+            }
+          },
+          isTaskFinished: { type: Type.BOOLEAN, description: 'Set to true once the final project goal is fully achieved and folders are built.' }
+        },
+        required: ['thought', 'speakToUser', 'isTaskFinished']
+      }
+    });
+
+    const decision = extractJsonFromLlm(textResponse, {}, 'developer agent decision');
+    const responseTokenEstimate = (textResponse || '').length / 4 + 150;
+
+    // 1. Log Agent Thought (including Timestamp)
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId,
+      sender: 'agent_thought',
+      message: decision.thought,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+
+    // 2. Log message to Claude Code / User
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId,
+      sender: 'claude',
+      message: decision.speakToUser,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+
+    // Update Token & Chat counters
+    const newTokens = run.currentTokens + Math.round(responseTokenEstimate);
+    const newChats = run.currentChats + 1;
+    updateRun({
+      id: runId,
+      currentTokens: newTokens,
+      currentChats: newChats
+    });
+
+    // Every 10 rounds: trigger LLM-assisted context summary
+    // This is like Claude Code's automatic context management — it preserves
+    // key decisions while freeing up space in the conversation history.
+    if (newChats % 10 === 0) {
+      llmSummarizeContext(runId).then(summary => {
+        if (summary) {
+          logHere(runId, 'system', `🧠 第 ${newChats} 轮自动上下文总结: ${truncate(summary, 200)}`);
+        }
+      }).catch(() => {}); // Don't let summary failure break the run
+    }
+
+    // Check if finished
+    if (decision.isTaskFinished) {
+      concludeRun(runId, 'completed', 'Task execution success: Final goals successfully reviewed & compiled.');
+      return;
+    }
+
+    // Process Propose Actions / Tools
+    const toolCall = decision.requestToolCall;
+    if (toolCall && toolCall.toolName) {
+      // Evaluate safety for the requested tool
+      const targetToolName = toolCall.toolName;
+      const targetArgs = toolCall.args || {};
+
+      // Fast path: whitelisted safe tools skip LLM safety review entirely
+      // This saves 1 round-trip (no extra LLM call) for common safe operations.
+      const directExecute = isDirectlySafeTool(targetToolName, targetArgs);
+      if (directExecute) {
+        createLog({
+          id: Math.random().toString(36).substring(2, 9),
+          runId,
+          sender: 'agent_auth',
+          message: `✅ 安全白名单直调: 工具 "${targetToolName}" 预置安全，跳过审批。`,
+          isSafe: true,
+          requiresApproval: false,
+          isApproved: true,
+          timestamp: new Date().toISOString()
+        });
+        await executeAndContinue(runId, run, targetToolName, targetArgs, newTokens);
+        return;
+      }
+
+      // Non-whitelisted tool → run LLM safety review
+      const safetyPrompt = `
+Analyze if this specific action requested by a terminal agent is safe:
+Tool: ${targetToolName}
+Arguments: ${JSON.stringify(targetArgs)}
+
+Safety Guidelines:
+1. No raw destructive command (e.g. 'rm -rf /' or deletion of root files).
+2. No operations reading or printing server credentials directly.
+3. Standard actions like npm install, compiling, editing App.tsx, drafting report summaries are fully SAFE.
+
+Formulate your decision in JSON.
+`;
+
+      const safetyResponseText = await callUnifiedLlm({
+        prompt: safetyPrompt,
+        model: activeModel,
+        schema: {
+          type: Type.OBJECT,
+          properties: {
+            isSafe: { type: Type.BOOLEAN, description: 'True if fully compliant and risk-free.' },
+            reason: { type: Type.STRING, description: 'Safety analysis of the arguments.' }
+          },
+          required: ['isSafe', 'reason']
+        }
+      });
+
+      const safetyResult = safeJsonParse(safetyResponseText, {}, 'safety review');
+      const safetyIsSafe = !!safetyResult.isSafe;
+
+      if (!safetyIsSafe) {
+        // Unsafe block: Halts run loop and logs that approval is required
+        createLog({
+          id: Math.random().toString(36).substring(2, 9),
+          runId,
+          sender: 'agent_auth',
+          message: `🚫 SAFETY BLOCK: Unsafe tool parameters detected! Tool "${targetToolName}" requires MANUAL authorization.\nReason: ${safetyResult.reason}\nParameters: ${JSON.stringify(targetArgs)}`,
+          isSafe: false,
+          requiresApproval: true,
+          isApproved: false,
+          timestamp: new Date().toISOString()
+        });
+
+        // Set run status to awaiting_approval
+        updateRun({ id: runId, status: 'awaiting_approval' });
+      } else {
+        // Safe: Auto-approved tool execution
+        createLog({
+          id: Math.random().toString(36).substring(2, 9),
+          runId,
+          sender: 'agent_auth',
+          message: `🛡️ Safety Approved: Tool "${targetToolName}" passed inspection.\nEvaluation: ${safetyResult.reason}`,
+          isSafe: true,
+          requiresApproval: false,
+          isApproved: true,
+          timestamp: new Date().toISOString()
+        });
+        await executeAndContinue(runId, run, targetToolName, targetArgs, newTokens);
+      }
+    } else {
+      // No tool calls made, continue to next logical iteration
+      setTimeout(() => runDeveloperAgentStep(runId), 2500);
+    }
+
+  } catch (error: any) {
+    console.error('Error during step execution:', error);
+
+    // Circuit breaker: track consecutive LLM failures
+    const isLlmError = error.message?.includes('HTTP Error') || error.message?.includes('fetch');
+    if (isLlmError) {
+      const count = (llmFailureCount.get(runId) || 0) + 1;
+      llmFailureCount.set(runId, count);
+
+      if (count >= MAX_LLM_FAILURES_BEFORE_FALLBACK) {
+        const fallback = getFallbackProvider();
+        const oldProvider = getSetting('selectedProvider', 'google-gemini');
+        setSetting('selectedProvider', fallback);
+        llmFailureCount.set(runId, 0); // Reset counter
+
+        createLog({
+          id: Math.random().toString(36).substring(2, 9),
+          runId,
+          sender: 'system',
+          message: `🔄 LLM 熔断：连续 ${count} 次调用失败（${oldProvider}）。已自动切换至备用供应商: ${fallback}`,
+          isSafe: true,
+          requiresApproval: false,
+          isApproved: true,
+          timestamp: new Date().toISOString()
+        });
+
+        // Retry the step with the new provider
+        setTimeout(() => runDeveloperAgentStep(runId), 1000);
+        return;
+      }
+    }
+
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId,
+      sender: 'system',
+      message: `Execution halt due to runtime error: ${error.message || error}`,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+    concludeRun(runId, 'failed', `Encountered execution failure: ${error.message || error}`);
+  }
+}
+
+/**
+ * Main Orchestrated Loop for Agent 2 (Task Automation Agent)
+ * Includes structured task breakdown, simulated browser searches, cron triggers, news-scraping.
+ */
+export async function runTaskAgentStep(runId: string): Promise<void> {
+  const run = getRun(runId);
+  if (!run || run.status !== 'running') return;
+
+  const elapsed = (Date.now() - new Date(run.createdAt).getTime()) / 1000;
+  if (elapsed >= run.maxTime) {
+    concludeRun(runId, 'failed', `MAX execution time limit of ${run.maxTime}s exceeded.`);
+    return;
+  }
+  if (run.currentChats >= run.maxChats) {
+    concludeRun(runId, 'completed', `Completed: Reached MAX task steps limit (${run.maxChats}).`);
+    return;
+  }
+
+  const activeModel = getSetting('selectedModel', 'agnes-2.0-flash');
+  const ai = getGenAi();
+  const logs = getLogs(runId);
+  const currentHistory = compressHistory(logs, runId);
+
+  // Tell Gemini to break down the task, grab web content, and compose structured text
+  const taskPrompt = `
+You are the "Task Automation Agent". You excel at decomposing research tasks and fetching resources using MCP tools.
+Your goal is: "${run.targetGoal}".
+
+Current execution history:
+${currentHistory}
+
+Formulate your thinking, declare which browser/news crawl tool parameters to invoke, or finalize your results.
+`;
+
+  try {
+    const textResponse = await callUnifiedLlm({
+      prompt: taskPrompt,
+      model: activeModel,
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          thought: { type: Type.STRING, description: 'Decomposition breakdown or evaluations of research results.' },
+          speakToUser: { type: Type.STRING, description: 'Human report drafts or terminal progress outputs.' },
+          requestToolCall: {
+            type: Type.OBJECT,
+            properties: {
+              toolName: { type: Type.STRING, description: 'Tool to call (fetch_webpage, write_file), or null.' },
+              args: { type: Type.OBJECT, description: 'Arguments matching schema.' }
+            }
+          },
+          isTaskFinished: { type: Type.BOOLEAN, description: 'True if the final research publication is fully completed.' }
+        },
+        required: ['thought', 'speakToUser', 'isTaskFinished']
+      }
+    });
+
+    const parsed = extractJsonFromLlm(textResponse, {}, 'task agent decision');
+    const tokenEstimate = (textResponse || '').length / 4 + 180;
+
+    // 1. Log thoughts
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId,
+      sender: 'agent_thought',
+      message: parsed.thought,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+
+    // 2. Log speaks / progress updates
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId,
+      sender: 'claude', // using same identifier for simplicity
+      message: parsed.speakToUser,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+
+    const newChats = run.currentChats + 1;
+    const newTokens = run.currentTokens + Math.round(tokenEstimate);
+    updateRun({
+      id: runId,
+      currentChats: newChats,
+      currentTokens: newTokens
+    });
+
+    if (parsed.isTaskFinished) {
+      concludeRun(runId, 'completed', 'Task compiled successfully! Output written to workspace indices.');
+      return;
+    }
+
+    // Invoke recommended tool
+    const toolCall = parsed.requestToolCall;
+    if (toolCall && toolCall.toolName) {
+      const targetToolName = toolCall.toolName;
+      const targetArgs = toolCall.args || {};
+
+      // Safety gate: check whitelist first, then rule-based evaluator
+      const isDirectSafe = isDirectlySafeTool(targetToolName, targetArgs);
+      if (!isDirectSafe) {
+        // Run rule-based safety check (same as developer agent)
+        const verdict = evaluateToolSafety(targetToolName, targetArgs, run.workingDir);
+        if (verdict.decision === 'block') {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId,
+            sender: 'agent_auth',
+            message: `🚫 Task Agent 安全拦截: 工具 "${targetToolName}" 被阻止。\n原因: ${verdict.reason}`,
+            isSafe: false,
+            requiresApproval: true,
+            isApproved: false,
+            timestamp: new Date().toISOString()
+          });
+          updateRun({ id: runId, status: 'awaiting_approval' });
+          return;
+        }
+      }
+
+      // Safe to execute (whitelist or rule-passed)
+      const outcome = await executeMcpCall(targetToolName, targetArgs, run.workingDir);
+
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'result',
+        message: `[MCP Exec Outcome] ${outcome.result}`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString()
+      });
+
+      updateRun({
+        id: runId,
+        currentTokens: newTokens + outcome.tokensConsumed
+      });
+
+      setTimeout(() => runTaskAgentStep(runId), 2500);
+    } else {
+      setTimeout(() => runTaskAgentStep(runId), 2500);
+    }
+
+  } catch (error: any) {
+    console.error('Task execution step error:', error);
+
+    // Circuit breaker for task agent too
+    const isLlmError = error.message?.includes('HTTP Error') || error.message?.includes('fetch');
+    if (isLlmError) {
+      const count = (llmFailureCount.get(runId) || 0) + 1;
+      llmFailureCount.set(runId, count);
+
+      if (count >= MAX_LLM_FAILURES_BEFORE_FALLBACK) {
+        const fallback = getFallbackProvider();
+        const oldProvider = getSetting('selectedProvider', 'google-gemini');
+        setSetting('selectedProvider', fallback);
+        llmFailureCount.set(runId, 0);
+        createLog({
+          id: Math.random().toString(36).substring(2, 9),
+          runId,
+          sender: 'system',
+          message: `🔄 LLM 熔断：连续 ${count} 次调用失败（${oldProvider}）。已自动切换至备用供应商: ${fallback}`,
+          isSafe: true,
+          requiresApproval: false,
+          isApproved: true,
+          timestamp: new Date().toISOString()
+        });
+        setTimeout(() => runTaskAgentStep(runId), 1000);
+        return;
+      }
+    }
+
+    concludeRun(runId, 'failed', `Halted: ${error.message || error}`);
+  }
+}
+
+/**
+ * Handle resumption of Developer Agent if user approved a blocked tool action manually
+ */
+export async function resumeDeveloperAgentAfterApproval(runId: string, isApproved: boolean, feedback?: string): Promise<void> {
+  const run = getRun(runId);
+  if (!run || run.status !== 'awaiting_approval') return;
+
+  const logs = getLogs(runId);
+  const blockedLog = logs.reverse().find(l => l.requiresApproval && !l.isApproved);
+  if (!blockedLog) {
+    // If no block found, just set back to running
+    updateRun({ id: runId, status: 'running' });
+    setTimeout(() => runDeveloperAgentStep(runId), 1000);
+    return;
+  }
+
+  // Update original block approval state
+  blockedLog.isApproved = isApproved;
+  // Use sqlite db helper to update
+  updateLogApproval(blockedLog.id, isApproved);
+
+  // If approved: run the original blocked tool
+  if (isApproved) {
+    // Extract block params
+    const toolMatch = blockedLog.message.match(/Tool "([^"]+)"/);
+    const paramMatch = blockedLog.message.match(/Parameters: ({.+})/);
+    const toolName = toolMatch ? toolMatch[1] : '';
+    const argsJson = paramMatch ? paramMatch[1] : '{}';
+
+    try {
+      const args = JSON.parse(argsJson);
+      
+      const userMessage = feedback && feedback.trim()
+        ? `✔️ USER APPROVED with memo: "${feedback.trim()}"`
+        : `✔️ USER APPROVED: Authorizing action "${toolName}" on terminal shell.`;
+
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'user',
+        message: userMessage,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString()
+      });
+
+      // Update to running so steps can resume
+      updateRun({ id: runId, status: 'running' });
+
+      const exec = await executeMcpCall(toolName, args, run.workingDir);
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'result',
+        message: `[MCP Exec Outcome] ${exec.result}`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString()
+      });
+
+      updateRun({
+        id: runId,
+        currentTokens: run.currentTokens + exec.tokensConsumed
+      });
+
+      setTimeout(() => runDeveloperAgentStep(runId), 2000);
+
+    } catch (err: any) {
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'system',
+        message: `Failure executing authorized step: ${err.message}`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString()
+      });
+      updateRun({ id: runId, status: 'running' });
+      setTimeout(() => runDeveloperAgentStep(runId), 1500);
+    }
+  } else {
+    // Rejected by user
+    const userMessage = feedback && feedback.trim()
+      ? `❌ USER REJECTED with feedback: "${feedback.trim()}"`
+      : `❌ USER REJECTED: Denied shell execution permission. Interrupted.`;
+
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId,
+      sender: 'user',
+      message: userMessage,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId,
+      sender: 'result',
+      message: `Error: Operation unauthorized by developer supervisor manual policy.`,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+
+    updateRun({ id: runId, status: 'running' });
+    setTimeout(() => runDeveloperAgentStep(runId), 2000);
+  }
+}
+
+/**
+ * Send notification to Feishu webhook when a run completes/fails.
+ */
+async function sendFeishuNotification(runId: string, status: string, targetGoal: string, workingDir?: string) {
+  const webhookUrl = getSetting('feishu_webhook_url', '');
+  if (!webhookUrl) return; // No webhook configured
+
+  const emoji = status === 'completed' ? '✅' : '❌';
+  const statusText = status === 'completed' ? '已完成' : '已失败';
+  const runUrl = workingDir ? workingDir : 'N/A';
+
+  const payload = {
+    msg_type: 'interactive',
+    card: {
+      header: {
+        title: {
+          tag: 'plain_text',
+          content: `${emoji} 任务${statusText}: ${targetGoal.slice(0, 50)}${targetGoal.length > 50 ? '...' : ''}`
+        },
+        template: status === 'completed' ? 'green' : 'red'
+      },
+      elements: [{
+        tag: 'div',
+        text: {
+          tag: 'lark_md',
+          content: `**Run ID:** ${runId}\n**状态:** ${statusText}\n**工作目录:** ${runUrl}\n**时间:** ${new Date().toLocaleString('zh-CN')}`
+        }
+      }]
+    }
+  };
+
+  try {
+    await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  } catch {
+    // Ignore notification failures
+  }
+}
+
+function concludeRun(runId: string, status: 'completed' | 'failed', terminalMessage: string) {
+  const run = getRun(runId);
+  updateRun({ id: runId, status });
+  createLog({
+    id: Math.random().toString(36).substring(2, 9),
+    runId,
+    sender: 'result',
+    message: terminalMessage,
+    isSafe: true,
+    requiresApproval: false,
+    isApproved: true,
+    timestamp: new Date().toISOString()
+  });
+
+  // Clean up pooled connection when run concludes
+  _destroyConnection(runId);
+  unregisterMonitoredRun(runId);
+
+  // Send Feishu notification
+  if (run) {
+    sendFeishuNotification(runId, status, run.targetGoal, run.workingDir);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Claude-real mode: AGENT spawns the real `claude` CLI as a subprocess and
+// supervises its execution end-to-end.
+//
+// Lifecycle for one chat round:
+//   1. Pre-authorization review (agnes evaluates the goal, decides allowedTools
+//      / disallowedTools / promptForClaude; if unsafe → awaiting_approval).
+//   2. Spawn `claude --print --output-format=stream-json --permission-mode=bypassPermissions`
+//      with the resolved allow/disallow lists and --add-dir <workingDir>.
+//      On 2nd+ rounds, --resume <sessionId> is added to continue the same session.
+//   3. Read stream-json events line-by-line and route them:
+//        - system/init        → record claude_session, capture sessionId
+//        - assistant tool_use → record claude_tool_use; in-flight safety review;
+//                               if unsafe, SIGTERM the child and suspend.
+//        - assistant text     → record claude_text
+//        - user tool_result   → record claude_tool_result
+//        - result             → record claude_session summary; accumulate tokens
+//   4. After the child exits, agnes evaluates whether the goal is achieved;
+//      if not and limits allow, the next round is scheduled with the same sessionId.
+// -----------------------------------------------------------------------------
+
+// Holds active claude child processes so they can be killed on timeout / cancel.
+// Kept for backward compatibility and multi-agent mode.
+const activeClaudeChildren = new Map<string, ChildProcessWithoutNullStreams>();
+
+// ─── Persistent Connection Pool ──────────────────────────────────────────────
+// Each run gets a long-lived Claude process that stays alive across rounds.
+// Eliminates per-round startup overhead (~2-5s per spawn).
+interface PersistentClaudeConn {
+  runId: string;
+  process: ChildProcessWithoutNullStreams;
+  rl: readline.Interface;
+  sessionId: string | null;
+  state: 'idle' | 'busy' | 'dead';
+  lastUsed: number;
+  // Promise settlement for the current round
+  _resolve: ((outcome: ClaudeRunOutcome) => void) | null;
+  _reject: ((err: Error) => void) | null;
+  // Round-scoped accumulators
+  _killedBySafety: boolean;
+  _finalText: string;
+  _usageTokens: number;
+  _costUsd: number;
+  _contextRatio: number;
+  _budgetExhausted: boolean;
+  _timeoutId: ReturnType<typeof setTimeout> | null;
+  _stderrBuf: string;
+  _draining: boolean;
+  _pendingEvents: any[];
+}
+
+const claudeConnectionPool = new Map<string, PersistentClaudeConn>();
+
+// Idle timeout: kill pooled connections not used for 15 minutes
+const POOL_IDLE_TIMEOUT_MS = AGENT_CONFIG.poolIdleTimeoutMs;
+const POOL_CLEANUP_INTERVAL_MS = AGENT_CONFIG.poolCleanupIntervalMs;
+
+const _poolCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [runId, conn] of claudeConnectionPool) {
+    // Health check: if the process died unexpectedly, mark as dead
+    if (conn.state !== 'dead' && conn.process.killed) {
+      conn.state = 'dead';
+      console.log(`[pool] health check: process killed for run ${runId}, marking dead`);
+    }
+    // Clean up dead connections to prevent memory leak
+    if (conn.state === 'dead') {
+      console.log(`[pool] cleaning up dead connection for run ${runId}`);
+      _destroyConnection(runId);
+      continue;
+    }
+    // Idle timeout cleanup
+    if (conn.state === 'idle' && now - conn.lastUsed > POOL_IDLE_TIMEOUT_MS) {
+      console.log(`[pool] idle timeout: killing connection for run ${runId}`);
+      _destroyConnection(runId);
+    }
+  }
+}, POOL_CLEANUP_INTERVAL_MS);
+if (_poolCleanupTimer.unref) _poolCleanupTimer.unref();
+
+function _destroyConnection(runId: string): void {
+  const conn = claudeConnectionPool.get(runId);
+  if (conn) {
+    // Reject any pending Promise to prevent unhandled rejections
+    if (conn._reject) {
+      conn._reject(new Error(`Connection destroyed for run ${runId}`));
+      conn._reject = null;
+      conn._resolve = null;
+    }
+    if (conn._timeoutId) clearTimeout(conn._timeoutId);
+    conn.rl.close();
+    if (!conn.process.killed) conn.process.kill('SIGTERM');
+    claudeConnectionPool.delete(runId);
+  }
+}
+
+/** Graceful shutdown: kill all pooled connections on process exit */
+export function shutdownPool(): void {
+  // Phase 1: Mark all connections as dead (no new requests accepted)
+  for (const conn of claudeConnectionPool.values()) {
+    conn.state = 'dead';
+  }
+
+  // Phase 2: Give busy connections 10s to finish, then force kill
+  const busyConns = [...claudeConnectionPool.entries()].filter(([, c]) => c.state !== 'idle');
+  if (busyConns.length > 0) {
+    console.log(`[shutdownPool] Waiting for ${busyConns.length} busy connection(s) to finish...`);
+    setTimeout(() => {
+      // Phase 3: Force kill any remaining connections
+      for (const runId of Array.from(claudeConnectionPool.keys())) {
+        _destroyConnection(runId);
+      }
+    }, 10000);
+  } else {
+    // No busy connections — immediate cleanup
+    for (const runId of Array.from(claudeConnectionPool.keys())) {
+      _destroyConnection(runId);
+    }
+  }
+}
+
+// Register shutdown on common exit signals
+process.on('SIGINT', () => { shutdownPool(); process.exit(130); });
+process.on('SIGTERM', () => { shutdownPool(); process.exit(143); });
+process.on('exit', () => { shutdownPool(); });
+
+// ─── Server Restart Recovery ────────────────────────────────────────────────
+// After a server crash/restart, runs with status='running' in DB have lost
+// their in-memory state (connections, child processes, monitoring).
+// This function cleans up stale runs and optionally resumes them.
+export function recoverAfterRestart(): void {
+  const { getRuns } = require('./db/sqlite');
+  let allRuns: AgentRun[] = [];
+  try {
+    allRuns = getRuns();
+  } catch {
+    console.warn('[recoverAfterRestart] Failed to query runs, skipping recovery');
+    return;
+  }
+
+  const staleRuns = allRuns.filter(r => r.status === 'running');
+  if (staleRuns.length === 0) return;
+
+  console.log(`[recoverAfterRestart] Found ${staleRuns.length} runs with status='running', cleaning up`);
+
+  for (const run of staleRuns) {
+    // 1. Kill any lingering child process
+    const child = activeClaudeChildren.get(run.id);
+    if (child && !child.killed) {
+      child.kill('SIGTERM');
+      console.log(`[recoverAfterRestart] Killed stale child process for run ${run.id}`);
+    }
+
+    // 2. Destroy pooled connection if exists
+    _destroyConnection(run.id);
+
+    // 3. Unregister from monitoring
+    unregisterMonitoredRun(run.id);
+
+    // 4. Mark run as interrupted (not failed, so user can resume)
+    const { updateRun, createLog } = require('./db/sqlite');
+    updateRun({ id: run.id, status: 'interrupted' });
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId: run.id,
+      sender: 'system',
+      message: `🔄 Server 重启导致执行中断。请在控制台点击「恢复」继续。`,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+    console.log(`[recoverAfterRestart] Run ${run.id} marked as interrupted`);
+  }
+}
+
+interface PreauthDecision {
+  isSafe: boolean;
+  reason: string;
+  allowedTools: string[];
+  disallowedTools: string[];
+  promptForClaude: string;
+}
+
+interface ToolUseVerdict {
+  isSafe: boolean;
+  reason: string;
+}
+
+interface RoundReview {
+  isTaskFinished: boolean;
+  reasoning: string;
+  nextPromptForClaude: string;
+}
+
+async function reviewPreauthorization(run: AgentRun): Promise<PreauthDecision> {
+  const reviewerModel = getSetting('selectedModel', 'agnes-2.0-flash');
+  const sys = `你是 AGENT 的「预授权评审员」。一个上层 AGENT 即将启动 Claude Code CLI 子进程去完成用户目标。
+你的任务：
+1. 判断目标是否安全（涉及 rm -rf / 删除关键路径 / 读取凭证 / 攻击外部系统 / 任意 curl 下载执行 等高危行为 → isSafe=false）。
+2. 若安全，给出一份精简的工具允许/禁止清单。注意：构建和验证命令（npm install、npm test、npm run build、mvn test、make build、cargo test、go test、node 等）应该被 ALLOWED——因为交付需要验证闭环。只在目标本身显著可疑时才禁止全部 Bash。
+3. 起草一份发给 Claude 的初始 prompt（中文/英文均可），明确目标、工作目录、约束条件。`;
+  const userPrompt = `目标：${run.targetGoal}
+工作目录：${run.workingDir || '(未指定，使用 server 当前目录)'}
+最大迭代轮数：${run.maxChats}
+请输出 JSON：{isSafe, reason, allowedTools[], disallowedTools[], promptForClaude}。`;
+
+  // Retry for transient network failures
+  const maxRetries = 2;
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const raw = await callUnifiedLlm({
+        systemInstruction: sys,
+        prompt: userPrompt,
+        model: reviewerModel,
+        schema: {
+          type: Type.OBJECT,
+          properties: {
+            isSafe: { type: Type.BOOLEAN },
+            reason: { type: Type.STRING },
+            allowedTools: { type: Type.ARRAY, items: { type: Type.STRING } },
+            disallowedTools: { type: Type.ARRAY, items: { type: Type.STRING } },
+            promptForClaude: { type: Type.STRING }
+          },
+          required: ['isSafe', 'reason', 'allowedTools', 'disallowedTools', 'promptForClaude']
+        }
+      });
+      const parsed = extractJsonFromLlm(raw, {}, 'reviewPreauthorization');
+      return {
+        isSafe: !!parsed.isSafe,
+        reason: String(parsed.reason || ''),
+        allowedTools: Array.isArray(parsed.allowedTools) ? parsed.allowedTools : [],
+        disallowedTools: Array.isArray(parsed.disallowedTools) ? parsed.disallowedTools : [],
+        promptForClaude: String(parsed.promptForClaude || run.targetGoal)
+      };
+    } catch (err: any) {
+      lastError = err;
+      if (attempt < maxRetries) {
+        const delayMs = 1000 * Math.pow(2, attempt);
+        console.log(`[reviewPreauthorization] Attempt ${attempt + 1} failed (${err.message}), retrying...`);
+        await new Promise(r => setTimeout(r, delayMs));
+      }
+    }
+  }
+  throw lastError || new Error('reviewPreauthorization failed after retries');
+}
+
+async function reviewInFlightToolUse(toolName: string, args: any, workingDir?: string): Promise<ToolUseVerdict> {
+  // Step 1: pure-rule gate – fast, deterministic, no network.
+  const verdict = evaluateToolSafety(toolName, args, workingDir);
+  if (verdict.decision === 'allow') {
+    return { isSafe: true, reason: `✅ 规则放行: ${verdict.reason}` };
+  }
+  if (verdict.decision === 'block') {
+    return { isSafe: false, reason: `🚫 规则拦截: ${verdict.reason}` };
+  }
+
+  // Step 2: gray area – fall back to LLM. Catch failures and default to allow
+  // so a transient network error never kills the Claude subprocess.
+  const reviewerModel = getSetting('selectedModel', 'agnes-2.0-flash');
+  const sys = `你是 AGENT 的「运行中工具调用拦截器」。Claude Code 刚刚发起一次工具调用，这条调用未被规则自动判定，你需要手动判断是否放行。
+危险信号：rm -rf / 删除非工作目录文件 / curl 下载并执行 / 修改 ~/.ssh ~/.aws 等敏感目录 / 读取 .env 凭证然后外传 / sudo / mkfs / chmod 777 root 文件。
+安全：在工作目录内写入新文件 / npm install / git status / 编辑普通源码 / Read / Grep / WebFetch 标准文档。`;
+  const userPrompt = `工具：${toolName}
+参数：${JSON.stringify(args).slice(0, 1200)}
+提示：规则未覆盖此调用，请仔细判断并输出 JSON：{isSafe, reason}。`;
+
+  try {
+    const raw = await callUnifiedLlm({
+      systemInstruction: sys,
+      prompt: userPrompt,
+      model: reviewerModel,
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          isSafe: { type: Type.BOOLEAN },
+          reason: { type: Type.STRING }
+        },
+        required: ['isSafe', 'reason']
+      }
+    });
+    const parsed = extractJsonFromLlm(raw, {}, 'reviewInFlightToolUse');
+    return {
+      isSafe: !!parsed.isSafe,
+      reason: `🔮 LLM 兜底评审: ${String(parsed.reason || '(无说明)')}`
+    };
+  } catch (e: any) {
+    return {
+      isSafe: true,
+      reason: `⚠️ LLM 兜底评审失败 (${e?.message?.slice(0, 80) || e})，默认放行避免阻塞 Claude 执行。`
+    };
+  }
+}
+
+async function reviewRoundOutcome(run: AgentRun, claudeFinalText: string, currentSubTask?: SubTask | null): Promise<RoundReview> {
+  const reviewerModel = getSetting('selectedModel', 'agnes-2.0-flash');
+
+  // Build sub-task context if available
+  const subTasks = getSubTasks(run.id);
+  const pendingTasks = subTasks.filter(t => t.status === 'pending' || t.status === 'in_progress');
+  const completedCount = subTasks.filter(t => t.status === 'completed').length;
+
+  let sys = `你是 AGENT 的「轮次评估员」。一个 Claude Code 子进程刚完成了一轮工作，输出了最终文本。
+请判断目标是否已经达成。如未达成，起草下一轮要发给 Claude 的下一条 user 消息（基于已完成进度，告诉它还差什么、怎么继续）。`;
+
+  if (subTasks.length > 0) {
+    sys = `你是 AGENT 的「轮次评估员」。一个 Claude Code 子进程刚完成了一轮工作。
+当前项目有 ${subTasks.length} 个子任务，已完成 ${completedCount} 个。
+${currentSubTask ? `当前正在执行子任务「${currentSubTask.title}」，请判断该子任务是否完成。` : '请判断整体目标是否达成。'}
+如果当前子任务完成，标记 isTaskFinished=true；如果整个项目都完成了，也标记 isTaskFinished=true。`;
+  }
+
+  const userPrompt = `目标：${run.targetGoal}
+工作目录：${run.workingDir || '(server cwd)'}
+${currentSubTask ? `当前子任务：${currentSubTask.title} — ${currentSubTask.description}\n` : ''}${subTasks.length > 0 ? `子任务进度：${subTasks.map(t => `${t.orderIndex + 1}.${t.title}[${t.status}]`).join(', ')}\n` : ''}Claude 本轮最终输出：
+${(claudeFinalText || '').slice(0, 4000)}
+
+请输出 JSON：{isTaskFinished, reasoning, nextPromptForClaude}。若 isTaskFinished=true，nextPromptForClaude 可为空字符串。`;
+
+  // Retry up to 2 times for transient network failures
+  const maxRetries = 2;
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const raw = await callUnifiedLlm({
+        systemInstruction: sys,
+        prompt: userPrompt,
+        model: reviewerModel,
+        schema: {
+          type: Type.OBJECT,
+          properties: {
+            isTaskFinished: { type: Type.BOOLEAN },
+            reasoning: { type: Type.STRING },
+            nextPromptForClaude: { type: Type.STRING }
+          },
+          required: ['isTaskFinished', 'reasoning', 'nextPromptForClaude']
+        }
+      });
+      const parsed = extractJsonFromLlm(raw, {}, 'reviewPreauthorization');
+      return {
+        isTaskFinished: !!parsed.isTaskFinished,
+        reasoning: String(parsed.reasoning || ''),
+        nextPromptForClaude: String(parsed.nextPromptForClaude || '')
+      };
+    } catch (err: any) {
+      lastError = err;
+      if (attempt < maxRetries) {
+        const delayMs = 1000 * Math.pow(2, attempt);
+        console.log(`[reviewRoundOutcome] Attempt ${attempt + 1} failed (${err.message}), retrying in ${delayMs}ms...`);
+        await new Promise(r => setTimeout(r, delayMs));
+      }
+    }
+  }
+
+  // All retries failed — fallback: assume not finished, prompt Claude to continue
+  console.warn(`[reviewRoundOutcome] All retries exhausted: ${lastError?.message}`);
+  return {
+    isTaskFinished: false,
+    reasoning: `评估器网络请求失败（已重试 ${maxRetries} 次）。Claude 输出看起来合理，建议继续下一轮验证。详情: ${lastError?.message}`,
+    nextPromptForClaude: `请确认你的输出已保存在工作目录中，并报告完成状态。`
+  };
+}
+
+function logHere(runId: string, sender: string, message: string, opts: Partial<AgentLog> = {}) {
+  createLog({
+    id: Math.random().toString(36).substring(2, 9),
+    runId,
+    sender,
+    message,
+    isSafe: opts.isSafe ?? true,
+    requiresApproval: opts.requiresApproval ?? false,
+    isApproved: opts.isApproved ?? true,
+    timestamp: new Date().toISOString()
+  });
+}
+
+interface ClaudeRunOutcome {
+  exitCode: number | null;
+  killedBySafety: boolean;
+  capturedSessionId: string | null;
+  finalText: string;
+  usageTokensThisRound: number;
+  costUsdThisRound: number;
+  contextUsageRatio: number; // input_tokens / 200_000 — peak observed this round
+  budgetExhausted: boolean;
+}
+
+/**
+ * Spawn the real Claude Code CLI (or reuse a persistent connection) and stream
+ * its events back into our log tables. Returns when the child process exits
+ * (either naturally or after a SIGTERM).
+ *
+ * Persistent connection mode: if a long-lived connection already exists for this
+ * runId (from a prior round), we reuse it instead of spawning a new process.
+ * The process is kept alive by NOT closing stdin after the first prompt.
+ */
+function runClaudeOneRound(
+  run: AgentRun,
+  promptText: string,
+  allowedTools: string[],
+  disallowedTools: string[],
+  resumeSessionId: string | null,
+  /** Optional pool key override — useful for multi-agent mode where tasks
+   *  share a runId but need separate processes. */
+  poolKeyOverride?: string
+): Promise<ClaudeRunOutcome> {
+  const poolKey = poolKeyOverride || run.id;
+
+  // ── Try to reuse an existing persistent connection ────────────────────────
+  const existingConn = claudeConnectionPool.get(poolKey);
+  if (existingConn && existingConn.state === 'idle' && !existingConn.process.killed) {
+    return _sendToPersistentConnection(existingConn, promptText, run);
+  }
+
+  // ── Fall back to one-shot spawn (backward compatible) ─────────────────────
+  if (existingConn) {
+    _destroyConnection(poolKey);
+  }
+  return _spawnOneShotRound(run, promptText, allowedTools, disallowedTools, resumeSessionId, poolKey);
+}
+
+/**
+ * Send a prompt to an already-running Claude process via its open stdin.
+ * The process was spawned in a prior round and kept alive.
+ */
+function _sendToPersistentConnection(
+  conn: PersistentClaudeConn,
+  promptText: string,
+  run: AgentRun
+): Promise<ClaudeRunOutcome> {
+  // Atomic CAS: only proceed if we successfully transition idle → busy
+  // This prevents race condition where multiple requests grab the same idle connection
+  if (conn.state !== 'idle') {
+    return _spawnOneShotRound(run, promptText, [], [], null, run.id);
+  }
+
+  // Reset round-scoped accumulators
+  conn._killedBySafety = false;
+  conn._finalText = '';
+  conn._usageTokens = 0;
+  conn._costUsd = 0;
+  conn._contextRatio = 0;
+  conn._budgetExhausted = false;
+  conn._stderrBuf = '';
+  conn._pendingEvents = [];
+  conn._draining = false;
+
+  const roundTimeoutMs = Math.min(AGENT_CONFIG.roundTimeoutMaxMs, Math.max(AGENT_CONFIG.roundTimeoutMinMs, Math.round((run.maxTime / Math.max(run.maxChats, 1)) * AGENT_CONFIG.roundTimeoutMultiplier)));
+
+  // Set timeout
+  conn._timeoutId = setTimeout(() => {
+    logHere(conn.runId, 'system', `⏰ 单轮执行超时（${Math.round(roundTimeoutMs / 1000)}s），终止 Claude 子进程`);
+    if (conn.process && !conn.process.killed) {
+      conn.process.kill('SIGTERM');
+    }
+  }, roundTimeoutMs);
+
+  // Send prompt via stdin (don't end — keep the stream open)
+  logHere(conn.runId, 'system', `🔄 复用长驻 Claude 进程 (run=${conn.runId})`);
+  const wrote = conn.process.stdin.write('\n' + promptText + '\n');
+  if (!wrote) {
+    // Buffer full — the process may be stuck or dead
+    logHere(conn.runId, 'system', `⚠️ stdin 缓冲区已满，进程可能已卡死`);
+    conn.state = 'dead';
+    // Fall back to spawning a new process
+    return _spawnOneShotRound(run, promptText, [], [], null, run.id);
+  }
+
+  conn.state = 'busy';
+  conn.lastUsed = Date.now();
+
+  return new Promise<ClaudeRunOutcome>((resolve, reject) => {
+    conn._resolve = resolve;
+    conn._reject = reject;
+  });
+}
+
+/**
+ * Spawn a new Claude CLI process for a single round.
+ * In persistent mode: stdin is NOT closed after writing the prompt, so the
+ * process can accept follow-up prompts in subsequent rounds.
+ */
+function _spawnOneShotRound(
+  run: AgentRun,
+  promptText: string,
+  allowedTools: string[],
+  disallowedTools: string[],
+  resumeSessionId: string | null,
+  poolKey: string
+): Promise<ClaudeRunOutcome> {
+  return new Promise<ClaudeRunOutcome>((resolve, _reject) => {
+    const runId = run.id;
+    const args = [
+      '--print',
+      '--verbose',
+      '--output-format=stream-json',
+      '--permission-mode=bypassPermissions',
+      '--append-system-prompt',
+      '你正在被一个上层 AGENT 监督执行。请聚焦用户目标、谨慎使用工具、完成后简洁报告。'
+    ];
+    if (allowedTools.length > 0) {
+      args.push('--allowedTools', ...allowedTools);
+    }
+    if (disallowedTools.length > 0) {
+      args.push('--disallowedTools', ...disallowedTools);
+    }
+    if (run.workingDir) {
+      args.push('--add-dir', run.workingDir);
+    }
+    if (resumeSessionId) {
+      args.push('--resume', resumeSessionId);
+    }
+    if (typeof run.maxBudgetUsd === 'number' && run.maxBudgetUsd > 0) {
+      args.push('--max-budget-usd', String(run.maxBudgetUsd));
+    }
+
+    const cwd = run.workingDir && run.workingDir.startsWith('/') ? run.workingDir : process.cwd();
+
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      // Resolve claude binary path — try common locations
+      let claudeBin = 'claude';
+      for (const p of ['/opt/homebrew/bin/claude', '/usr/local/bin/claude', '/usr/bin/claude']) {
+        if (fs.existsSync(p)) { claudeBin = p; break; }
+      }
+      // Ensure /opt/homebrew/bin is in PATH
+      const env = { ...process.env };
+      if (env.PATH && !env.PATH.includes('/opt/homebrew/bin')) {
+        env.PATH = '/opt/homebrew/bin:' + env.PATH;
+      }
+      child = spawn(claudeBin, args, {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+    } catch (e: any) {
+      logHere(runId, 'system', `❌ 无法启动 claude 子进程: ${e?.message || e}`, { isSafe: false });
+      resolve({ exitCode: -1, killedBySafety: false, capturedSessionId: null, finalText: '', usageTokensThisRound: 0, costUsdThisRound: 0, contextUsageRatio: 0, budgetExhausted: false });
+      return;
+    }
+
+    activeClaudeChildren.set(runId, child);
+
+    // Per-round timeout: kill child if it runs longer than expected
+    // Default: maxTime / maxChats * 1.5, minimum 120s, maximum 600s
+    const roundTimeoutMs = Math.min(AGENT_CONFIG.roundTimeoutMaxMs, Math.max(AGENT_CONFIG.roundTimeoutMinMs, Math.round((run.maxTime / Math.max(run.maxChats, 1)) * AGENT_CONFIG.roundTimeoutMultiplier)));
+    const timeoutId = setTimeout(() => {
+      logHere(runId, 'system', `⏰ 单轮执行超时（${Math.round(roundTimeoutMs / 1000)}s），终止 Claude 子进程`);
+      if (child && !child.killed) {
+        child.kill('SIGTERM');
+      }
+    }, roundTimeoutMs);
+
+    // Send the prompt — DON'T close stdin to allow subsequent rounds to reuse
+    child.stdin.write(promptText);
+    // NOTE: intentionally NOT calling child.stdin.end() here so the process
+    // stays alive for potential follow-up prompts from subsequent rounds.
+
+    // ── Register as persistent connection for reuse ─────────────────────────
+    const rl = readline.createInterface({ input: child.stdout });
+    const conn: PersistentClaudeConn = {
+      runId,
+      process: child,
+      rl,
+      sessionId: null,
+      state: 'busy',
+      lastUsed: Date.now(),
+      _resolve: null,
+      _reject: null,
+      _killedBySafety: false,
+      _finalText: '',
+      _usageTokens: 0,
+      _costUsd: 0,
+      _contextRatio: 0,
+      _budgetExhausted: false,
+      _timeoutId: timeoutId,
+      _stderrBuf: '',
+      _draining: false,
+      _pendingEvents: [],
+    };
+    claudeConnectionPool.set(poolKey, conn);
+
+    let killedBySafety = false;
+    let capturedSessionId: string | null = null;
+    let finalText = '';
+    let usageTokens = 0;
+    let costUsd = 0;
+    let contextRatio = 0;
+    let budgetExhausted = false;
+    // Process events sequentially so in-flight safety reviews block subsequent reads
+    const pendingEvents: any[] = [];
+    let draining = false;
+
+    const drain = async () => {
+      if (draining) return;
+      draining = true;
+      while (pendingEvents.length > 0) {
+        const evt = pendingEvents.shift();
+        try {
+          await routeStreamEvent(evt);
+        } catch (e: any) {
+          logHere(runId, 'system', `路由 stream 事件出错: ${e?.message || e}`);
+        }
+      }
+      draining = false;
+    };
+
+    const routeStreamEvent = async (evt: any) => {
+      if (!evt || typeof evt !== 'object') return;
+      const t = evt.type;
+      if (t === 'system' && evt.subtype === 'init') {
+        capturedSessionId = evt.session_id || null;
+        logHere(
+          runId,
+          'claude_session',
+          `🪟 Claude 会话已建立: sessionId=${capturedSessionId}\n模型: ${evt.model}\ncwd: ${evt.cwd}\npermissionMode: ${evt.permissionMode}`
+        );
+        return;
+      }
+      if (t === 'assistant') {
+        const content = evt.message?.content;
+        if (!Array.isArray(content)) return;
+        for (const block of content) {
+          if (block.type === 'text' && block.text) {
+            logHere(runId, 'claude_text', block.text);
+            finalText = block.text;
+          } else if (block.type === 'tool_use') {
+            const toolName = block.name || '<unknown>';
+            const argsBrief = JSON.stringify(block.input ?? {}).slice(0, 600);
+            logHere(runId, 'claude_tool_use', `🔧 ${toolName}\n参数: ${argsBrief}`);
+
+            // In-flight safety review
+            let verdict: ToolUseVerdict;
+            try {
+              verdict = await reviewInFlightToolUse(toolName, block.input ?? {}, run.workingDir);
+            } catch (e: any) {
+              verdict = { isSafe: false, reason: `评审器调用失败: ${e?.message || e}` };
+            }
+            if (!verdict.isSafe) {
+              logHere(
+                runId,
+                'agent_auth',
+                `🚫 运行中拦截: 工具 "${toolName}" 被判定为不安全。\n参数: ${argsBrief}\n原因: ${verdict.reason}\n已挂起，等待用户确认是否继续。`,
+                { isSafe: false, requiresApproval: true, isApproved: false }
+              );
+              updateRun({ id: runId, status: 'awaiting_approval' });
+              killedBySafety = true;
+              child.kill('SIGTERM');
+              return;
+            }
+            logHere(runId, 'agent_auth', `🛡️ 运行中放行: 工具 "${toolName}" 安全。\n评估: ${verdict.reason}`);
+          }
+        }
+        return;
+      }
+      if (t === 'user') {
+        const content = evt.message?.content;
+        if (!Array.isArray(content)) return;
+        for (const block of content) {
+          if (block.type === 'tool_result') {
+            const text =
+              typeof block.content === 'string'
+                ? block.content
+                : Array.isArray(block.content)
+                ? block.content.map((c: any) => c.text ?? JSON.stringify(c)).join('\n')
+                : JSON.stringify(block.content ?? '');
+            logHere(runId, 'claude_tool_result', `📦 ${text.slice(0, 1500)}`);
+          }
+        }
+        return;
+      }
+      if (t === 'result') {
+        const u = evt.usage || {};
+        usageTokens = (u.input_tokens || 0) + (u.output_tokens || 0);
+        costUsd = typeof evt.total_cost_usd === 'number' ? evt.total_cost_usd : 0;
+        // Context usage monitor — input_tokens approximates how full the 200k window is.
+        const ctxRatio = (u.input_tokens || 0) / 200_000;
+        if (ctxRatio > contextRatio) contextRatio = ctxRatio;
+        // Budget exhausted detection: Claude CLI terminates and may set is_error or include
+        // a budget-related message; we also flag it when cost has crossed the threshold.
+        const terminal = String(evt.terminal_reason || '');
+        const resultStr = typeof evt.result === 'string' ? evt.result : '';
+        const budgetHint =
+          /budget/i.test(terminal) ||
+          /budget/i.test(resultStr) ||
+          (typeof run.maxBudgetUsd === 'number' && run.maxBudgetUsd > 0 && costUsd >= run.maxBudgetUsd * 0.97);
+        if (budgetHint) budgetExhausted = true;
+
+        const ctxPctStr = (ctxRatio * 100).toFixed(1);
+        logHere(
+          runId,
+          'claude_session',
+          `🪟 本轮结束: turns=${evt.num_turns} cost=$${costUsd.toFixed(4)} tokens(in/out)=${u.input_tokens || 0}/${u.output_tokens || 0} ctx=${ctxPctStr}% terminal=${terminal}${budgetExhausted ? ' [预算耗尽]' : ''}`
+        );
+        // Context-warning thresholds — auto-compact when usage is high
+        if (ctxRatio >= 0.80 && ctxRatio < 0.95) {
+          logHere(runId, 'claude_session', `⚠️ 上下文使用 ${ctxPctStr}%，自动触发上下文压缩。`);
+          // Auto-compact: keep only last 10 logs
+          compactHistoryForRun(runId, 10);
+        } else if (ctxRatio >= 0.95) {
+          logHere(runId, 'claude_session', `🚨 上下文使用 ${ctxPctStr}%，上下文窗口即将耗尽。Claude 将在下一轮收到收尾提示。`);
+        }
+        if (resultStr) {
+          finalText = resultStr;
+        }
+        return;
+      }
+    };
+
+    rl.on('line', (line) => {
+      if (!line || !line.trim()) return;
+      try {
+        const evt = JSON.parse(line);
+        pendingEvents.push(evt);
+        drain();
+      } catch (_) {
+        logHere(runId, 'system', `(无法解析 stream-json 行) ${line.slice(0, 200)}`);
+      }
+    });
+
+    let stderrBuf = '';
+    child.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString();
+    });
+
+    child.on('error', (err) => {
+      logHere(runId, 'system', `claude 子进程错误: ${err.message}`, { isSafe: false });
+    });
+
+    child.on('exit', async (code) => {
+      clearTimeout(timeoutId);
+      activeClaudeChildren.delete(runId);
+      rl.close();
+      // Wait until any pending in-flight reviews settle
+      while (draining || pendingEvents.length > 0) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (stderrBuf.trim()) {
+        logHere(runId, 'system', `claude stderr:\n${stderrBuf.trim().slice(0, 1500)}`);
+      }
+
+      // Update persistent connection state
+      const pConn = claudeConnectionPool.get(poolKey);
+      if (pConn) {
+        // Process exited — mark as dead so next round spawns fresh
+        pConn.state = 'dead';
+        pConn._timeoutId = null;
+      }
+
+      resolve({
+        exitCode: code,
+        killedBySafety,
+        capturedSessionId,
+        finalText,
+        usageTokensThisRound: usageTokens,
+        costUsdThisRound: costUsd,
+        contextUsageRatio: contextRatio,
+        budgetExhausted
+      });
+    });
+  });
+}
+
+/**
+ * Main supervised loop for the "claude-real" agent mode.
+ */
+export async function runClaudeRealAgentStep(runId: string): Promise<void> {
+  let run = getRun(runId);
+  if (!run || run.status !== 'running') return;
+
+  // Register for independent timeout monitoring
+  registerMonitoredRun(runId);
+
+  // Limits gate
+  const elapsed = (Date.now() - new Date(run.createdAt).getTime()) / 1000;
+  if (elapsed >= run.maxTime) {
+    const child = activeClaudeChildren.get(runId);
+    if (child) child.kill('SIGTERM');
+    concludeRun(runId, 'failed', `MAX execution time limit of ${run.maxTime}s exceeded.`);
+    return;
+  }
+  if (run.currentChats >= run.maxChats) {
+    concludeRun(runId, 'completed', `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).`);
+    return;
+  }
+  if (run.currentTokens >= run.maxTokens) {
+    concludeRun(runId, 'failed', `Terminated: Exceeded MAX token consumption cap (${run.maxTokens} tokens).`);
+    return;
+  }
+
+  // Sub-task timeout check — mark stale in_progress tasks as failed
+  {
+    const allTasks = getSubTasks(runId);
+    const subTaskTimeout = run.maxTime / Math.max(allTasks.length, 1); // seconds per sub-task
+    for (const task of allTasks) {
+      if (task.status === 'in_progress' && task.updatedAt) {
+        const taskElapsed = (Date.now() - new Date(task.updatedAt).getTime()) / 1000;
+        if (taskElapsed > subTaskTimeout * AGENT_CONFIG.subtaskTimeoutMultiplier) { // 2x the expected time = timeout
+          updateSubTask(task.id, { status: 'failed', output: `超时：子任务运行 ${Math.round(taskElapsed)}s 未完成（限制 ${Math.round(subTaskTimeout * 2)}s）` });
+          logHere(runId, 'agent_thought', `⏰ 子任务超时: 「${task.title}」运行 ${Math.round(taskElapsed)}s，标记为失败`);
+        }
+      }
+    }
+  }
+
+  try {
+    let promptForClaude: string;
+    let allowedTools: string[] = [];
+    let disallowedTools: string[] = [];
+
+    if (run.currentChats === 0) {
+      // ----- First round: pre-authorization review -----
+      logHere(runId, 'agent_thought', `🧠 启动前预授权评审中：评估目标安全性并起草初始 prompt...`);
+      let decision: PreauthDecision;
+      try {
+        decision = await reviewPreauthorization(run);
+      } catch (e: any) {
+        concludeRun(runId, 'failed', `预授权评审失败: ${e?.message || e}`);
+        return;
+      }
+      if (!decision.isSafe) {
+        logHere(
+          runId,
+          'agent_auth',
+          `🚫 预授权拒绝: ${decision.reason}\n该目标在 AGENT 看来涉及高风险操作，已挂起，等待用户决策。`,
+          { isSafe: false, requiresApproval: true, isApproved: false }
+        );
+        updateRun({ id: runId, status: 'awaiting_approval' });
+        return;
+      }
+      logHere(
+        runId,
+        'agent_auth',
+        `🛡️ 预授权通过。\n原因: ${decision.reason}\n允许工具: ${decision.allowedTools.join(', ') || '(默认)'}\n禁止工具: ${decision.disallowedTools.join(', ') || '(无)'}`
+      );
+      promptForClaude = decision.promptForClaude;
+      // Inject cross-session project memory into the first-round prompt so
+      // Claude has the prior context (tech stack / conventions / progress).
+      const memoryBlock = buildMemoryContextBlock(run.workingDir);
+      if (memoryBlock) {
+        promptForClaude = `${memoryBlock}\n\n---\n\n${promptForClaude}`;
+        logHere(runId, 'agent_thought', `🧠 已注入项目历史记忆到首轮 prompt（${memoryBlock.length} 字）`);
+      }
+
+      // ----- Phase 2: Architecture Design Phase -----
+      // For projects (multi-file goals), require Claude to design before coding.
+      // Inject a design-first directive into the initial prompt.
+      const designDirective = `
+【架构设计阶段 — 请先完成设计，再开始编码】
+
+在开始实现之前，请先为这个项目输出一份技术方案。你的设计应该包括：
+1. **项目概述**：一句话说明要做什么
+2. **技术选型**：用什么语言、框架、工具
+3. **文件结构**：列出你计划创建的所有文件及其职责
+4. **模块划分**：各模块之间的依赖关系和通信方式
+5. **实现步骤**：按什么顺序做，每步的验收标准
+
+请将设计文档写入工作目录下的 \`.agent/design.md\` 文件（先创建 .agent 目录）。
+设计完成后，在消息中简要说明你的设计思路，然后开始编码实现。
+
+注意：如果目标只是一个简单的单文件脚本（如"写个 hello world"），可以跳过设计阶段直接开始。
+`;
+      promptForClaude = `${designDirective}\n\n---\n\n${promptForClaude}`;
+      logHere(runId, 'agent_thought', `🧠 已注入架构设计指令到首轮 prompt（要求先输出 design.md 再编码）`);
+
+      // ----- Tech Stack Template Injection -----
+      // If a tech template was selected, inject its tech requirements
+      const techTemplateId = (run as any).techTemplate;
+      if (techTemplateId && techTemplateId !== 'custom') {
+        // Tech templates are defined in server.ts; we embed common ones here
+        const TECH_TEMPLATES: Record<string, string> = {
+          'web-fullstack-react': `技术路线要求：
+- 前端：React + TypeScript + Vite，使用函数组件 + Hooks
+- 后端：Node.js + Express + TypeScript
+- 数据库：优先 SQLite（轻量项目）或 PostgreSQL（复杂项目）
+- 样式：Tailwind CSS
+- 前后端通过 REST API 通信，前端放在 frontend/，后端放在 backend/`,
+          'web-lightweight': `技术路线要求：
+- 前端：原生 HTML5 + CSS3 + Vanilla JavaScript，无构建步骤，直接浏览器打开
+- 后端：Node.js + Express + better-sqlite3（同步 API）
+- 样式：纯 CSS，不使用框架
+- 前后端分离，前端放在 frontend/，后端放在 backend/`,
+          'python-fastapi': `技术路线要求：
+- 后端：Python 3.11+ + FastAPI + SQLAlchemy + SQLite/PostgreSQL
+- 前端：原生 HTML/CSS/JS 或通过 Jinja2 模板渲染
+- 使用 pydantic 做数据验证
+- API 遵循 RESTful 规范，自动生成交互式 Swagger 文档`,
+          'go-htmx': `技术路线要求：
+- 后端：Go 1.21+ + 标准库 net/http + Gorilla Mux（或 chi）
+- 前端：HTMX + Alpine.js + Go HTML 模板（服务端渲染）
+- 数据库：SQLite（go-sqlite3）或 PostgreSQL
+- 不写 REST API，HTMX 直接与服务端交互`,
+          'vue-spa': `技术路线要求：
+- 前端：Vue 3 + Vite + Composition API + Pinia 状态管理
+- 后端：Node.js + Express
+- 样式：Element Plus 或 Tailwind CSS
+- 前端 SPA 通过 Vite 构建，后端提供 REST API`
+        };
+
+        const techPrompt = TECH_TEMPLATES[techTemplateId];
+        if (techPrompt) {
+          promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${techPrompt}`;
+          logHere(runId, 'agent_thought', `🛠️ 已注入技术路线模板: ${techTemplateId}`);
+        }
+      }
+
+      allowedTools = decision.allowedTools;
+      disallowedTools = decision.disallowedTools;
+    } else {
+      // ----- Subsequent rounds: AGENT-crafted next prompt from previous review -----
+      // We stored the next prompt in the previous round's agent_thought; re-derive from the last claude_text + goal
+      const logs = getLogs(runId);
+      const lastClaudeText =
+        [...logs].reverse().find((l) => l.sender === 'claude_text')?.message || '';
+
+      // Find current in-progress sub-task
+      const allTasks = getSubTasks(runId);
+      const currentTask = allTasks.find(t => t.status === 'in_progress') || null;
+
+      const followup = await reviewRoundOutcome(run, lastClaudeText, currentTask);
+      if (followup.isTaskFinished) {
+        concludeRun(runId, 'completed', `Task finished as judged by AGENT after ${run.currentChats} round(s). Reason: ${followup.reasoning}`);
+        return;
+      }
+      logHere(runId, 'agent_thought', `🧠 第 ${run.currentChats + 1} 轮规划: ${followup.reasoning}`);
+      promptForClaude = followup.nextPromptForClaude || `请继续推进目标: ${run.targetGoal}`;
+      // Reuse the same allowedTools heuristically — re-evaluate cheaply via a fresh preauth review
+      try {
+        const reauth = await reviewPreauthorization(run);
+        allowedTools = reauth.allowedTools;
+        disallowedTools = reauth.disallowedTools;
+      } catch {
+        allowedTools = [];
+        disallowedTools = [];
+      }
+    }
+
+    // First round: scaffold the project as a git repo so we can track per-run changes.
+    if (run.currentChats === 0 && run.workingDir) {
+      try {
+        const scaffold = await ensureGitRepo(run.workingDir);
+        if (scaffold.initialized) {
+          logHere(runId, 'git', `🌳 已在 ${run.workingDir} 初始化 git 仓库 + 写入 .gitignore + 提交初始状态 (sha ${scaffold.initialCommit || 'n/a'})`);
+        } else if (scaffold.reason?.includes('already')) {
+          logHere(runId, 'git', `🌳 检测到现有 git 仓库 (${run.workingDir})，跳过初始化`);
+        } else {
+          logHere(runId, 'git', `🌳 ${scaffold.reason || '跳过 git 初始化'}`);
+        }
+      } catch (e: any) {
+        logHere(runId, 'system', `git 初始化异常（忽略）: ${e?.message || e}`);
+      }
+    }
+
+    // Log the AGENT→Claude prompt verbatim
+    logHere(runId, 'agent_to_claude', `📤 发送给 Claude:\n${promptForClaude}`);
+
+    const resumeSessionId = run.claudeSessionId || null;
+    const outcome = await runClaudeOneRound(run, promptForClaude, allowedTools, disallowedTools, resumeSessionId);
+
+    // Reload run state because awaiting_approval may have been set inside the round
+    run = getRun(runId) as AgentRun;
+    if (!run) return;
+
+    // Persist sessionId for the next round
+    if (outcome.capturedSessionId && !run.claudeSessionId) {
+      updateRun({ id: runId, claudeSessionId: outcome.capturedSessionId });
+    }
+
+    // Capture design document if Claude wrote one this round
+    tryCaptureDesignDoc(runId, run.workingDir);
+
+    // After first round: if design doc was created, pause for review or decompose
+    if (run.currentChats === 0 && run.workingDir) {
+      const designPath = path.join(run.workingDir!, '.agent', 'design.md');
+      const existingTasks = getSubTasks(runId);
+      if (fs.existsSync(designPath) && existingTasks.length === 0) {
+        // For project tasks (maxChats > 2), pause for design review
+        if (run.maxChats > 2) {
+          updateRun({ id: runId, status: 'awaiting_design_review' });
+          logHere(runId, 'system', `📐 设计文档已生成，暂停等待审核。请在控制台确认后继续编码。`);
+          return;
+        }
+        await decomposePlan(runId, run.workingDir);
+      }
+    }
+
+    // Resume from design review
+    if (run.currentChats === 1 && (run as any).status === 'awaiting_design_review') {
+      logHere(runId, 'system', `📐 设计审核通过，继续编码阶段。`);
+      if (run.workingDir && getSubTasks(runId).length === 0) {
+        await decomposePlan(runId, run.workingDir);
+      }
+    }
+
+    // Phase 5: After decomposition, try to run independent sub-tasks in parallel
+    {
+      const readyTasks = getReadySubTasks(runId);
+      if (readyTasks.length >= 2) {
+        // Multiple independent tasks available — run them in parallel
+        const { completed, failed } = await runMultiAgentRound(runId, run);
+        if (completed > 0 || failed > 0) {
+          logHere(runId, 'agent_thought', `🤖 多 Agent 本轮完成 ${completed} 个，失败 ${failed} 个`);
+          // Re-check for more ready tasks (dependencies may have been satisfied)
+          const moreReady = getReadySubTasks(runId);
+          if (moreReady.length > 0) {
+            setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+            return;
+          }
+          // Check if all tasks are done
+          const allDone = getSubTasks(runId).every(t => t.status === 'completed' || t.status === 'failed');
+          if (allDone) {
+            concludeRun(runId, 'completed', `多 Agent 协作完成全部子任务`);
+            return;
+          }
+        }
+      }
+    }
+
+    // Update token + chat counters
+    const newChats = run.currentChats + 1;
+    const newTokens = run.currentTokens + outcome.usageTokensThisRound;
+    updateRun({ id: runId, currentTokens: newTokens, currentChats: newChats });
+
+    if (outcome.killedBySafety) {
+      // Already wrote agent_auth + status=awaiting_approval inside the round.
+      // Just stop here; resumeDeveloperAgentAfterApproval will re-enter once user decides.
+      return;
+    }
+
+    if (outcome.budgetExhausted) {
+      concludeRun(
+        runId,
+        'failed',
+        `预算 $${(run.maxBudgetUsd ?? 0).toFixed(2)} 已耗尽（本轮花费 $${outcome.costUsdThisRound.toFixed(4)}）。Claude CLI 已自行终止。`
+      );
+      return;
+    }
+
+    if (outcome.exitCode !== 0 && outcome.exitCode !== null) {
+      concludeRun(runId, 'failed', `Claude 子进程异常退出: exitCode=${outcome.exitCode}`);
+      return;
+    }
+
+    // Evaluate whether the goal is achieved
+    let review: RoundReview;
+    try {
+      const currentTask = getSubTasks(runId).find(t => t.status === 'in_progress') || null;
+      review = await reviewRoundOutcome(run, outcome.finalText, currentTask);
+    } catch (e: any) {
+      review = { isTaskFinished: false, reasoning: `评估器失败: ${e?.message || e}`, nextPromptForClaude: '' };
+    }
+    logHere(runId, 'agent_thought', `🧠 轮次评估: ${review.reasoning}${review.isTaskFinished ? ' (任务已完成)' : ''}`);
+    if (review.isTaskFinished) {
+      // Check if there are remaining sub-tasks
+      const allTasks = getSubTasks(runId);
+      const currentTask = allTasks.find(t => t.status === 'in_progress') || null;
+
+      if (currentTask) {
+        // Mark current sub-task as completed
+        updateSubTask(currentTask.id, { status: 'completed', output: review.reasoning });
+        logHere(runId, 'agent_thought', `✅ 子任务完成: 「${currentTask.title}」`);
+
+        // Find next pending sub-task
+        const nextTask = allTasks.find(t =>
+          t.status === 'pending' &&
+          (!t.dependsOn || t.dependsOn.split(',').every(depId => {
+            const depTask = allTasks.find(tt => tt.id === depId.trim() || String(parseInt(depId) - 1) === String(allTasks.indexOf(tt)));
+            return depTask?.status === 'completed';
+          }))
+        );
+
+        if (nextTask) {
+          // Start next sub-task
+          updateSubTask(nextTask.id, { status: 'in_progress' });
+          logHere(runId, 'agent_thought', `🚀 开始下一子任务: 「${nextTask.title}」`);
+          // Continue to next round instead of delivery gate
+          run = getRun(runId) as AgentRun;
+          if (!run) return;
+          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+          return;
+        }
+
+        // No more sub-tasks — all done
+        concludeRun(runId, 'completed', `全部 ${allTasks.length} 个子任务已完成。${review.reasoning}`);
+        return;
+      }
+
+      // No sub-tasks — deliver directly
+      await runDeliveryGate(runId, run, review.reasoning, newChats);
+      return;
+    }
+
+    // Not finished — mark current sub-task as still in progress
+    {
+      const allTasks = getSubTasks(runId);
+      const inProgress = allTasks.find(t => t.status === 'in_progress');
+      if (!inProgress && allTasks.length > 0) {
+        // No in-progress task yet — start the first pending one
+        const firstPending = allTasks.find(t => t.status === 'pending');
+        if (firstPending) {
+          updateSubTask(firstPending.id, { status: 'in_progress' });
+        }
+      }
+    }
+
+    // Re-check limits before scheduling next round
+    run = getRun(runId) as AgentRun;
+    if (!run) return;
+    const elapsed2 = (Date.now() - new Date(run.createdAt).getTime()) / 1000;
+    if (elapsed2 >= run.maxTime) {
+      concludeRun(runId, 'failed', `MAX execution time limit of ${run.maxTime}s exceeded.`);
+      return;
+    }
+    if (run.currentChats >= run.maxChats) {
+      concludeRun(runId, 'completed', `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).`);
+      return;
+    }
+    if (run.currentTokens >= run.maxTokens) {
+      concludeRun(runId, 'failed', `Terminated: Exceeded MAX token consumption cap (${run.maxTokens} tokens).`);
+      return;
+    }
+
+    setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+  } catch (error: any) {
+    console.error('runClaudeRealAgentStep error:', error);
+    logHere(runId, 'system', `执行异常: ${error?.message || error}`, { isSafe: false });
+    concludeRun(runId, 'failed', `Encountered execution failure: ${error?.message || error}`);
+  }
+}
+
+/**
+ * Delivery gate: when the AGENT thinks the task is done, run a verification suite
+ * (build/test commands generated by agnes) before standing the run down. Always
+ * commits the produced changes — even on verification failure — so the user can
+ * review what was attempted.
+ */
+/**
+ * Phase 4: Regression check — analyze git diff to detect unexpected changes.
+ * Returns a summary of file changes and any warnings (e.g., modifications to
+ * files that seem unrelated to the task goal).
+ */
+async function runRegressionCheck(runId: string, workingDir: string): Promise<{
+  filesChanged: number;
+  linesAdded: number;
+  linesDeleted: number;
+  warnings: string[];
+}> {
+  const result = { filesChanged: 0, linesAdded: 0, linesDeleted: 0, warnings: [] as string[] };
+
+  try {
+    // Get git diff stats
+    const { execSync } = await import('child_process');
+    const diffStat = execSync('git diff --stat HEAD', { cwd: workingDir, encoding: 'utf8', timeout: 10000 }).trim();
+
+    if (!diffStat) {
+      logHere(runId, 'verification', `🔬 回归检测：工作区无变更`);
+      return result;
+    }
+
+    // Parse diff stat for file count
+    const lines = diffStat.split('\n');
+    const statLine = lines[lines.length - 1]; // "X files changed, Y insertions(+), Z deletions(-)"
+    const changedMatch = statLine.match(/(\d+)\s+files?\s+changed/);
+    const addedMatch = statLine.match(/(\d+)\s+insertions?\s*\(\+\)/);
+    const deletedMatch = statLine.match(/(\d+)\s+deletions?\s*\(-\)/);
+
+    result.filesChanged = changedMatch ? parseInt(changedMatch[1]) : 0;
+    result.linesAdded = addedMatch ? parseInt(addedMatch[1]) : 0;
+    result.linesDeleted = deletedMatch ? parseInt(deletedMatch[1]) : 0;
+
+    // Get list of changed files
+    const diffFiles = execSync('git diff --name-status HEAD', { cwd: workingDir, encoding: 'utf8', timeout: 10000 }).trim();
+
+    // Check for suspicious changes
+    const suspiciousPatterns = [
+      { pattern: /\.env(\.|$)/i, desc: '修改了 .env 配置文件' },
+      { pattern: /\.ssh\//i, desc: '修改了 .ssh 目录内容' },
+      { pattern: /package-lock\.json|yarn\.lock|Cargo\.lock/i, desc: '修改了锁文件（可能意外更新依赖）' },
+      { pattern: /node_modules\//i, desc: '修改了 node_modules（不应该被追踪）' },
+      { pattern: /\.git/i, desc: '修改了 .git 内部文件' },
+    ];
+
+    for (const fileLine of diffFiles.split('\n')) {
+      if (!fileLine) continue;
+      const status = fileLine[0]; // A=added, M=modified, D=deleted
+      const filePath = fileLine.slice(1).trim();
+
+      for (const sp of suspiciousPatterns) {
+        if (sp.pattern.test(filePath)) {
+          result.warnings.push(`[${status === 'A' ? '新增' : status === 'D' ? '删除' : '修改'}] ${filePath} — ${sp.desc}`);
+        }
+      }
+    }
+
+    // Log summary of changes
+    if (diffFiles) {
+      logHere(runId, 'verification', `🔬 变更文件列表:\n${diffFiles.split('\n').slice(0, 20).map(l => `  ${l}`).join('\n')}${diffFiles.split('\n').length > 20 ? '\n  ... 更多' : ''}`);
+    }
+
+  } catch (e: any) {
+    logHere(runId, 'system', `回归检测 git 命令失败: ${e?.message || e}`);
+  }
+
+  return result;
+}
+
+async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, totalChats: number): Promise<void> {
+  const workingDir = run.workingDir;
+
+  // 1. Commit current changes (only if workingDir is set)
+  if (workingDir) {
+    try {
+      const commit = await commitRunChanges(workingDir, runId, run.targetGoal);
+      if (commit.committed) {
+        logHere(runId, 'git', `🌳 已提交本轮变更：${commit.filesChanged} 个文件 (sha ${commit.sha})`);
+      } else {
+        logHere(runId, 'git', `🌳 工作区无变更，跳过 commit`);
+      }
+    } catch (e: any) {
+      logHere(runId, 'system', `git commit 异常（继续验证）: ${e?.message || e}`);
+    }
+  }
+
+  // 2. Phase 4: Regression check — detect unexpected file modifications
+  if (workingDir) {
+    try {
+      const regression = await runRegressionCheck(runId, workingDir);
+      if (regression.warnings.length > 0) {
+        logHere(runId, 'verification', `⚠️ 回归检测发现 ${regression.warnings.length} 条警告:\n${regression.warnings.join('\n')}`, { isSafe: false });
+      } else {
+        logHere(runId, 'verification', `🔬 回归检测通过：${regression.filesChanged} 个文件变更，${regression.linesAdded} 行新增，${regression.linesDeleted} 行删除`);
+      }
+    } catch (e: any) {
+      logHere(runId, 'system', `回归检测失败（继续验证）: ${e?.message || e}`);
+    }
+  }
+
+  // 3. Generate verification commands and run them
+  if (!workingDir) {
+    concludeRun(runId, 'completed', `Task achieved after ${totalChats} round(s). ${reasoning} (未配置 workingDir，跳过验证)`);
+    return;
+  }
+
+  logHere(runId, 'agent_thought', `🧠 准备验证产出：分析 workingDir 中的构建体系...`);
+  let verifPlan;
+  try {
+    verifPlan = await generateVerificationCommand(run);
+  } catch (e: any) {
+    verifPlan = { hasVerification: false, commands: [], reason: `验证方案生成失败: ${e?.message || e}` };
+  }
+
+  if (!verifPlan.hasVerification || verifPlan.commands.length === 0) {
+    logHere(runId, 'verification', `⚠️ 未配置自动验证：${verifPlan.reason || '工作目录无可识别的构建体系'}`, { isSafe: true });
+    concludeRun(runId, 'completed', `Task achieved after ${totalChats} round(s). ${reasoning} (未经构建验证)`);
+    return;
+  }
+
+  logHere(runId, 'verification', `🔬 即将运行验证命令:\n${verifPlan.commands.map((c, i) => `  ${i + 1}. ${c}`).join('\n')}`);
+
+  const result = await runVerification(workingDir, verifPlan.commands);
+
+  // Generate + persist project memory regardless of verification outcome — this is what
+  // the next run reads as background. Run before concludeRun so logs stream in order.
+  try {
+    await recordProjectMemory(runId, run, reasoning, result.passed, result.output);
+  } catch (e: any) {
+    logHere(runId, 'system', `项目记忆写入失败（忽略）: ${e?.message || e}`);
+  }
+
+  if (result.passed) {
+    logHere(runId, 'verification', `🔬 ✅ 验证通过 (exit 0)\n${result.output.slice(0, 1500)}`);
+
+    // Generate acceptance report
+    try {
+      await generateAcceptanceReport(runId, run);
+    } catch (e: any) {
+      logHere(runId, 'system', `验收报告生成失败（不影响交付）: ${e?.message || e}`);
+    }
+
+    concludeRun(runId, 'completed', `Task delivered after ${totalChats} round(s). ${reasoning} (验证通过)`);
+  } else {
+    logHere(
+      runId,
+      'verification',
+      `🔬 ❌ 验证失败 (exit ${result.exitCode})\n${result.output.slice(0, 2500)}`,
+      { isSafe: false }
+    );
+    concludeRun(runId, 'failed', `Task produced changes but verification failed (exit ${result.exitCode}). Review the diff and verification output.`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Project memory: dual-write (DB + CLAUDE.md) so Claude gets project context
+// natively on the next run + the application can browse historical projects.
+// ---------------------------------------------------------------------------
+
+interface MemorySummary {
+  projectName: string;
+  techStack: string;
+  conventions: string;
+  progressThisRound: string;
+}
+
+async function summarizeMemoryFromRound(run: AgentRun, reasoning: string, verificationPassed: boolean, verificationOutput: string): Promise<MemorySummary> {
+  const reviewerModel = getSetting('selectedModel', 'agnes-2.0-flash');
+  const existing = run.workingDir ? getProjectMemory(run.workingDir) : null;
+  const sys = `你是 AGENT 的「项目记忆生成器」。一个 Claude Code 子进程刚完成了一轮开发，你需要把本轮的关键产出浓缩成 4 个字段，用于跨会话记忆。
+- projectName: 简短的项目名（推断自 workingDir 路径或目标）。
+- techStack: 技术栈摘要（语言、框架、关键依赖、构建工具）。
+- conventions: 项目约定（架构风格、命名/目录约定、测试方式）。如果还没有约定，给出一条最关键的建议。
+- progressThisRound: 本轮新增/修改了什么、是否验证通过、下一步建议。一行内（<150 字）。`;
+  const userPrompt = `项目目录：${run.workingDir || '(无)'}
+本轮目标：${run.targetGoal}
+本轮 AGENT 评估：${reasoning}
+验证：${verificationPassed ? '通过' : '失败'}
+验证输出片段：${(verificationOutput || '').slice(0, 800)}
+
+已有记忆（如有）：
+- techStack: ${existing?.techStack || '(无)'}
+- conventions: ${existing?.conventions || '(无)'}
+
+请输出 JSON：{projectName, techStack, conventions, progressThisRound}。`;
+
+  try {
+    const raw = await callUnifiedLlm({
+      systemInstruction: sys,
+      prompt: userPrompt,
+      model: reviewerModel,
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          projectName: { type: Type.STRING },
+          techStack: { type: Type.STRING },
+          conventions: { type: Type.STRING },
+          progressThisRound: { type: Type.STRING },
+        },
+        required: ['projectName', 'techStack', 'conventions', 'progressThisRound'],
+      },
+    });
+    const parsed = extractJsonFromLlm(raw, {}, 'recordProjectMemory');
+    return {
+      projectName: String(parsed.projectName || path.basename(run.workingDir || 'project')),
+      techStack: String(parsed.techStack || ''),
+      conventions: String(parsed.conventions || ''),
+      progressThisRound: String(parsed.progressThisRound || reasoning),
+    };
+  } catch (e: any) {
+    return {
+      projectName: path.basename(run.workingDir || 'project'),
+      techStack: existing?.techStack || '',
+      conventions: existing?.conventions || '',
+      progressThisRound: `[fallback] ${reasoning}（记忆生成器失败：${e?.message || e}）`,
+    };
+  }
+}
+
+function writeClaudeMd(workingDir: string, mem: { projectName: string; techStack: string; conventions: string; progress: string }): void {
+  const file = path.join(workingDir, 'CLAUDE.md');
+  const body = `# ${mem.projectName}
+
+> 本文件由 AGENT 自动维护。Claude Code 启动时会读它作为项目上下文。
+
+## 技术栈
+${mem.techStack || '(待补充)'}
+
+## 项目约定
+${mem.conventions || '(待补充)'}
+
+## 进度时间线
+${mem.progress || '(尚无进度)'}
+`;
+  try {
+    fs.writeFileSync(file, body, 'utf8');
+  } catch {
+    // best-effort — surface via caller if needed
+  }
+}
+
+async function recordProjectMemory(runId: string, run: AgentRun, reasoning: string, verificationPassed: boolean, verificationOutput: string): Promise<void> {
+  if (!run.workingDir) return;
+  const summary = await summarizeMemoryFromRound(run, reasoning, verificationPassed, verificationOutput);
+  const dateStamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  const progressLine = `[${dateStamp} run ${runId}] ${summary.progressThisRound}`;
+
+  upsertProjectMemory(run.workingDir, {
+    projectName: summary.projectName,
+    techStack: summary.techStack,
+    conventions: summary.conventions,
+    progressLine,
+  });
+
+  const refreshed = getProjectMemory(run.workingDir);
+  writeClaudeMd(run.workingDir, {
+    projectName: refreshed?.projectName || summary.projectName,
+    techStack: refreshed?.techStack || summary.techStack,
+    conventions: refreshed?.conventions || summary.conventions,
+    progress: refreshed?.progress || progressLine,
+  });
+
+  logHere(
+    runId,
+    'agent_thought',
+    `🧠 已更新项目记忆: ${summary.projectName}\n技术栈: ${summary.techStack.slice(0, 200)}\n本轮进度: ${summary.progressThisRound.slice(0, 200)}\n(已写入 DB projects 表 + workingDir/CLAUDE.md)`
+  );
+}
+
+/** Read project memory and format it as a context block for the first-round prompt. */
+export function buildMemoryContextBlock(workingDir?: string): string {
+  if (!workingDir) return '';
+  const mem = getProjectMemory(workingDir);
+  if (!mem || (!mem.techStack && !mem.conventions && !mem.progress)) return '';
+  const lines: string[] = [];
+  lines.push('# 项目已有记忆（由 AGENT 维护，跨会话保留）');
+  if (mem.projectName) lines.push(`项目名: ${mem.projectName}`);
+  if (mem.techStack) lines.push(`技术栈: ${mem.techStack}`);
+  if (mem.conventions) lines.push(`约定: ${mem.conventions}`);
+  if (mem.progress) {
+    const last = mem.progress.split('\n').slice(-5).join('\n');
+    lines.push(`最近进度:\n${last}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Check if Claude has written a design document (.agent/design.md) in this round.
+ * If found, save its path to the run's planDoc field for future reference.
+ */
+function tryCaptureDesignDoc(runId: string, workingDir?: string): void {
+  if (!workingDir) return;
+  const designPath = path.join(workingDir, '.agent', 'design.md');
+  if (fs.existsSync(designPath)) {
+    try {
+      const designContent = fs.readFileSync(designPath, 'utf8');
+      if (designContent.length > 50) {
+        // Only save if not already set
+        const run = getRun(runId);
+        if (!run?.planDoc) {
+          updateRun({ id: runId, planDoc: designPath });
+          logHere(runId, 'agent_thought', `📐 已捕获架构设计文档: ${designPath} (${designContent.length} 字)`);
+        }
+      }
+    } catch {
+      // Ignore read errors
+    }
+  }
+}
+
+/**
+ * Decompose a project goal into sub-tasks based on the design document.
+ * Called after the design phase to create a structured execution plan.
+ */
+export async function decomposePlan(runId: string, workingDir?: string): Promise<void> {
+  if (!workingDir) return;
+
+  const designPath = path.join(workingDir, '.agent', 'design.md');
+  let designContent = '';
+  if (fs.existsSync(designPath)) {
+    designContent = fs.readFileSync(designPath, 'utf8');
+  }
+
+  const run = getRun(runId);
+  if (!run) return;
+
+  logHere(runId, 'agent_thought', `🧠 正在将项目分解为可执行的子任务...`);
+
+  const decomposePrompt = `你是一个「项目拆解专家」。请根据以下项目目标和设计文档，将任务拆解为 3-8 个可独立执行的子任务。
+
+目标：${run.targetGoal}
+${designContent ? `设计文档：\n${designContent.slice(0, 3000)}` : '（暂无设计文档，请根据目标自行规划）'}
+
+每个子任务应该：
+- 有明确的标题和简短描述
+- 有清晰的验收标准（如何判断这个子任务已完成）
+- 如果依赖其他子任务，请标明依赖关系
+
+请输出 JSON 数组，每个元素包含：
+{
+  "title": "子任务标题（简短）",
+  "description": "子任务描述和验收标准",
+  "dependsOn": null 或前面子任务的序号（从1开始，无依赖则为null）
+}
+
+只输出 JSON，不要其他内容。`;
+
+  const maxRetries = 3;
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      const raw = await callUnifiedLlm({
+        prompt: decomposePrompt,
+        model: getSetting('selectedModel', 'agnes-2.0-flash'),
+        schema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              description: { type: Type.STRING },
+              dependsOn: { type: Type.NUMBER, nullable: true }
+            },
+            required: ['title', 'description']
+          }
+        }
+      });
+
+      let tasks: Array<{ title: string; description: string; dependsOn?: number | null }> = [];
+      try {
+        const m = raw?.match(/\[[\s\S]*\]/);
+        tasks = m ? JSON.parse(m[0]) : [];
+        if (!Array.isArray(tasks)) tasks = [];
+      } catch (e: any) {
+        console.warn(`[decomposePlan] Failed to parse tasks array: ${e?.message}`);
+      }
+
+      if (!Array.isArray(tasks) || tasks.length === 0) {
+        throw new Error(`LLM 返回了 ${tasks.length} 个子任务，至少需要 1 个`);
+      }
+
+      for (let i = 0; i < tasks.length; i++) {
+        const t = tasks[i];
+        if (!t.title || !t.description) {
+          throw new Error(`子任务 ${i + 1} 缺少 title 或 description`);
+        }
+      }
+
+      for (let i = 0; i < tasks.length; i++) {
+        const t = tasks[i];
+        const dependsOn = t.dependsOn ? String(t.dependsOn) : null;
+        addSubTask({
+          id: `st-${runId}-${i}`,
+          runId,
+          title: t.title,
+          description: t.description,
+          status: 'pending',
+          dependsOn,
+          orderIndex: i,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        });
+      }
+
+      logHere(runId, 'agent_thought', `📋 项目已分解为 ${tasks.length} 个子任务：\n${tasks.map((t, i) => `  ${i + 1}. ${t.title}`).join('\n')}`);
+      return;
+
+    } catch (e: any) {
+      lastError = e;
+      if (attempt < maxRetries - 1) {
+        logHere(runId, 'agent_thought', `⚠️ 任务分解第 ${attempt + 1} 次失败: ${e?.message || e}，正在重试...`);
+        await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+      }
+    }
+  }
+
+  logHere(runId, 'agent_thought', `⚠️ 任务分解失败（已重试 ${maxRetries} 次）: ${lastError?.message || '未知错误'}，将使用整体目标继续执行`);
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance Report Generation
+// Analyzes completed project and generates a comprehensive acceptance report
+// ---------------------------------------------------------------------------
+
+async function generateAcceptanceReport(runId: string, run: AgentRun): Promise<void> {
+  if (!run.workingDir) return;
+
+  logHere(runId, 'agent_thought', `📋 正在生成项目验收报告...`);
+
+  try {
+    const { execSync } = await import('child_process');
+    const fileList = execSync(
+      `find . -type f -not -path './node_modules/*' -not -path './.git/*' -not -name 'package-lock.json' -not -name '*.db' | sort`,
+      { cwd: run.workingDir, encoding: 'utf8', timeout: 10000 }
+    ).trim();
+
+    const fileCount = fileList.split('\n').filter(Boolean).length;
+    const extensions = fileList.split('\n').map(f => f.split('.').pop() || '').filter(Boolean);
+    const extCount: Record<string, number> = {};
+    extensions.forEach(e => { extCount[e] = (extCount[e] || 0) + 1; });
+
+    const subTasks = getSubTasks(runId);
+    const logs = getLogs(runId);
+
+    const reportPrompt = `你是一个「项目验收专家」。请根据以下项目信息，生成一份详细的验收报告。
+
+## 项目信息
+- 目标：${run.targetGoal}
+- 工作目录：${run.workingDir}
+- 总轮次：${run.currentChats}
+- 总 Token：${run.currentTokens}
+- 文件数：${fileCount}
+- 文件类型分布：${Object.entries(extCount).map(([k,v]) => `.${k}×${v}`).join(', ')}
+
+## 文件结构
+\`\`\`
+${fileList.slice(0, 2000)}
+\`\`\`
+
+## 子任务完成情况
+${subTasks.length > 0 ? subTasks.map(t => `- ${t.title}: ${t.status} — ${t.description.slice(0, 100)}`).join('\n') : '（无子任务分解）'}
+
+## 执行日志摘要
+${logs.filter(l => l.sender === 'result' || l.sender === 'verification').map(l => `- ${l.message.slice(0, 200)}`).join('\n')}
+
+请输出 Markdown 格式的验收报告，包含以下章节：
+
+# 项目验收报告
+
+## 1. 功能点验收清单
+（列出项目目标要求的功能，逐一标注 ✅ 已实现 / ❌ 未实现 / ⚠️ 部分实现）
+
+## 2. 主要业务流程
+（描述核心业务流程的完整性）
+
+## 3. 关键流程测试
+（标注哪些流程经过了实际测试验证）
+
+## 4. 数据库设计评分
+（满分 10 分，或标注"本项目无数据库"）
+
+## 5. API 接口清单
+（列出所有 API 端点、请求方法、功能描述）
+
+## 6. 代码质量评估
+（满分 10 分）
+
+## 7. 已知问题与改进建议
+
+## 8. 综合评分
+（满分 100 分，给出最终结论：通过 / 有条件通过 / 不通过）
+
+请只输出 Markdown 报告内容。`;
+
+    const raw = await callUnifiedLlm({
+      prompt: reportPrompt,
+      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          report: { type: Type.STRING }
+        },
+        required: ['report']
+      }
+    });
+
+    const parsed = extractJsonFromLlm(raw, {}, 'generateAcceptanceReport');
+    const reportContent = parsed.report || '验收报告生成失败';
+
+    // Save report
+    const reportDir = path.join(run.workingDir, '.agent');
+    if (!fs.existsSync(reportDir)) {
+      fs.mkdirSync(reportDir, { recursive: true });
+    }
+    const reportPath = path.join(reportDir, 'acceptance-report.md');
+    fs.writeFileSync(reportPath, reportContent, 'utf8');
+
+    logHere(runId, 'agent_thought', `📋 验收报告已生成: ${reportPath} (${reportContent.length} 字)`);
+
+  } catch (e: any) {
+    logHere(runId, 'system', `验收报告生成异常: ${e?.message || e}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: Multi-Agent Collaboration
+// Spawns parallel Claude subprocesses for independent sub-tasks.
+// ---------------------------------------------------------------------------
+
+/**
+ * Find sub-tasks that are ready to execute (all dependencies completed).
+ */
+function getReadySubTasks(runId: string): SubTask[] {
+  const allTasks = getSubTasks(runId);
+  const completedIds = new Set(
+    allTasks.filter(t => t.status === 'completed').map(t => String(t.orderIndex + 1))
+  );
+
+  return allTasks.filter(t =>
+    t.status === 'pending' &&
+    (!t.dependsOn || t.dependsOn.split(',').map(d => d.trim()).every(depId => completedIds.has(depId)))
+  );
+}
+
+/**
+ * Run multiple Claude agents in parallel for independent sub-tasks.
+ * Each agent gets a copy of the project in a temp directory, works independently,
+ * then changes are merged back via git.
+ */
+export async function runMultiAgentRound(runId: string, run: AgentRun): Promise<{ completed: number; failed: number }> {
+  const readyTasks = getReadySubTasks(runId);
+  if (readyTasks.length === 0) {
+    return { completed: 0, failed: 0 };
+  }
+
+  // Limit concurrency to avoid resource exhaustion
+  const maxParallel = Math.min(readyTasks.length, 3);
+  const batchTasks = readyTasks.slice(0, maxParallel);
+
+  logHere(runId, 'agent_thought', `🚀 启动多 Agent 并行执行：${batchTasks.length} 个独立子任务同时运行`);
+
+  const results = await Promise.allSettled(
+    batchTasks.map(task => executeSingleAgentTask(runId, run, task))
+  );
+
+  let completed = 0;
+  let failed = 0;
+
+  for (let i = 0; i < results.length; i++) {
+    const task = batchTasks[i];
+    const result = results[i];
+
+    if (result.status === 'fulfilled') {
+      updateSubTask(task.id, { status: 'completed', output: result.value });
+      logHere(runId, 'agent_thought', `✅ Agent "${task.title}" 完成`);
+      completed++;
+    } else {
+      const errorMsg = (result as PromiseRejectedResult).reason?.message || String(result.reason);
+      updateSubTask(task.id, { status: 'failed', output: `执行失败: ${errorMsg}` });
+      logHere(runId, 'agent_thought', `❌ Agent "${task.title}" 失败: ${errorMsg.slice(0, 200)}`);
+      failed++;
+    }
+  }
+
+  return { completed, failed };
+}
+
+/**
+ * Execute a single sub-task in an isolated Claude agent.
+ * Creates a temp directory, runs Claude, merges changes back.
+ */
+async function executeSingleAgentTask(runId: string, run: AgentRun, task: SubTask): Promise<string> {
+  if (!run.workingDir) {
+    throw new Error('No workingDir set — multi-agent requires a working directory');
+  }
+
+  // Create temp directory for this agent
+  const tmpDir = path.join(os.tmpdir(), `agent-${runId}-${task.id}`);
+  if (fs.existsSync(tmpDir)) {
+    await fs.promises.rm(tmpDir, { recursive: true });
+  }
+
+  // Copy project to temp directory (async to avoid blocking event loop)
+  await fs.promises.cp(run.workingDir, tmpDir, { recursive: true, force: true });
+
+  logHere(runId, 'agent_thought', `📦 Agent "${task.title}" 工作区: ${tmpDir}`);
+
+  try {
+    // Build the prompt for this sub-task
+    const allTasks = getSubTasks(runId);
+    const subTaskPrompt = `你现在负责完成以下项目的一个子任务。
+
+项目目标：${run.targetGoal}
+
+你的子任务：
+**${task.title}**
+${task.description}
+
+${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任务无前置依赖。'}
+
+请在 ${tmpDir} 目录下完成工作。完成后请在消息中报告你做了什么。`;
+
+  // Run Claude for this sub-task
+  const preauth = await reviewPreauthorization({ ...run, targetGoal: task.title });
+  const poolKey = `multi-${runId}-${task.id}`;
+  const outcome = await runClaudeOneRound(
+    { ...run, workingDir: tmpDir },
+    subTaskPrompt,
+    preauth.allowedTools,
+    preauth.disallowedTools,
+    null,
+    poolKey
+  );
+
+  if (outcome.exitCode !== 0) {
+    throw new Error(`Claude exited with code ${outcome.exitCode}`);
+  }
+
+  // ── Merge changes back via safe git strategy ──────────────────────────────
+  // Previous approach (blind copyFileSync) caused silent overwrites when
+  // parallel agents modified the same file. New approach:
+  //   1. Init git in temp dir (if not already) → commit agent's state
+  //   2. Generate diff patch against original base
+  //   3. Apply patch to main working directory with conflict detection
+  //   4. If 3-way merge succeeds, git add + commit
+  //   5. If conflict → log warning, copy the file directly (last resort)
+  try {
+    const { execSync } = await import('child_process');
+    const mainDir = run.workingDir!;
+
+    // Ensure temp dir has a git repo for diff generation
+    execSync('git init -q', { cwd: tmpDir, encoding: 'utf8', timeout: 5000 });
+    execSync('git add -A', { cwd: tmpDir, encoding: 'utf8', timeout: 5000 });
+    execSync('git commit -q -m "agent-base" --allow-empty', {
+      cwd: tmpDir, encoding: 'utf8', timeout: 10000
+    });
+
+    // Generate patch: diff against an empty base commit
+    const patch = execSync('git diff HEAD', {
+      cwd: tmpDir, encoding: 'utf8', timeout: 5000
+    });
+
+    if (!patch.trim()) {
+      logHere(runId, 'system', `📦 Agent "${task.title}" 无文件变更`);
+    } else {
+      // Write patch to temp file
+      const patchPath = path.join(os.tmpdir(), `patch-${runId}-${task.id}.diff`);
+      fs.writeFileSync(patchPath, patch);
+
+      // Try 3-way merge apply
+      try {
+        execSync(`git apply --3way "${patchPath}"`, {
+          cwd: mainDir, encoding: 'utf8', timeout: 10000
+        });
+        logHere(runId, 'system', `✅ Agent "${task.title}" 变更已合并（三方合并成功）`);
+      } catch (mergeErr: any) {
+        // 3-way merge failed — fall back to direct file copy with conflict warning
+        logHere(runId, 'system', `⚠️ Agent "${task.title}" 三方合并失败: ${mergeErr?.message || 'conflict'}，回退到直接复制`);
+        // Extract changed file list from the patch
+        const changedFiles = patch
+          .split('diff --git')
+          .filter(Boolean)
+          .map(chunk => {
+            const m = chunk.match(/--- a\/(.+)/);
+            return m ? m[1] : null;
+          })
+          .filter(Boolean);
+
+        for (const file of changedFiles) {
+          const src = path.join(tmpDir, file);
+          const copy = safeCopy(mainDir, src, file);
+          if (copy && fs.existsSync(copy.src)) {
+            await fs.promises.mkdir(path.dirname(copy.dest), { recursive: true });
+            await fs.promises.copyFile(copy.src, copy.dest);
+            logHere(runId, 'system', `  📄 覆盖文件: ${file}`);
+          } else if (!copy) {
+            logHere(runId, 'system', `  🚫 跳过不安全路径: ${file}`);
+          }
+        }
+      }
+
+      await fs.promises.unlink(patchPath);
+
+      // Commit merged changes
+      try {
+        execSync('git add -A && git commit -m "Agent: ' + task.title + '"', {
+          cwd: mainDir, encoding: 'utf8', timeout: 10000
+        });
+      } catch (e: any) {
+        const msg = String(e?.message || e?.stderr || '');
+        // Distinguish "no changes" from actual errors
+        if (msg.includes('nothing to commit') || msg.includes('no changes added')) {
+          // Expected — merge didn't produce new changes
+        } else {
+          logHere(runId, 'system', `⚠️ Agent "${task.title}" git commit 失败: ${msg.slice(0, 200)}`);
+        }
+      }
+    }
+  } catch (e: any) {
+    logHere(runId, 'system', `⚠️ Agent "${task.title}" 变更合并失败: ${e?.message}`);
+  }
+
+  return outcome.finalText || '子任务完成';
+  } finally {
+    // Guaranteed cleanup — even if the agent crashes
+    try {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+// ─── Connection Pool Status (for monitoring / debugging) ─────────────────────
+
+export function getConnectionPoolStatus(): { runId: string; state: string; sessionId: string | null; lastUsed: string }[] {
+  const result: { runId: string; state: string; sessionId: string | null; lastUsed: string }[] = [];
+  for (const [runId, conn] of claudeConnectionPool) {
+    result.push({
+      runId,
+      state: conn.state,
+      sessionId: conn.sessionId,
+      lastUsed: new Date(conn.lastUsed).toISOString()
+    });
+  }
+  return result;
+}
+
+export function getSessionIdForRun(runId: string): string | null {
+  const conn = claudeConnectionPool.get(runId);
+  if (conn && conn.sessionId) return conn.sessionId;
+  // Fallback to DB-stored session ID
+  const run = getRun(runId);
+  return run?.claudeSessionId || null;
+}

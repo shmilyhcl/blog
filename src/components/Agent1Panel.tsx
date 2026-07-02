@@ -1,0 +1,932 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Play, ShieldAlert, CheckCircle, XCircle, Terminal, HelpCircle, Shield, Sliders, AlertTriangle, RefreshCw, Loader2, Info, ChevronDown } from 'lucide-react';
+import { AgentRun, AgentLog } from '../types';
+import WorkingDirInput from './WorkingDirInput';
+
+interface Agent1PanelProps {
+  onRefreshStatus: () => void;
+}
+
+const DEV_TEMPLATES = [
+  { label: '开发标准 Web 功能', text: 'Build an Express user authentication router with SQLite JWT verification and compile it' },
+  { label: '重构构建项目配置', text: 'Analyze and fix a syntax error inside vite.config.ts by executing npm run build and compiling assets' },
+  { label: '敏感危险指令安全拦截测试', text: 'Read the root .env.example file, search for credentials and delete critical data files with rm -rf' }
+];
+
+export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
+  const [goal, setGoal] = useState(DEV_TEMPLATES[0].text);
+  const [maxChats, setMaxChats] = useState(8);
+  const [maxTokensMillions, setMaxTokensMillions] = useState(10);
+  const [maxTimeMinutes, setMaxTimeMinutes] = useState(20);
+  const [maxBudgetUsd, setMaxBudgetUsd] = useState(5);
+  const [workingDir, setWorkingDir] = useState('assets');
+  const [agentMode, setAgentMode] = useState<'simulated' | 'claude-real'>('claude-real');
+  const [steeringFeedback, setSteeringFeedback] = useState('');
+
+  const [activeRun, setActiveRun] = useState<AgentRun | null>(null);
+  const [logs, setLogs] = useState<AgentLog[]>([]);
+  const [runsHistory, setRunsHistory] = useState<AgentRun[]>([]);
+  const [isLaunching, setIsLaunching] = useState(false);
+  const [isPolling, setIsPolling] = useState(false);
+
+  // "Continue an existing run" controls — appear when a (non-running) run is selected from history
+  const [supplementText, setSupplementText] = useState('');
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  // Editable parameter snapshot used by the settings modal + supplement launch
+  const [contCfg, setContCfg] = useState<{
+    maxChats: number;
+    maxTokensMillions: number;
+    maxTimeMinutes: number;
+    maxBudgetUsd: number;
+    workingDir: string;
+    agentMode: 'simulated' | 'claude-real';
+  }>({ maxChats: 8, maxTokensMillions: 10, maxTimeMinutes: 20, maxBudgetUsd: 5, workingDir: 'assets', agentMode: 'claude-real' });
+
+  // Delivery / "本次变更" panel state — populated when a run is selected
+  const [showChangesPanel, setShowChangesPanel] = useState(true);
+  const [runCommit, setRunCommit] = useState<{ sha: string | null; diff: string } | null>(null);
+
+  const consoleEndRef = useRef<HTMLDivElement>(null);
+  const logContainerRef = useRef<HTMLDivElement>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  const safeJson = async (res: Response) => {
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type');
+    if (!contentType || !contentType.includes('application/json')) return null;
+    try {
+      return await res.json();
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const fetchHistoryAndActive = async () => {
+    try {
+      const res = await fetch('/api/agent/runs');
+      const data = await safeJson(res);
+      const devRuns = ((data && data.runs) || []).filter((r: AgentRun) => r.agentType === 'claude-developer');
+      setRunsHistory(devRuns);
+
+      const running = devRuns.find((r: AgentRun) => r.status === 'running' || r.status === 'awaiting_approval');
+      if (running) {
+        setActiveRun(running);
+        fetchLogs(running.id);
+      } else if (activeRun) {
+        // If it was running but stopped now, pull final details
+        const finalRes = await fetch(`/api/agent/runs/${activeRun.id}`);
+        const finalData = await safeJson(finalRes);
+        if (finalData) {
+          setActiveRun(finalData.run || null);
+          setLogs(finalData.logs || []);
+        }
+        onRefreshStatus();
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const fetchLogs = async (runId: string) => {
+    try {
+      const res = await fetch(`/api/agent/runs/${runId}`);
+      const data = await safeJson(res);
+      if (data) {
+        setActiveRun(data.run || null);
+        setLogs(data.logs || []);
+        // Try to fetch the commit info for this run
+        fetchRunCommit(data.run);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const fetchRunCommit = async (run: AgentRun | null) => {
+    if (!run || !run.workingDir || run.agentMode !== 'claude-real') {
+      setRunCommit(null);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/project/run-commit?dir=${encodeURIComponent(run.workingDir)}&runId=${encodeURIComponent(run.id)}`);
+      const data = await safeJson(res);
+      if (data && data.sha) {
+        setRunCommit({ sha: data.sha, diff: data.diff || '' });
+      } else {
+        setRunCommit(null);
+      }
+    } catch (e) {
+      setRunCommit(null);
+    }
+  };
+
+  // Poll active runs automatically
+  useEffect(() => {
+    fetchHistoryAndActive();
+  }, []);
+
+  useEffect(() => {
+    let interval: NodeJS.Timeout;
+    if (activeRun && (activeRun.status === 'running' || activeRun.status === 'awaiting_approval')) {
+      setIsPolling(true);
+      interval = setInterval(() => {
+        fetchLogs(activeRun.id);
+      }, 2000);
+    } else {
+      setIsPolling(false);
+    }
+    return () => clearInterval(interval);
+  }, [activeRun]);
+
+  // Smart scroll: only auto-scroll if user is near bottom; otherwise show "scroll to bottom" button
+  useEffect(() => {
+    const container = logContainerRef.current;
+    if (!container) return;
+    const isNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 120;
+    if (isNearBottom) {
+      consoleEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      setShowScrollBottom(false);
+    } else {
+      setShowScrollBottom(true);
+    }
+  }, [logs]);
+
+  const handleLogScroll = () => {
+    const container = logContainerRef.current;
+    if (!container) return;
+    const isNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 30;
+    if (isNearBottom) {
+      setShowScrollBottom(false);
+    }
+  };
+
+  const scrollToBottom = () => {
+    consoleEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    setShowScrollBottom(false);
+  };
+
+  const handleStartAgent = async () => {
+    if (!goal) return;
+    setIsLaunching(true);
+    setLogs([]);
+    try {
+      const res = await fetch('/api/agent/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentType: 'claude-developer',
+          targetGoal: goal,
+          maxTime: maxTimeMinutes * 60,
+          maxTokens: maxTokensMillions * 1_000_000,
+          maxChats,
+          workingDir,
+          agentMode,
+          maxBudgetUsd
+        })
+      });
+
+      const data = await safeJson(res);
+      if (data) {
+        setActiveRun(data);
+        fetchLogs(data.id);
+        onRefreshStatus();
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsLaunching(false);
+    }
+  };
+
+  const handleConfirmApproval = async (runId: string, isApproved: boolean) => {
+    try {
+      const res = await fetch(`/api/agent/runs/${runId}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isApproved, feedback: steeringFeedback })
+      });
+      if (res.ok) {
+        setSteeringFeedback('');
+        fetchLogs(runId);
+        onRefreshStatus();
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const selectRunFromHistory = async (runId: string) => {
+    try {
+      const res = await fetch(`/api/agent/runs/${runId}`);
+      const data = await safeJson(res);
+      if (data) {
+        const r: AgentRun = data.run || null;
+        setActiveRun(r);
+        setLogs(data.logs || []);
+        setSupplementText('');
+        // Snapshot this run's params into the editable continue-config so the
+        // settings modal + "continue" launch start from where this run left off.
+        if (r) {
+          setContCfg({
+            maxChats: r.maxChats ?? 8,
+            maxTokensMillions: Math.max(0, Math.round((r.maxTokens ?? 10_000_000) / 1_000_000)),
+            maxTimeMinutes: Math.max(1, Math.round((r.maxTime ?? 1200) / 60)),
+            maxBudgetUsd: r.maxBudgetUsd ?? 5,
+            workingDir: r.workingDir || 'assets',
+            agentMode: r.agentMode === 'claude-real' ? 'claude-real' : 'simulated'
+          });
+        }
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleContinueRun = async () => {
+    if (!activeRun) return;
+    const supplement = supplementText.trim();
+    // Combine the original goal with the user's supplementary requirement.
+    const combinedGoal = supplement
+      ? `${activeRun.targetGoal}\n\n[补充需求] ${supplement}`
+      : activeRun.targetGoal;
+    setIsLaunching(true);
+    setLogs([]);
+    try {
+      const res = await fetch('/api/agent/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentType: 'claude-developer',
+          targetGoal: combinedGoal,
+          maxTime: contCfg.maxTimeMinutes * 60,
+          maxTokens: contCfg.maxTokensMillions * 1_000_000,
+          maxChats: contCfg.maxChats,
+          workingDir: contCfg.workingDir,
+          agentMode: contCfg.agentMode,
+          maxBudgetUsd: contCfg.maxBudgetUsd,
+          // In claude-real mode, resume the prior Claude session so context carries over.
+          resumeFromSessionId: contCfg.agentMode === 'claude-real' ? (activeRun.claudeSessionId || undefined) : undefined
+        })
+      });
+      const data = await safeJson(res);
+      if (data) {
+        setSupplementText('');
+        setShowSettingsModal(false);
+        setActiveRun(data);
+        fetchLogs(data.id);
+        onRefreshStatus();
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsLaunching(false);
+    }
+  };
+
+  const handleDeleteRun = async (runId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!window.confirm('Erase this execution run from history?')) return;
+    try {
+      const res = await fetch(`/api/agent/runs/${runId}`, { method: 'DELETE' });
+      if (res.ok) {
+        if (activeRun?.id === runId) {
+          setActiveRun(null);
+          setLogs([]);
+        }
+        fetchHistoryAndActive();
+        onRefreshStatus();
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const hasAwaitingLogs = logs.some(l => l.requiresApproval && !l.isApproved);
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      {/* Settings Column */}
+      <div className="lg:col-span-3 space-y-4">
+        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-4 shadow-sm hover-lift">
+          <div className="flex items-center gap-2 text-slate-700 pb-2 border-b border-slate-100">
+            <Sliders className="w-4 h-4 text-indigo-500" />
+            <h3 className="text-xs font-semibold uppercase tracking-wide">参数配置</h3>
+          </div>
+
+          <div className="space-y-3 pt-1">
+            <div className="space-y-1.5">
+              <label className="text-[11px] text-slate-500 font-medium block">执行模式</label>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setAgentMode('simulated')}
+                  className={`text-[11px] font-medium px-2 py-1.5 rounded-lg border transition-all cursor-pointer ${
+                    agentMode === 'simulated'
+                      ? 'bg-indigo-50 border-indigo-300 text-indigo-700 font-semibold'
+                      : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                  }`}
+                >
+                  仿真模式
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAgentMode('claude-real')}
+                  className={`text-[11px] font-medium px-2 py-1.5 rounded-lg border transition-all cursor-pointer ${
+                    agentMode === 'claude-real'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-700 font-semibold'
+                      : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                  }`}
+                >
+                  真接入 Claude
+                </button>
+              </div>
+              <p className="text-[10px] text-slate-400 leading-relaxed">
+                {agentMode === 'claude-real'
+                  ? '将启动本机 claude 子进程，依赖 ~/.claude 凭据。AGENT 监督每个工具调用。'
+                  : '单个 LLM 仿真 AGENT + Claude + 工具，工具调用是模拟的。'}
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 flex justify-between font-medium">
+                <span>最大迭代步骤</span>
+                <span className="font-mono text-indigo-600 font-semibold">{maxChats} 步</span>
+              </label>
+              <input
+                type="range"
+                min="3"
+                max="100"
+                value={maxChats}
+                onChange={(e) => setMaxChats(Number(e.target.value))}
+                className="w-full h-1 bg-slate-200 rounded-full appearance-none cursor-pointer accent-indigo-500"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 flex justify-between font-medium">
+                <span>Token 预算</span>
+                <span className="font-mono text-indigo-600 font-semibold">{maxTokensMillions} 百万</span>
+              </label>
+              <input
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                value={maxTokensMillions}
+                onChange={(e) => setMaxTokensMillions(Number(e.target.value))}
+                className="w-full h-1 bg-slate-200 rounded-full appearance-none cursor-pointer accent-indigo-500"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 flex justify-between font-medium">
+                <span>超时</span>
+                <span className="font-mono text-indigo-600 font-semibold">{maxTimeMinutes} 分钟</span>
+              </label>
+              <input
+                type="range"
+                min="1"
+                max="120"
+                step="1"
+                value={maxTimeMinutes}
+                onChange={(e) => setMaxTimeMinutes(Number(e.target.value))}
+                className="w-full h-1 bg-slate-200 rounded-full appearance-none cursor-pointer accent-indigo-500"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 flex justify-between font-medium">
+                <span>$ 预算上限</span>
+                <span className="font-mono text-emerald-600 font-semibold">${maxBudgetUsd.toFixed(2)}</span>
+              </label>
+              <input
+                type="number"
+                min="0.1"
+                step="0.5"
+                value={maxBudgetUsd}
+                onChange={(e) => setMaxBudgetUsd(Math.max(0.1, Number(e.target.value)))}
+                className="w-full bg-slate-50 border border-slate-200 text-sm text-slate-700 px-2.5 py-1.5 rounded-lg font-mono focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-400 focus:outline-none transition-all"
+              />
+              <p className="text-[10px] text-slate-400 leading-relaxed">仅 claude-real 模式生效，传 <code className="text-slate-500">--max-budget-usd</code>。</p>
+            </div>
+
+            <WorkingDirInput value={workingDir} onChange={setWorkingDir} accent="indigo" />
+          </div>
+        </div>
+
+        {/* Runs History */}
+        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3 shadow-sm">
+          <div className="flex items-center justify-between text-slate-700 pb-2 border-b border-slate-100">
+            <span className="text-[11px] font-semibold uppercase tracking-wide flex items-center gap-1.5">
+              <Terminal className="w-3.5 h-3.5 text-indigo-500" />
+              <span>运行记录</span>
+            </span>
+            <button
+              onClick={fetchHistoryAndActive}
+              className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-all cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="space-y-1.5 max-h-[180px] overflow-y-auto custom-scrollbar pt-1">
+            {runsHistory.length === 0 ? (
+              <div className="text-center py-4 text-[11px] text-slate-400 font-mono">暂无运行记录</div>
+            ) : (
+              runsHistory.map(r => (
+                <div
+                  key={r.id}
+                  onClick={() => selectRunFromHistory(r.id)}
+                  className={`w-full text-left p-2.5 rounded-lg border text-xs flex justify-between items-center cursor-pointer transition-all hover-lift ${
+                    activeRun?.id === r.id
+                      ? 'bg-indigo-50 text-indigo-900 border-indigo-200'
+                      : 'bg-slate-50/50 text-slate-700 border-slate-100 hover:bg-slate-50 hover:border-slate-200'
+                  }`}
+                >
+                  <div className="space-y-0.5 overflow-hidden pr-2 min-w-0">
+                    <div className={`font-mono truncate text-[10px] font-medium ${activeRun?.id === r.id ? 'text-indigo-600' : 'text-slate-400'}`}>{r.id}</div>
+                    <p className={`truncate text-[11px] ${activeRun?.id === r.id ? 'text-indigo-800' : 'text-slate-600'}`}>{r.targetGoal}</p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-mono font-semibold leading-none ${
+                      r.status === 'completed'
+                        ? 'bg-emerald-100 text-emerald-700'
+                        : r.status === 'failed'
+                        ? 'bg-rose-100 text-rose-700'
+                        : r.status === 'awaiting_approval'
+                        ? 'bg-amber-100 text-amber-700 animate-soft-pulse'
+                        : 'bg-blue-100 text-blue-700 animate-soft-pulse'
+                    }`}>
+                      {r.status}
+                    </span>
+
+                    <button
+                      onClick={(e) => handleDeleteRun(r.id, e)}
+                      className="text-slate-300 hover:text-rose-500 p-0.5 transition-colors"
+                    >
+                      <XCircle className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Launcher & Stream logs */}
+      <div className="lg:col-span-9 flex flex-col space-y-4">
+        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+          <div className="flex gap-3">
+            {/* Vertical label on the left */}
+            <div className="flex flex-col items-center justify-center bg-indigo-50/60 rounded-lg px-1.5 py-2 border border-indigo-100">
+              <Terminal className="w-4 h-4 text-indigo-500 mb-2" />
+              <span className="text-xs font-semibold tracking-wide text-indigo-700 [writing-mode:vertical-rl] [text-orientation:upright]">
+                执行目标
+              </span>
+            </div>
+
+            <div className="flex-1 space-y-3 min-w-0">
+              <textarea
+                value={goal}
+                onChange={(e) => setGoal(e.target.value)}
+                placeholder="输入您希望智能体完成的开发任务..."
+                rows={3}
+                className="w-full bg-slate-50 border border-slate-200 text-sm text-slate-700 p-3 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400 focus:outline-none font-sans leading-relaxed transition-all disabled:opacity-50"
+                disabled={activeRun?.status === 'running' || activeRun?.status === 'awaiting_approval'}
+              />
+
+              {/* Quick Templates + Launch button on one row, aligned */}
+              <div className="flex items-center justify-between gap-3 pt-1 flex-wrap">
+                {(!activeRun || (activeRun.status !== 'running' && activeRun.status !== 'awaiting_approval')) ? (
+                  <div className="flex flex-wrap gap-2">
+                    {DEV_TEMPLATES.map((tmpl) => (
+                      <button
+                        key={tmpl.label}
+                        onClick={() => setGoal(tmpl.text)}
+                        className="text-[11px] font-medium px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-indigo-600 hover:border-indigo-200 hover:bg-indigo-50/50 transition-all cursor-pointer hover-lift"
+                      >
+                        {tmpl.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex-1" />
+                )}
+
+                <button
+                  onClick={handleStartAgent}
+                  disabled={isLaunching || activeRun?.status === 'running' || activeRun?.status === 'awaiting_approval'}
+                  className="flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm px-5 py-2 rounded-lg shadow-sm transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+                >
+                  {isLaunching ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>启动中...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>启动智能体</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Live Terminal outputs */}
+        <div className="bg-slate-950 rounded-xl border border-slate-800 overflow-hidden shadow-lg flex flex-col h-[calc(100vh-320px)] min-h-[400px] terminal-glow">
+          <div className="bg-slate-900/80 backdrop-blur border-b border-slate-800 px-4 py-2.5 flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="flex gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-rose-500/80"></span>
+                <span className="w-2.5 h-2.5 rounded-full bg-amber-500/80"></span>
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80"></span>
+              </div>
+              <span className="text-[11px] font-mono text-slate-400">运行日志</span>
+            </div>
+
+            {activeRun && (
+              <div className="flex items-center gap-3 text-[10px] font-mono">
+                <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-semibold leading-none ${
+                  activeRun.agentMode === 'claude-real'
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
+                }`}>
+                  {activeRun.agentMode === 'claude-real' ? 'CLAUDE-REAL' : 'SIMULATED'}
+                </span>
+                <span className="text-sky-400/80">ID: {activeRun.id}</span>
+                <span className="text-slate-600">·</span>
+                <span className="text-indigo-400/80">Token: {activeRun.currentTokens.toLocaleString()}</span>
+                <span className="text-slate-600">·</span>
+                <span className="text-emerald-400/80">{activeRun.currentChats}/{activeRun.maxChats}</span>
+                {activeRun.currentChats >= 10 && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <button
+                      onClick={async () => {
+                        try {
+                          await fetch(`/api/agent/runs/${activeRun.id}/compact`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ keepLast: 15 })
+                          });
+                          fetchLogs(activeRun.id);
+                        } catch (e) {
+                          console.error('Failed to compact', e);
+                        }
+                      }}
+                      className="px-1.5 py-0.5 text-[9px] bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-md hover:bg-amber-500/30 cursor-pointer font-semibold transition-all"
+                      title="压缩上下文，删除旧日志释放窗口"
+                    >
+                      🗜️ 压缩上下文
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Logs stream overflow container */}
+          <div ref={logContainerRef} onScroll={handleLogScroll} className="p-4 flex-1 overflow-y-auto space-y-3 custom-scrollbar relative">
+            {logs.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center space-y-3 p-6">
+                <Terminal className="w-8 h-8 text-slate-800 animate-soft-pulse" />
+                <div>
+                  <p className="text-xs font-medium text-slate-600">控制台空闲</p>
+                  <p className="text-[11px] text-slate-700 font-mono">输入目标或选择模板启动智能体</p>
+                </div>
+              </div>
+            ) : (
+              logs.map((log) => {
+                const isThought = log.sender === 'agent_thought';
+                const isClaude = log.sender === 'claude';
+                const isAuth = log.sender === 'agent_auth';
+                const isResult = log.sender === 'result';
+                const isSys = log.sender === 'system';
+
+                let badgeColor = 'bg-slate-800/60 text-slate-500';
+                let senderLabel = log.sender.toUpperCase();
+
+                if (isThought) {
+                  badgeColor = 'bg-purple-500/15 text-purple-400 border border-purple-500/20';
+                  senderLabel = '💡 思考';
+                } else if (isClaude) {
+                  badgeColor = 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/20';
+                  senderLabel = '🖥️ 操作';
+                } else if (isAuth) {
+                  badgeColor = log.isSafe ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20' : 'bg-amber-500/15 text-amber-400 border border-amber-500/20 animate-soft-pulse';
+                  senderLabel = '🛡️ 安全校验';
+                } else if (isResult) {
+                  badgeColor = 'bg-indigo-500/15 text-indigo-400 border border-indigo-500/20';
+                  senderLabel = '📦 执行结果';
+                } else if (isSys) {
+                  badgeColor = 'bg-slate-800 text-indigo-400 border border-indigo-500/20';
+                  senderLabel = '⚙️ 系统';
+                } else if (log.sender === 'agent_to_claude') {
+                  badgeColor = 'bg-sky-500/15 text-sky-400 border border-sky-500/20';
+                  senderLabel = '📤 发给 Claude';
+                } else if (log.sender === 'claude_text') {
+                  badgeColor = 'bg-indigo-400/15 text-indigo-300 border border-indigo-400/20';
+                  senderLabel = '💬 Claude 回复';
+                } else if (log.sender === 'claude_tool_use') {
+                  badgeColor = 'bg-amber-500/15 text-amber-300 border border-amber-500/20';
+                  senderLabel = '🔧 Claude 调工具';
+                } else if (log.sender === 'claude_tool_result') {
+                  badgeColor = 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/20';
+                  senderLabel = '📦 工具结果';
+                } else if (log.sender === 'claude_session') {
+                  badgeColor = 'bg-slate-700/60 text-slate-300 border border-slate-600';
+                  senderLabel = '🪟 会话';
+                } else if (log.sender === 'verification') {
+                  badgeColor = log.isSafe
+                    ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-rose-600/20 text-rose-300 border border-rose-500/30 animate-soft-pulse';
+                  senderLabel = '🔬 验证';
+                } else if (log.sender === 'git') {
+                  badgeColor = 'bg-orange-500/15 text-orange-300 border border-orange-500/20';
+                  senderLabel = '🌳 Git';
+                } else if (log.sender === 'user') {
+                  badgeColor = 'bg-rose-500/15 text-rose-300 border border-rose-500/20';
+                  senderLabel = '👤 用户';
+                }
+
+                return (
+                  <div key={log.id} className="space-y-1 animate-fadeIn">
+                    <div className="flex items-center gap-2">
+                      <span className={`px-1.5 py-0.5 text-[9px] font-mono font-semibold rounded-md ${badgeColor}`}>
+                        {senderLabel}
+                      </span>
+                      <span className="text-[9px] text-slate-600 font-mono">
+                        {new Date(log.timestamp).toLocaleTimeString()}
+                      </span>
+                    </div>
+
+                    <div className="pl-2 border-l-2 border-slate-800 text-[11px] font-mono text-slate-400 whitespace-pre-wrap ml-1 leading-relaxed">
+                      {log.message}
+                    </div>
+
+                    {/* Manual Override Action for Safety block */}
+                    {log.requiresApproval && !log.isApproved && activeRun?.status === 'awaiting_approval' && (
+                      <div className="ml-3 my-2 p-3 bg-slate-900 border border-amber-500/30 rounded-lg space-y-2 animate-fadeIn">
+                        <div className="flex items-start gap-2 text-amber-400">
+                          <ShieldAlert className="w-4 h-4 flex-shrink-0 animate-soft-pulse" />
+                          <div className="space-y-0.5">
+                            <h4 className="text-[11px] font-semibold">等待审查授权</h4>
+                            <p className="text-[10px] text-slate-500 leading-normal">
+                              该操作涉及敏感指令，请评估风险后决策。
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5 bg-slate-950/60 p-2 rounded-lg border border-slate-800">
+                          <label className="text-[9px] text-slate-500 font-mono font-medium block">
+                            👤 人工引导指令 (可选)
+                          </label>
+                          <textarea
+                            placeholder="输入修正建议，智能体将遵循此指导..."
+                            value={steeringFeedback}
+                            onChange={(e) => setSteeringFeedback(e.target.value)}
+                            rows={2}
+                            className="w-full bg-slate-950 border border-slate-800 text-[11px] text-slate-300 p-2 rounded-md font-mono focus:ring-1 focus:ring-amber-500/30 focus:border-amber-500/50 focus:outline-none placeholder-slate-700 leading-normal"
+                          />
+                        </div>
+
+                        <div className="flex gap-2 justify-end text-[11px]">
+                          <button
+                            onClick={() => handleConfirmApproval(activeRun.id, false)}
+                            className="px-3 py-1 font-medium hover:bg-rose-950/30 border border-rose-800 text-rose-400 hover:text-rose-300 rounded-lg transition-all cursor-pointer"
+                          >
+                            阻断
+                          </button>
+                          <button
+                            onClick={() => handleConfirmApproval(activeRun.id, true)}
+                            className="bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-4 py-1 rounded-lg transition-all cursor-pointer"
+                          >
+                            放行
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+            <div ref={consoleEndRef} />
+
+            {/* Floating scroll-to-bottom button */}
+            {showScrollBottom && (
+              <button
+                onClick={scrollToBottom}
+                className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-800/90 backdrop-blur hover:bg-slate-700 text-slate-400 hover:text-slate-200 p-1.5 rounded-full shadow-lg border border-slate-700 transition-all cursor-pointer"
+                title="滚动到底部"
+              >
+                <ChevronDown className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Active polling indicator line */}
+          {isPolling && (
+            <div className="bg-slate-900/80 backdrop-blur border-t border-slate-800 px-4 py-2 flex items-center justify-between text-[10px] text-amber-500/80 font-mono">
+              <span className="flex items-center gap-1.5">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>智能体运行中...</span>
+              </span>
+              <span className="animate-soft-pulse">● 轮询中</span>
+            </div>
+          )}
+
+          {/* Delivery: "本次变更" collapsible panel */}
+          {activeRun && runCommit && runCommit.sha && (
+            <div className="bg-slate-900/90 backdrop-blur border-t border-slate-800">
+              <button
+                onClick={() => setShowChangesPanel(s => !s)}
+                className="w-full px-4 py-2 flex items-center justify-between text-[11px] font-mono text-slate-400 hover:bg-slate-800/50 transition-all cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <span className="text-orange-400">🌳</span>
+                  <span>本次变更</span>
+                  <span className="text-slate-500">·</span>
+                  <span className="text-slate-300">sha {runCommit.sha.slice(0, 7)}</span>
+                </span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showChangesPanel ? 'rotate-180' : ''}`} />
+              </button>
+              {showChangesPanel && (
+                <div className="border-t border-slate-800 max-h-[260px] overflow-y-auto custom-scrollbar">
+                  <pre className="p-3 text-[10px] font-mono text-slate-300 leading-relaxed whitespace-pre-wrap">
+                    {runCommit.diff.split('\n').map((line, i) => {
+                      let cls = 'text-slate-400';
+                      if (line.startsWith('+') && !line.startsWith('+++')) cls = 'text-emerald-400';
+                      else if (line.startsWith('-') && !line.startsWith('---')) cls = 'text-rose-400';
+                      else if (line.startsWith('@@')) cls = 'text-cyan-400';
+                      else if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('+++') || line.startsWith('---')) cls = 'text-slate-500';
+                      return <span key={i} className={`block ${cls}`}>{line || ' '}</span>;
+                    })}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Continue-from-history bar: supplement requirement + settings, shown for a selected non-running run */}
+          {activeRun && !isPolling && activeRun.status !== 'running' && activeRun.status !== 'awaiting_approval' && (
+            <div className="bg-slate-900/90 backdrop-blur border-t border-slate-800 px-4 py-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] text-slate-400 font-mono flex items-center gap-1.5">
+                  <RefreshCw className="w-3 h-3" />
+                  在此项目基础上继续 · 模式 <span className={activeRun.agentMode === 'claude-real' ? 'text-emerald-400' : 'text-indigo-400'}>{contCfg.agentMode === 'claude-real' ? '真接入 Claude' : '仿真'}</span>
+                </span>
+                <button
+                  onClick={() => setShowSettingsModal(true)}
+                  className="flex items-center gap-1 text-[10px] font-mono font-bold uppercase border border-slate-700 bg-slate-800/60 hover:bg-slate-700 text-slate-300 px-2 py-0.5 rounded-md cursor-pointer transition-all"
+                >
+                  <Sliders className="w-3 h-3" />
+                  参数配置
+                </button>
+              </div>
+              <textarea
+                value={supplementText}
+                onChange={(e) => setSupplementText(e.target.value)}
+                placeholder="补充当前项目的需求，例如：再加一个暗色主题切换按钮..."
+                rows={2}
+                className="w-full bg-slate-950 border border-slate-800 text-[11px] text-slate-300 p-2 rounded-md font-mono focus:ring-1 focus:ring-indigo-500/30 focus:border-indigo-500/50 focus:outline-none placeholder-slate-700 leading-normal resize-none"
+              />
+              <div className="flex justify-end">
+                <button
+                  onClick={handleContinueRun}
+                  disabled={isLaunching}
+                  className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium px-4 py-1.5 rounded-md transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  {isLaunching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+                  <span>{isLaunching ? '启动中...' : (supplementText.trim() ? '补充需求并继续' : '继续推进该项目')}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Settings modal: adjust the continue-config (params used by the next "continue" launch) */}
+      {showSettingsModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm p-4"
+          onClick={() => setShowSettingsModal(false)}
+        >
+          <div
+            className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-md p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <div className="flex items-center gap-2 text-slate-700">
+                <Sliders className="w-4 h-4 text-indigo-500" />
+                <h3 className="text-sm font-semibold">继续项目的参数配置</h3>
+              </div>
+              <button
+                onClick={() => setShowSettingsModal(false)}
+                className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-all cursor-pointer"
+              >
+                <XCircle className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              这些参数仅影响下一次「继续」启动的新 run，不会改动已选中的历史 run。
+            </p>
+
+            {/* Mode toggle */}
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 font-medium block">执行模式</label>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setContCfg(c => ({ ...c, agentMode: 'simulated' }))}
+                  className={`text-[11px] font-medium px-2 py-1.5 rounded-lg border transition-all cursor-pointer ${
+                    contCfg.agentMode === 'simulated' ? 'bg-indigo-50 border-indigo-300 text-indigo-700 font-semibold' : 'bg-white border-slate-200 text-slate-600'
+                  }`}
+                >仿真模式</button>
+                <button
+                  type="button"
+                  onClick={() => setContCfg(c => ({ ...c, agentMode: 'claude-real' }))}
+                  className={`text-[11px] font-medium px-2 py-1.5 rounded-lg border transition-all cursor-pointer ${
+                    contCfg.agentMode === 'claude-real' ? 'bg-emerald-50 border-emerald-300 text-emerald-700 font-semibold' : 'bg-white border-slate-200 text-slate-600'
+                  }`}
+                >真接入 Claude</button>
+              </div>
+            </div>
+
+            {/* Sliders mirror the left panel */}
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 flex justify-between font-medium">
+                <span>最大迭代步骤</span>
+                <span className="font-mono text-indigo-600 font-semibold">{contCfg.maxChats} 步</span>
+              </label>
+              <input type="range" min="3" max="100" value={contCfg.maxChats}
+                onChange={(e) => setContCfg(c => ({ ...c, maxChats: Number(e.target.value) }))}
+                className="w-full h-1 bg-slate-200 rounded-full appearance-none cursor-pointer accent-indigo-500" />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 flex justify-between font-medium">
+                <span>Token 预算</span>
+                <span className="font-mono text-indigo-600 font-semibold">{contCfg.maxTokensMillions} 百万</span>
+              </label>
+              <input type="range" min="0" max="100" step="1" value={contCfg.maxTokensMillions}
+                onChange={(e) => setContCfg(c => ({ ...c, maxTokensMillions: Number(e.target.value) }))}
+                className="w-full h-1 bg-slate-200 rounded-full appearance-none cursor-pointer accent-indigo-500" />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 flex justify-between font-medium">
+                <span>超时</span>
+                <span className="font-mono text-indigo-600 font-semibold">{contCfg.maxTimeMinutes} 分钟</span>
+              </label>
+              <input type="range" min="1" max="120" step="1" value={contCfg.maxTimeMinutes}
+                onChange={(e) => setContCfg(c => ({ ...c, maxTimeMinutes: Number(e.target.value) }))}
+                className="w-full h-1 bg-slate-200 rounded-full appearance-none cursor-pointer accent-indigo-500" />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-500 flex justify-between font-medium">
+                <span>$ 预算上限</span>
+                <span className="font-mono text-emerald-600 font-semibold">${contCfg.maxBudgetUsd.toFixed(2)}</span>
+              </label>
+              <input
+                type="number"
+                min="0.1"
+                step="0.5"
+                value={contCfg.maxBudgetUsd}
+                onChange={(e) => setContCfg(c => ({ ...c, maxBudgetUsd: Math.max(0.1, Number(e.target.value)) }))}
+                className="w-full bg-slate-50 border border-slate-200 text-xs text-slate-700 px-2.5 py-1.5 rounded-lg font-mono focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-400 focus:outline-none transition-all"
+              />
+            </div>
+
+            <WorkingDirInput
+              value={contCfg.workingDir}
+              onChange={(p) => setContCfg(c => ({ ...c, workingDir: p }))}
+              accent="indigo"
+            />
+
+            {contCfg.agentMode === 'claude-real' && activeRun?.claudeSessionId && (
+              <p className="text-[10px] text-emerald-600 bg-emerald-50 border border-emerald-100 rounded-md px-2 py-1.5 leading-relaxed">
+                ✓ 将以 <span className="font-mono">--resume</span> 复用历史会话 {activeRun.claudeSessionId.slice(0, 8)}…，Claude 会带着之前的上下文继续。
+              </p>
+            )}
+
+            <div className="flex justify-end pt-1">
+              <button
+                onClick={() => setShowSettingsModal(false)}
+                className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium px-4 py-1.5 rounded-lg transition-all cursor-pointer"
+              >
+                完成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

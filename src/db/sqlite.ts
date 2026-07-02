@@ -1,0 +1,530 @@
+import Database from 'better-sqlite3';
+import { AgentRun, AgentLog, CronSchedule, CollectedItem, SubTask } from '../types';
+import path from 'path';
+
+let db: any;
+
+export function initDb() {
+  if (db) return db;
+
+  const dbPath = path.resolve(process.cwd(), 'data.db');
+  db = new Database(dbPath);
+
+  // Enable WAL mode for better concurrency (readers don't block writers)
+  db.pragma('journal_mode = WAL');
+  // Busy timeout: wait up to 5s instead of failing immediately on lock
+  db.pragma('busy_timeout = 5000');
+  // Synchronous mode: NORMAL balances safety and performance
+  db.pragma('synchronous = NORMAL');
+  // Enable foreign keys
+  db.pragma('foreign_keys = ON');
+
+  // Create tables if they do not exist
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS runs (
+      id TEXT PRIMARY KEY,
+      agentType TEXT NOT NULL,
+      targetGoal TEXT NOT NULL,
+      status TEXT NOT NULL,
+      maxTime INTEGER NOT NULL,
+      maxTokens INTEGER NOT NULL,
+      maxChats INTEGER NOT NULL,
+      currentTokens INTEGER NOT NULL,
+      currentChats INTEGER NOT NULL,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS logs (
+      id TEXT PRIMARY KEY,
+      runId TEXT NOT NULL,
+      sender TEXT NOT NULL,
+      message TEXT NOT NULL,
+      isSafe INTEGER NOT NULL DEFAULT 1,
+      requiresApproval INTEGER NOT NULL DEFAULT 0,
+      isApproved INTEGER NOT NULL DEFAULT 0,
+      timestamp TEXT NOT NULL,
+      FOREIGN KEY(runId) REFERENCES runs(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS cron_schedules (
+      id TEXT PRIMARY KEY,
+      scheduleName TEXT NOT NULL,
+      cronExpr TEXT NOT NULL,
+      targetTask TEXT NOT NULL,
+      lastRun TEXT,
+      isActive INTEGER NOT NULL DEFAULT 0,
+      maxItems INTEGER NOT NULL DEFAULT 5
+    );
+
+    CREATE TABLE IF NOT EXISTS collected_items (
+      id TEXT PRIMARY KEY,
+      source TEXT NOT NULL,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      timestamp TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS system_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS projects (
+      workingDir TEXT PRIMARY KEY,
+      projectName TEXT,
+      techStack TEXT,
+      conventions TEXT,
+      progress TEXT,
+      lastUpdated TEXT,
+      totalRuns INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS sub_tasks (
+      id TEXT PRIMARY KEY,
+      runId TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      dependsOn TEXT,
+      output TEXT,
+      orderIndex INTEGER NOT NULL DEFAULT 0,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      FOREIGN KEY (runId) REFERENCES runs(id)
+    );
+  `);
+
+  // Run graceful migration migrations for possible stale SQLite schemas
+  try {
+    db.exec('ALTER TABLE cron_schedules ADD COLUMN maxItems INTEGER NOT NULL DEFAULT 5');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN workingDir TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE cron_schedules ADD COLUMN quotaSince TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE cron_schedules ADD COLUMN workingDir TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN agentMode TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN claudeSessionId TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN maxBudgetUsd REAL');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN planDoc TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+
+  // Seed default data
+  const schedulesCount = db.prepare('SELECT COUNT(*) as count FROM cron_schedules').get() as { count: number };
+  if (schedulesCount.count === 0) {
+    const defaultSchedules = [
+      {
+        id: '1',
+        scheduleName: 'Tech AI News Monitor',
+        cronExpr: 'Every 30 seconds',
+        targetTask: 'Extract 5 hot AI developer tool headlines from TechCrunch',
+        lastRun: null,
+        isActive: 0,
+        maxItems: 5
+      },
+      {
+        id: '2',
+        scheduleName: 'Weekly Report Crawler',
+        cronExpr: 'Every minute',
+        targetTask: 'Compile latest 3 LLM scaling news updates and write Markdown report',
+        lastRun: null,
+        isActive: 0,
+        maxItems: 3
+      }
+    ];
+
+    const stmt = db.prepare(`
+      INSERT INTO cron_schedules (id, scheduleName, cronExpr, targetTask, lastRun, isActive, maxItems)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const schedule of defaultSchedules) {
+      stmt.run(
+        schedule.id,
+        schedule.scheduleName,
+        schedule.cronExpr,
+        schedule.targetTask,
+        schedule.lastRun,
+        schedule.isActive,
+        schedule.maxItems
+      );
+    }
+  }
+
+  return db;
+}
+
+// Database query helpers
+export function getRuns(): AgentRun[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM runs ORDER BY createdAt DESC').all() as AgentRun[];
+}
+
+export function getRun(id: string): AgentRun | undefined {
+  if (!id) return undefined;
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM runs WHERE id = ?').get(id) as AgentRun | undefined;
+}
+
+export function createRun(run: AgentRun) {
+  const localDb = initDb();
+  const stmt = localDb.prepare(`
+    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    run.id,
+    run.agentType ?? 'claude-developer',
+    run.targetGoal ?? '',
+    run.status ?? 'failed',
+    run.maxTime ?? 120,
+    run.maxTokens ?? 20000,
+    run.maxChats ?? 10,
+    run.currentTokens ?? 0,
+    run.currentChats ?? 0,
+    run.createdAt ?? new Date().toISOString(),
+    run.updatedAt ?? new Date().toISOString(),
+    run.workingDir ?? null,
+    run.agentMode ?? 'simulated',
+    run.claudeSessionId ?? null,
+    run.maxBudgetUsd ?? null
+  );
+}
+
+export function updateRun(run: Partial<AgentRun> & { id: string }) {
+  if (!run.id) return;
+  const localDb = initDb();
+  const current = getRun(run.id);
+  if (!current) return;
+
+  const merged = { ...current, ...run, updatedAt: new Date().toISOString() };
+  const stmt = localDb.prepare(`
+    UPDATE runs
+    SET status = ?, currentTokens = ?, currentChats = ?, updatedAt = ?, claudeSessionId = ?, maxBudgetUsd = ?
+    WHERE id = ?
+  `);
+  stmt.run(
+    merged.status ?? 'failed',
+    merged.currentTokens ?? 0,
+    merged.currentChats ?? 0,
+    merged.updatedAt ?? new Date().toISOString(),
+    merged.claudeSessionId ?? null,
+    merged.maxBudgetUsd ?? null,
+    merged.id
+  );
+}
+
+export function deleteRun(id: string) {
+  if (!id) return;
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM runs WHERE id = ?').run(id);
+}
+
+export function getLogs(runId: string): AgentLog[] {
+  if (!runId) return [];
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM logs WHERE runId = ? ORDER BY timestamp ASC').all(runId) as AgentLog[];
+}
+
+export function createLog(log: AgentLog) {
+  const localDb = initDb();
+  const stmt = localDb.prepare(`
+    INSERT INTO logs (id, runId, sender, message, isSafe, requiresApproval, isApproved, timestamp)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    log.id ?? Math.random().toString(36).substring(2, 9),
+    log.runId ?? '',
+    log.sender ?? 'system',
+    log.message ?? '',
+    log.isSafe ? 1 : 0,
+    log.requiresApproval ? 1 : 0,
+    log.isApproved ? 1 : 0,
+    log.timestamp ?? new Date().toISOString()
+  );
+}
+
+export function updateLogApproval(id: string, isApproved: boolean) {
+  if (!id) return;
+  const localDb = initDb();
+  const stmt = localDb.prepare('UPDATE logs SET isApproved = ? WHERE id = ?');
+  stmt.run(isApproved ? 1 : 0, id);
+}
+
+export function getCronSchedules(): CronSchedule[] {
+  const localDb = initDb();
+  const rows = localDb.prepare('SELECT * FROM cron_schedules').all() as any[];
+  return rows.map(r => ({
+    ...r,
+    isActive: !!r.isActive
+  }));
+}
+
+export function updateCronSchedule(schedule: CronSchedule) {
+  const localDb = initDb();
+  const stmt = localDb.prepare(`
+    UPDATE cron_schedules
+    SET scheduleName = ?, cronExpr = ?, targetTask = ?, lastRun = ?, isActive = ?, maxItems = ?, quotaSince = ?, workingDir = ?
+    WHERE id = ?
+  `);
+  stmt.run(
+    schedule.scheduleName ?? '',
+    schedule.cronExpr ?? '',
+    schedule.targetTask ?? '',
+    schedule.lastRun ?? null,
+    schedule.isActive ? 1 : 0,
+    schedule.maxItems ?? 5,
+    schedule.quotaSince ?? null,
+    schedule.workingDir ?? null,
+    schedule.id
+  );
+}
+
+// Count collected items since a given ISO timestamp (inclusive). Used to enforce the
+// per-schedule maxItems quota: once a schedule has gathered maxItems items since it was
+// activated, it is auto-deactivated.
+export function countCollectedSince(since: string | null | undefined): number {
+  const localDb = initDb();
+  if (!since) {
+    return (localDb.prepare('SELECT COUNT(*) as c FROM collected_items').get() as { c: number }).c;
+  }
+  return (localDb.prepare('SELECT COUNT(*) as c FROM collected_items WHERE timestamp >= ?').get(since) as { c: number }).c;
+}
+
+export function addCronSchedule(schedule: CronSchedule) {
+  const localDb = initDb();
+  const stmt = localDb.prepare(`
+    INSERT INTO cron_schedules (id, scheduleName, cronExpr, targetTask, lastRun, isActive, maxItems, workingDir)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    schedule.id,
+    schedule.scheduleName ?? '',
+    schedule.cronExpr ?? '',
+    schedule.targetTask ?? '',
+    schedule.lastRun ?? null,
+    schedule.isActive ? 1 : 0,
+    schedule.maxItems ?? 5,
+    schedule.workingDir ?? null
+  );
+}
+
+export function deleteCronSchedule(id: string) {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM cron_schedules WHERE id = ?').run(id);
+}
+
+export function getCollectedItems(): CollectedItem[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM collected_items ORDER BY timestamp DESC').all() as CollectedItem[];
+}
+
+export function addCollectedItem(item: CollectedItem) {
+  const localDb = initDb();
+  const stmt = localDb.prepare(`
+    INSERT INTO collected_items (id, source, title, content, timestamp)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    item.id,
+    item.source ?? '',
+    item.title ?? '',
+    item.content ?? '',
+    item.timestamp ?? new Date().toISOString()
+  );
+}
+
+export function clearCollectedItems() {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM collected_items').run();
+}
+
+export function getSetting(key: string, defaultValue: string): string {
+  const localDb = initDb();
+  const row = localDb.prepare('SELECT value FROM system_settings WHERE key = ?').get(key) as { value: string } | undefined;
+  if (!row) {
+    try {
+      localDb.prepare('INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, ?)').run(key, defaultValue);
+    } catch (_) {}
+    return defaultValue;
+  }
+  return row.value;
+}
+
+export function setSetting(key: string, value: string) {
+  const localDb = initDb();
+  localDb.prepare('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)').run(key, value);
+}
+
+// ---------------------------------------------------------------------------
+// Project memory (cross-session): keyed by workingDir path.
+// `techStack` / `conventions` are overwritten each round (latest summary wins).
+// `progress` is an append-only log of one line per run "[runId date] message".
+// ---------------------------------------------------------------------------
+
+export interface ProjectMemory {
+  workingDir: string;
+  projectName?: string | null;
+  techStack?: string | null;
+  conventions?: string | null;
+  progress?: string | null;
+  lastUpdated?: string | null;
+  totalRuns?: number;
+}
+
+export function getProjectMemory(workingDir: string): ProjectMemory | null {
+  if (!workingDir) return null;
+  const localDb = initDb();
+  const row = localDb.prepare('SELECT * FROM projects WHERE workingDir = ?').get(workingDir) as ProjectMemory | undefined;
+  return row ?? null;
+}
+
+export function listProjects(): ProjectMemory[] {
+  const localDb = initDb();
+  return localDb
+    .prepare('SELECT * FROM projects ORDER BY lastUpdated DESC')
+    .all() as ProjectMemory[];
+}
+
+export function upsertProjectMemory(workingDir: string, patch: Partial<Omit<ProjectMemory, 'workingDir'>> & { progressLine?: string }): void {
+  if (!workingDir) return;
+  const localDb = initDb();
+  const existing = getProjectMemory(workingDir);
+  const newProgress = patch.progressLine
+    ? `${existing?.progress ? existing.progress + '\n' : ''}${patch.progressLine}`
+    : (patch.progress ?? existing?.progress ?? '');
+  const merged: ProjectMemory = {
+    workingDir,
+    projectName: patch.projectName ?? existing?.projectName ?? null,
+    techStack: patch.techStack ?? existing?.techStack ?? null,
+    conventions: patch.conventions ?? existing?.conventions ?? null,
+    progress: newProgress,
+    lastUpdated: new Date().toISOString(),
+    totalRuns: (existing?.totalRuns ?? 0) + (patch.progressLine ? 1 : 0),
+  };
+  localDb
+    .prepare(`
+      INSERT INTO projects (workingDir, projectName, techStack, conventions, progress, lastUpdated, totalRuns)
+      VALUES (@workingDir, @projectName, @techStack, @conventions, @progress, @lastUpdated, @totalRuns)
+      ON CONFLICT(workingDir) DO UPDATE SET
+        projectName = excluded.projectName,
+        techStack = excluded.techStack,
+        conventions = excluded.conventions,
+        progress = excluded.progress,
+        lastUpdated = excluded.lastUpdated,
+        totalRuns = excluded.totalRuns
+    `)
+    .run(merged);
+}
+
+// ---------------------------------------------------------------------------
+// Sub-task CRUD operations for large project progress tracking
+// ---------------------------------------------------------------------------
+
+export function addSubTask(task: SubTask) {
+  const localDb = initDb();
+  localDb.prepare(`
+    INSERT INTO sub_tasks (id, runId, title, description, status, dependsOn, output, orderIndex, createdAt, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    task.id,
+    task.runId,
+    task.title,
+    task.description || '',
+    task.status || 'pending',
+    task.dependsOn || null,
+    task.output || null,
+    task.orderIndex || 0,
+    task.createdAt || new Date().toISOString(),
+    task.updatedAt || new Date().toISOString()
+  );
+}
+
+export function getSubTasks(runId: string): SubTask[] {
+  const localDb = initDb();
+  return localDb.prepare(`
+    SELECT * FROM sub_tasks WHERE runId = ? ORDER BY orderIndex ASC
+  `).all(runId) as SubTask[];
+}
+
+export function updateSubTask(id: string, updates: Partial<SubTask>) {
+  const localDb = initDb();
+  const fields: string[] = [];
+  const values: any[] = [];
+
+  if (updates.title !== undefined) { fields.push('title = ?'); values.push(updates.title); }
+  if (updates.description !== undefined) { fields.push('description = ?'); values.push(updates.description); }
+  if (updates.status !== undefined) { fields.push('status = ?'); values.push(updates.status); }
+  if (updates.dependsOn !== undefined) { fields.push('dependsOn = ?'); values.push(updates.dependsOn); }
+  if (updates.output !== undefined) { fields.push('output = ?'); values.push(updates.output); }
+  if (updates.orderIndex !== undefined) { fields.push('orderIndex = ?'); values.push(updates.orderIndex); }
+
+  if (fields.length === 0) return;
+
+  fields.push('updatedAt = ?');
+  values.push(new Date().toISOString());
+  values.push(id);
+
+  localDb.prepare(`UPDATE sub_tasks SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function deleteSubTasksForRun(runId: string) {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM sub_tasks WHERE runId = ?').run(runId);
+}
+
+export function getSubTaskProgress(runId: string): { total: number; completed: number; pending: number; failed: number } {
+  const localDb = initDb();
+  const row = localDb.prepare(`
+    SELECT
+      COUNT(*) as total,
+      SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
+      SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
+      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
+    FROM sub_tasks WHERE runId = ?
+  `).get(runId) as { total: number; completed: number; pending: number; failed: number };
+  return row;
+}
+
+/**
+ * Execute multiple DB operations in a single transaction.
+ * If any operation fails, all changes are rolled back.
+ * Usage: dbTransaction(tx => { tx.run(...); tx.run(...); });
+ */
+export function dbTransaction(fn: (tx: any) => void): void {
+  const localDb = initDb();
+  try {
+    localDb.transaction(fn)();
+  } catch (e: any) {
+    console.error(`[dbTransaction] Transaction failed: ${e?.message}`);
+    throw e;
+  }
+}
