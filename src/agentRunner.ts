@@ -1661,6 +1661,203 @@ async function reviewPreauthorization(run: AgentRun): Promise<PreauthDecision> {
   throw lastError || new Error('reviewPreauthorization failed after retries');
 }
 
+/**
+ * Requirements Confirmation — Analyze the goal, detect project type,
+ * calculate a certainty score. Only pause if certainty is low.
+ * High certainty → skip straight to design phase.
+ */
+interface RequirementsAnalysis {
+  projectType: string;     // Detected type
+  certaintyScore: number;  // 0-100: how clear the requirements are
+  summary: string;         // One-line summary
+  features: string[];      // Identified features
+  ambiguities: string[];   // Unclear items
+  assumptions: string[];   // Agent assumptions
+  risks: string[];         // Potential risks
+  techStack: string;       // Suggested tech stack
+  deliverables: string[];  // Expected deliverables
+}
+
+// Threshold: below this score, pause for user review
+const REQUIREMENTS_CERTAINTY_THRESHOLD = 75;
+
+// Project type → type-specific requirement dimensions
+const PROJECT_TYPE_DIMENSIONS: Record<string, string[]> = {
+  'web-frontend': [
+    '目标用户群体和使用场景',
+    '页面数量和路由结构',
+    '是否需要状态管理（全局状态）',
+    '是否需要登录/鉴权功能',
+    'UI 设计风格（组件库、颜色主题）',
+    '是否需要响应式适配（移动端）',
+    '数据来源（Mock / 真实 API）'
+  ],
+  'web-fullstack': [
+    '前后端分离还是同仓库',
+    '用户认证方案（JWT / Session / OAuth）',
+    '数据库选型（SQLite / PostgreSQL）',
+    'API 风格（REST / GraphQL）',
+    '是否需要文件上传功能',
+    '部署方案（Docker / Vercel / 自部署）',
+    '是否需要后台管理界面'
+  ],
+  'api-service': [
+    'API 认证方式（API Key / JWT / 无认证）',
+    '是否需要限流和配额控制',
+    '数据持久化需求',
+    'API 文档格式（Swagger / OpenAPI）',
+    '是否需要缓存层',
+    '错误处理和日志方案'
+  ],
+  'cli-tool': [
+    '目标平台（macOS / Linux / Windows / 全平台）',
+    '是否有交互模式（用户输入）',
+    '配置文件格式（JSON / YAML / .env）',
+    '是否有子命令（如 `tool init`、`tool run`）',
+    '是否需要进度条或彩色输出',
+    '依赖安装方式'
+  ],
+  'data-script': [
+    '数据源类型（API / 文件 / 数据库 / 网页爬取）',
+    '输出格式（CSV / JSON / Excel / 报告）',
+    '数据量级和性能要求',
+    '是否需要定时执行',
+    '是否需要数据清洗/转换逻辑',
+    '异常处理和重试策略'
+  ],
+  'game': [
+    '游戏类型（2D / 3D / 文字冒险 / 益智）',
+    '渲染方式（Canvas / DOM / WebGL）',
+    '交互方式（键盘 / 鼠标 / 触屏）',
+    '游戏状态保存需求',
+    '音效和动画需求',
+    '计分/排行榜功能'
+  ]
+};
+
+async function reviewRequirements(run: AgentRun): Promise<RequirementsAnalysis | null> {
+  const reviewerModel = getSetting('selectedModel', 'agnes-2.0-flash');
+
+  // Build context with type-specific dimensions
+  const allDimensions = Object.entries(PROJECT_TYPE_DIMENSIONS)
+    .map(([type, dims]) => `「${type}」: ${dims.join('、')}`)
+    .join('\n');
+
+  const sys = `你是 AGENT 的「需求分析员」。用户提出了一个开发目标，你的任务是：
+1. 判断项目类型（web-frontend / web-fullstack / api-service / cli-tool / data-script / game / general）
+2. 评估需求的确定性（0-100 分）：
+   - 100 分：目标非常明确，如"写一个 hello world"
+   - 80-90 分：目标基本清楚，有一些技术细节需自行判断
+   - 60-70 分：方向清楚，但具体需求不明确
+   - 40-50 分：只有一个想法，需要大量假设
+   - 0-30 分：目标模糊，无法确定要做什么
+3. 如果确定性低于 75 分，列出歧义和假设
+4. 如果确定性高于 75 分，直接列出功能点和技术建议
+
+注意：确定性高就直接开始做，不要暂停。只有真正不明确的时候才暂停。`;
+
+  const userPrompt = `开发目标：${run.targetGoal}
+工作目录：${run.workingDir || '(未指定)'}
+
+可选项目类型参考维度：
+${allDimensions}
+
+请输出 JSON：{projectType, certaintyScore, summary, features[], ambiguities[], assumptions[], risks[], techStack, deliverables[]}。
+certaintyScore 是 0-100 的整数。`;
+
+  try {
+    const raw = await callUnifiedLlm({
+      systemInstruction: sys,
+      prompt: userPrompt,
+      model: reviewerModel,
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          projectType: { type: Type.STRING },
+          certaintyScore: { type: Type.NUMBER },
+          summary: { type: Type.STRING },
+          features: { type: Type.ARRAY, items: { type: Type.STRING } },
+          ambiguities: { type: Type.ARRAY, items: { type: Type.STRING } },
+          assumptions: { type: Type.ARRAY, items: { type: Type.STRING } },
+          risks: { type: Type.ARRAY, items: { type: Type.STRING } },
+          techStack: { type: Type.STRING },
+          deliverables: { type: Type.ARRAY, items: { type: Type.STRING } }
+        },
+        required: ['projectType', 'certaintyScore', 'summary', 'features', 'techStack', 'deliverables']
+      }
+    });
+
+    const parsed = extractJsonFromLlm(raw, {
+      projectType: 'general', certaintyScore: 80, summary: '', features: [],
+      ambiguities: [], assumptions: [], risks: [], techStack: '', deliverables: []
+    }, 'reviewRequirements');
+
+    return {
+      projectType: String(parsed.projectType || 'general'),
+      certaintyScore: Math.min(100, Math.max(0, Number(parsed.certaintyScore) || 80)),
+      summary: String(parsed.summary || ''),
+      features: Array.isArray(parsed.features) ? parsed.features : [],
+      ambiguities: Array.isArray(parsed.ambiguities) ? parsed.ambiguities : [],
+      assumptions: Array.isArray(parsed.assumptions) ? parsed.assumptions : [],
+      risks: Array.isArray(parsed.risks) ? parsed.risks : [],
+      techStack: String(parsed.techStack || ''),
+      deliverables: Array.isArray(parsed.deliverables) ? parsed.deliverables : []
+    };
+  } catch (e: any) {
+    console.warn(`[reviewRequirements] Failed: ${e?.message}`);
+    return null;
+  }
+}
+
+/**
+ * Format requirements analysis into a human-readable log message
+ */
+function formatRequirements(req: RequirementsAnalysis): string {
+  const parts: string[] = [];
+  const scoreEmoji = req.certaintyScore >= 80 ? '✅' : req.certaintyScore >= 60 ? '⚠️' : '🚨';
+  parts.push(`📋 **需求分析报告**`);
+  parts.push(`\n**项目类型**: ${req.projectType}`);
+  parts.push(`\n${scoreEmoji} **确定性评分**: ${req.certaintyScore}/100`);
+  parts.push(`\n**摘要**: ${req.summary}`);
+
+  if (req.certaintyScore >= REQUIREMENTS_CERTAINTY_THRESHOLD) {
+    parts.push(`\n🟢 确定性较高，直接进入架构设计阶段。`);
+  } else {
+    parts.push(`\n🔴 确定性较低（< ${REQUIREMENTS_CERTAINTY_THRESHOLD}），暂停等待确认。`);
+  }
+
+  if (req.features.length > 0) {
+    parts.push(`\n**功能点**:`);
+    req.features.forEach((f, i) => parts.push(`  ${i + 1}. ${f}`));
+  }
+
+  if (req.ambiguities.length > 0) {
+    parts.push(`\n⚠️ **不明确的点**:`);
+    req.ambiguities.forEach((a, i) => parts.push(`  ${i + 1}. ${a}`));
+  }
+
+  if (req.assumptions.length > 0) {
+    parts.push(`\n📌 **AI 假设**:`);
+    req.assumptions.forEach((a, i) => parts.push(`  ${i + 1}. ${a}`));
+  }
+
+  if (req.risks.length > 0) {
+    parts.push(`\n🚨 **潜在风险**:`);
+    req.risks.forEach((r, i) => parts.push(`  ${i + 1}. ${r}`));
+  }
+
+  if (req.techStack) {
+    parts.push(`\n**建议技术栈**: ${req.techStack}`);
+  }
+
+  if (req.deliverables.length > 0) {
+    parts.push(`\n**预期交付物**:`);
+    req.deliverables.forEach((d, i) => parts.push(`  ${i + 1}. ${d}`));
+  }
+
+  return parts.join('\n');
+}
+
 async function reviewInFlightToolUse(toolName: string, args: any, workingDir?: string): Promise<ToolUseVerdict> {
   // Step 1: pure-rule gate – fast, deterministic, no network.
   const verdict = evaluateToolSafety(toolName, args, workingDir);
@@ -2258,6 +2455,30 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
         logHere(runId, 'agent_thought', `🧠 已注入项目历史记忆到首轮 prompt（${memoryBlock.length} 字）`);
       }
 
+      // ----- Phase 1.5: Requirements Confirmation -----
+      // Analyze requirements and calculate certainty score.
+      // High certainty (>= 75) → skip straight to design.
+      // Low certainty (< 75) → pause for user review.
+      logHere(runId, 'agent_thought', `📋 正在进行需求分析：评估确定性...`);
+      const requirements = await reviewRequirements(run);
+      if (requirements) {
+        const reqSummary = formatRequirements(requirements);
+        logHere(runId, 'system', reqSummary);
+
+        // Store requirements in planDoc for later resume
+        const reqJson = JSON.stringify(requirements, null, 2);
+
+        if (requirements.certaintyScore >= REQUIREMENTS_CERTAINTY_THRESHOLD) {
+          // High certainty → continue to design phase directly
+          logHere(runId, 'system', `🟢 确定性 ${requirements.certaintyScore} 分（≥ ${REQUIREMENTS_CERTAINTY_THRESHOLD}），直接进入设计阶段。`);
+        } else {
+          // Low certainty → pause for user review
+          updateRun({ id: runId, status: 'awaiting_requirements_confirm', planDoc: reqJson });
+          logHere(runId, 'system', `🔴 确定性 ${requirements.certaintyScore} 分（< ${REQUIREMENTS_CERTAINTY_THRESHOLD}），暂停等待确认。`);
+          return;
+        }
+      }
+
       // ----- Phase 2: Architecture Design Phase -----
       // For projects (multi-file goals), require Claude to design before coding.
       // Inject a design-first directive into the initial prompt.
@@ -2398,6 +2619,22 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
         }
         await decomposePlan(runId, run.workingDir);
       }
+    }
+
+    // Resume from requirements confirmation
+    if (run.currentChats === 1 && (run as any).status === 'awaiting_requirements_confirm') {
+      // Parse requirements from planDoc
+      try {
+        const req = JSON.parse(run.planDoc || '{}') as RequirementsAnalysis;
+        if (req.summary) {
+          // Inject a confirmation message into the prompt
+          promptForClaude = `用户需求已确认以下需求分析：\n\n${formatRequirements(req)}\n\n请根据以上确认的需求，继续执行后续的架构设计和编码实现。`;
+          logHere(runId, 'system', `📋 需求已确认，继续进入设计阶段。`);
+        }
+      } catch {
+        logHere(runId, 'system', `📋 需求确认恢复（无法读取历史需求分析，继续执行）`);
+      }
+      updateRun({ id: runId, status: 'running' });
     }
 
     // Resume from design review

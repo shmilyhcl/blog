@@ -9,7 +9,7 @@ export interface AgentRun {
   id: string;
   agentType: AgentType;
   targetGoal: string;
-  status: 'running' | 'completed' | 'failed' | 'awaiting_approval' | 'interrupted' | 'awaiting_design_review';
+  status: 'running' | 'completed' | 'failed' | 'awaiting_approval' | 'interrupted' | 'awaiting_design_review' | 'awaiting_requirements_confirm';
   maxTime: number; // in seconds
   maxTokens: number;
   maxChats: number;

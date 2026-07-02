@@ -456,10 +456,38 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
                         ? 'bg-rose-100 text-rose-700'
                         : r.status === 'awaiting_approval'
                         ? 'bg-amber-100 text-amber-700 animate-soft-pulse'
+                        : r.status === 'awaiting_requirements_confirm'
+                        ? 'bg-purple-100 text-purple-700 animate-soft-pulse'
                         : 'bg-blue-100 text-blue-700 animate-soft-pulse'
                     }`}>
-                      {r.status}
+                      {r.status === 'awaiting_requirements_confirm' ? '需求待确认' : r.status}
                     </span>
+
+                    {r.status === 'awaiting_requirements_confirm' && (
+                      <button
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          try {
+                            await fetch(`/api/agent/runs/${r.id}/requirements-confirm`, { method: 'POST' });
+                            // Refresh the run list
+                            const res = await fetch('/api/agent/runs');
+                            const data = await res.json();
+                            const devRuns = ((data && data.runs) || []).filter((run: AgentRun) => run.agentType === 'claude-developer');
+                            setRunsHistory(devRuns);
+                            const running = devRuns.find((run: AgentRun) => run.status === 'running' || run.status === 'awaiting_requirements_confirm');
+                            if (running) {
+                              setActiveRun(running);
+                              fetchLogs(running.id);
+                            }
+                          } catch (err) {
+                            console.error('Failed to confirm requirements', err);
+                          }
+                        }}
+                        className="px-1.5 py-0.5 text-[9px] bg-purple-600 text-white rounded-md hover:bg-purple-700 cursor-pointer font-bold transition-all"
+                      >
+                        ✅ 确认需求
+                      </button>
+                    )}
 
                     <button
                       onClick={(e) => handleDeleteRun(r.id, e)}

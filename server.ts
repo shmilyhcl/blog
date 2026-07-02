@@ -331,6 +331,30 @@ app.post('/api/logs/purge', (req, res) => {
   }
 });
 
+// Confirm requirements analysis (proceed to design phase)
+app.post('/api/agent/runs/:id/requirements-confirm', (req, res) => {
+  const run = getRun(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Run not found' });
+  if (run.status !== 'awaiting_requirements_confirm') {
+    return res.status(400).json({ error: 'Run is not awaiting requirements confirmation' });
+  }
+
+  updateRun({ id: run.id, status: 'running' });
+  createLog({
+    id: Math.random().toString(36).substring(2, 9),
+    runId: run.id,
+    sender: 'system',
+    message: `📋 需求确认通过，进入架构设计阶段。`,
+    isSafe: true,
+    requiresApproval: false,
+    isApproved: true,
+    timestamp: new Date().toISOString()
+  });
+
+  setTimeout(() => runClaudeRealAgentStep(run.id), 500);
+  res.json({ success: true, message: 'Requirements confirmed. Agent is proceeding to design phase.' });
+});
+
 // Approve design review
 app.post('/api/agent/runs/:id/design-approve', (req, res) => {
   const run = getRun(req.params.id);
