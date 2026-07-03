@@ -8,9 +8,12 @@ interface Agent2PanelProps {
 }
 
 const TASK_TEMPLATES = [
-  { label: '抓取 Dev.to AI 热门资讯', text: 'Extract 5 latest AI tool developments from Dev.to and write report' },
-  { label: 'LLM 扩展屏障深度简报', text: 'Fetch exactly 3 hot articles about LLM scaling barriers from TechCrunch and output Markdown report' },
-  { label: '通用架构重构趋势扫描', text: 'Scrape 4 trending software architecture articles and compile SQLite logs' }
+  { label: '📰 Dev.to AI 热门', text: 'Extract 5 latest AI tool developments from Dev.to and write Markdown report' },
+  { label: '🔥 HN 热门资讯', text: 'Fetch top 5 articles from Hacker News about technology trends and compile summary' },
+  { label: '⭐ GitHub Trending', text: 'Scrape GitHub trending repositories for today and output analysis report' },
+  { label: '📝 技术博客爬取', text: 'Fetch webpage content from given URLs, extract key points and write summary report' },
+  { label: '🔍 竞品分析报告', text: 'Research and compare 3 competing products, output structured comparison table' },
+  { label: '🔗 自定义 URL 列表', text: 'Fetch content from specific URLs and compile structured data report' }
 ];
 
 export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
@@ -552,6 +555,23 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
                       className="px-2 py-0.5 text-[9px] font-bold bg-emerald-500 hover:bg-emerald-600 text-white rounded border border-emerald-600 cursor-pointer transition-all"
                     >
                       ✅ 审核通过，继续
+                    </button>
+                  </>
+                )}
+
+                {activeRun.status === 'awaiting_requirements_confirm' && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-purple-500 font-bold">⏸ 需求待确认</span>
+                    <button
+                      onClick={() => {
+                        fetch(`/api/agent/runs/${activeRun.id}/requirements-confirm`, { method: 'POST' })
+                          .then(res => res.json())
+                          .then(() => fetchHistoryAndActive());
+                      }}
+                      className="px-2 py-0.5 text-[9px] font-bold bg-purple-500 hover:bg-purple-600 text-white rounded border border-purple-600 cursor-pointer transition-all"
+                    >
+                      ✅ 确认需求，继续
                     </button>
                   </>
                 )}

@@ -1067,6 +1067,37 @@ export async function runTaskAgentStep(runId: string): Promise<void> {
     return;
   }
 
+  // Requirements confirmation for Task Agent (first step only)
+  if (run.currentChats === 0 && !(run as any)._taskRequirementsChecked) {
+    (run as any)._taskRequirementsChecked = true;
+    const requirements = await reviewRequirements(run);
+    if (requirements) {
+      const reqSummary = formatRequirements(requirements);
+      logHere(runId, 'system', `📋 [Task Agent] ${reqSummary}`);
+
+      const reqJson = JSON.stringify(requirements, null, 2);
+      if (requirements.certaintyScore >= REQUIREMENTS_CERTAINTY_THRESHOLD) {
+        logHere(runId, 'system', `🟢 [Task Agent] 确定性 ${requirements.certaintyScore} 分，直接执行。`);
+      } else {
+        updateRun({ id: runId, status: 'awaiting_requirements_confirm', planDoc: reqJson });
+        logHere(runId, 'system', `🔴 [Task Agent] 确定性 ${requirements.certaintyScore} 分，暂停等待确认。`);
+        return;
+      }
+    }
+  }
+
+  // Resume from requirements confirmation (Task Agent)
+  if ((run as any).status === 'awaiting_requirements_confirm') {
+    try {
+      const req = JSON.parse(run.planDoc || '{}') as RequirementsAnalysis;
+      if (req.summary) {
+        const reqBlock = `\n\n【已确认的抓取需求】\n数据源：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n${req.ambiguities?.length > 0 ? '\n注意：' + req.ambiguities.join('、') : ''}`;
+        logHere(runId, 'system', `📋 [Task Agent] 需求已确认：${req.summary}`);
+      }
+    } catch {}
+    updateRun({ id: runId, status: 'running', currentChats: run.currentChats + 1 });
+  }
+
   const activeModel = getSetting('selectedModel', 'agnes-2.0-flash');
   const ai = getGenAi();
   const logs = getLogs(runId);
