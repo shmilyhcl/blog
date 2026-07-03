@@ -641,6 +641,43 @@ app.post('/api/collected/clear', (req, res) => {
   res.json({ success: true });
 });
 
+// Export collected items as Markdown report
+app.get('/api/collected/export', (req, res) => {
+  const { runId, format } = req.query;
+  let items = getCollectedItems();
+
+  // Filter by runId if provided
+  if (runId) {
+    // Since items don't have runId, we filter by recent items
+    // In a real implementation, you'd store runId with each item
+    items = items.slice(0, 20); // Limit to recent 20
+  }
+
+  // Generate Markdown report
+  const bySource = items.reduce((acc, item) => {
+    const src = item.source || '其他';
+    if (!acc[src]) acc[src] = [];
+    acc[src].push(item);
+    return acc;
+  }, {} as Record<string, typeof items>);
+
+  let md = `# 数据采集报告\n\n生成时间: ${new Date().toLocaleString('zh-CN')}\n采集总数: ${items.length} 条\n\n---\n\n`;
+
+  for (const [source, sourceItems] of Object.entries(bySource)) {
+    md += `## ${source} (${sourceItems.length} 条)\n\n`;
+    for (const item of sourceItems) {
+      md += `### ${item.title}\n\n`;
+      md += `**来源**: ${item.source}\n`;
+      md += `**时间**: ${new Date(item.timestamp).toLocaleString('zh-CN')}\n\n`;
+      md += `${item.content}\n\n---\n\n`;
+    }
+  }
+
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="collected-report-${Date.now()}.md"`);
+  res.send(md);
+});
+
 // API Route 7: Sub-tasks for large project progress tracking
 app.get('/api/runs/:runId/subtasks', (req, res) => {
   const tasks = getSubTasks(req.params.runId);

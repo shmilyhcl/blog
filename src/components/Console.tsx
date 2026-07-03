@@ -1232,15 +1232,42 @@ export default function Console({ status, onRefreshStatus }: ConsoleProps) {
 
                     <div className="space-y-1.5">
                       <label className="text-xs text-slate-700 font-bold uppercase">探查轮询间隔 (Interval)</label>
+                      {/* Quick frequency buttons */}
+                      <div className="flex flex-wrap gap-2 mb-2">
+                        {[
+                          { label: '每天', value: 'Every 24 hours', icon: '📅' },
+                          { label: '每周', value: 'Every week', icon: '📆' },
+                          { label: '每月', value: 'Every month', icon: '🗓️' },
+                          { label: '每小时', value: 'Every hour', icon: '⏰' },
+                          { label: '每 5 分钟', value: 'Every 5 minutes', icon: '⚡' },
+                          { label: '每 1 分钟', value: 'Every minute', icon: '🔥' },
+                        ].map(opt => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => setNewCron(opt.value)}
+                            className={`px-2 py-1 text-[10px] font-bold border-2 rounded-md transition-all cursor-pointer ${
+                              newCron === opt.value
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-white text-slate-600 border-slate-300 hover:border-slate-500'
+                            }`}
+                          >
+                            {opt.icon} {opt.label}
+                          </button>
+                        ))}
+                      </div>
                       <select
                         value={newCron}
                         onChange={(e) => setNewCron(e.target.value)}
                         className="w-full bg-white border-2 border-slate-900 text-sm text-slate-900 px-3 py-2 rounded-none focus:outline-none focus:ring-2 focus:ring-slate-950"
                       >
-                        <option value="Every 30 seconds">每隔 30 秒 (用于极速开发调试演示)</option>
+                        <option value="Every 30 seconds">每隔 30 秒 (调试演示)</option>
                         <option value="Every minute">每隔 1 分钟</option>
                         <option value="Every 5 minutes">每隔 5 分钟</option>
                         <option value="Every hour">每隔 1 小时</option>
+                        <option value="Every 24 hours">每天</option>
+                        <option value="Every week">每周</option>
+                        <option value="Every month">每月</option>
                       </select>
                     </div>
 
@@ -1337,12 +1364,17 @@ export default function Console({ status, onRefreshStatus }: ConsoleProps) {
                     <div className="border-t border-slate-200 pt-3 flex items-center justify-between text-xs">
                       <span className="text-slate-500 font-mono">
                         最近一轮唤醒时点:{' '}
-                        {sched.lastRun 
-                          ? new Date(sched.lastRun).toLocaleTimeString() 
+                        {sched.lastRun
+                          ? new Date(sched.lastRun).toLocaleString('zh-CN')
                           : '尚未触发过'}
                       </span>
 
                       <div className="flex items-center gap-3">
+                        {sched.lastRun && (
+                          <span className="text-[9px] bg-indigo-50 text-indigo-600 px-1.5 py-0.5 border border-indigo-200 rounded font-mono">
+                            {new Date(sched.lastRun).toLocaleDateString('zh-CN')}
+                          </span>
+                        )}
                         <button
                           onClick={() => handleToggleSchedule(sched.id)}
                           className="flex items-center gap-1.5 font-bold text-slate-800 hover:text-slate-950 text-xs cursor-pointer"

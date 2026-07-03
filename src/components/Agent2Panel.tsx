@@ -542,6 +542,28 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
                 <span className="text-slate-600">·</span>
                 <span className="text-emerald-400/80">{activeRun.currentChats}/{activeRun.maxChats}</span>
 
+                {/* Progress indicator for running tasks */}
+                {activeRun.status === 'running' && collectedItems.length > 0 && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-indigo-400 font-bold">📊 已采集 {collectedItems.length} 条</span>
+                  </>
+                )}
+
+                {/* Export button when task is completed */}
+                {activeRun.status === 'completed' && collectedItems.length > 0 && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <a
+                      href={`/api/collected/export?runId=${activeRun.id}`}
+                      download
+                      className="px-2 py-0.5 text-[9px] font-bold bg-emerald-500 hover:bg-emerald-600 text-white rounded border border-emerald-600 cursor-pointer transition-all no-underline"
+                    >
+                      📥 导出报告
+                    </a>
+                  </>
+                )}
+
                 {activeRun.status === 'awaiting_design_review' && (
                   <>
                     <span className="text-slate-600">·</span>
