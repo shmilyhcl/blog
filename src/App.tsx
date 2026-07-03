@@ -1,13 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen } from 'lucide-react';
+import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen } from 'lucide-react';
 import Console from './components/Console';
 import Agent1Panel from './components/Agent1Panel';
 import Agent2Panel from './components/Agent2Panel';
+import Agent3Panel from './components/Agent3Panel';
 import ProjectsPanel from './components/ProjectsPanel';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'developer' | 'tasker' | 'projects' | 'console'>('developer');
+  const [activeTab, setActiveTab] = useState<'developer' | 'tasker' | 'story' | 'projects' | 'console'>('developer');
   const [time, setTime] = useState(new Date());
 
   // Server health state
@@ -100,6 +101,20 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setActiveTab('story')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+                activeTab === 'story'
+                  ? 'text-white bg-rose-600 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>小说创作</span>
+              </div>
+            </button>
+
+            <button
               onClick={() => setActiveTab('projects')}
               className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
                 activeTab === 'projects'
@@ -172,6 +187,9 @@ export default function App() {
               )}
               {activeTab === 'tasker' && (
                 <Agent2Panel onRefreshStatus={fetchStatus} />
+              )}
+              {activeTab === 'story' && (
+                <Agent3Panel />
               )}
               {activeTab === 'projects' && (
                 <ProjectsPanel onRefreshStatus={fetchStatus} />

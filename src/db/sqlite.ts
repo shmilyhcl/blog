@@ -93,6 +93,29 @@ export function initDb() {
       updatedAt TEXT NOT NULL,
       FOREIGN KEY (runId) REFERENCES runs(id)
     );
+
+    CREATE TABLE IF NOT EXISTS story_runs (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      theme TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'draft',
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS story_nodes (
+      id TEXT PRIMARY KEY,
+      runId TEXT NOT NULL,
+      nodeType TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      input TEXT NOT NULL DEFAULT '',
+      output TEXT NOT NULL DEFAULT '',
+      dependsOn TEXT,
+      error TEXT,
+      startedAt TEXT,
+      completedAt TEXT,
+      FOREIGN KEY (runId) REFERENCES story_runs(id) ON DELETE CASCADE
+    );
   `);
 
   // Run graceful migration migrations for possible stale SQLite schemas
@@ -527,4 +550,64 @@ export function dbTransaction(fn: (tx: any) => void): void {
     console.error(`[dbTransaction] Transaction failed: ${e?.message}`);
     throw e;
   }
+}
+
+// ─── Story / Novel Writing Agent CRUD ──────────────────────────────────────
+
+export function createStoryRun(run: { id: string; title: string; theme: string; status: string; createdAt: string; updatedAt: string }) {
+  const localDb = initDb();
+  localDb.prepare('INSERT INTO story_runs (id, title, theme, status, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)').run(
+    run.id, run.title, run.theme, run.status, run.createdAt, run.updatedAt
+  );
+}
+
+export function getStoryRuns(): any[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM story_runs ORDER BY updatedAt DESC').all() as any[];
+}
+
+export function getStoryRun(id: string): any | undefined {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM story_runs WHERE id = ?').get(id) as any | undefined;
+}
+
+export function updateStoryRun(id: string, patch: Partial<{ title: string; theme: string; status: string }>) {
+  const localDb = initDb();
+  const updates = Object.entries(patch).map(([k, v]) => `${k} = ?`).join(', ');
+  const values = [...Object.values(patch), id];
+  localDb.prepare(`UPDATE story_runs SET ${updates}, updatedAt = datetime('now') WHERE id = ?`).run(...values);
+}
+
+export function deleteStoryRun(id: string) {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM story_runs WHERE id = ?').run(id);
+}
+
+export function createStoryNode(node: { id: string; runId: string; nodeType: string; status: string; input: string; output: string; dependsOn?: string | null }) {
+  const localDb = initDb();
+  localDb.prepare('INSERT INTO story_nodes (id, runId, nodeType, status, input, output, dependsOn) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    node.id, node.runId, node.nodeType, node.status, node.input, node.output, node.dependsOn || null
+  );
+}
+
+export function getStoryNodes(runId: string): any[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM story_nodes WHERE runId = ? ORDER BY rowid ASC').all(runId) as any[];
+}
+
+export function getStoryNode(nodeId: string): any | undefined {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM story_nodes WHERE id = ?').get(nodeId) as any | undefined;
+}
+
+export function updateStoryNode(nodeId: string, patch: Partial<{ status: string; input: string; output: string; error: string; startedAt: string; completedAt: string }>) {
+  const localDb = initDb();
+  const updates = Object.entries(patch).map(([k, v]) => `${k} = ?`).join(', ');
+  const values = [...Object.values(patch), nodeId];
+  localDb.prepare(`UPDATE story_nodes SET ${updates} WHERE id = ?`).run(...values);
+}
+
+export function deleteStoryNode(nodeId: string) {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM story_nodes WHERE id = ?').run(nodeId);
 }

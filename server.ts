@@ -1150,6 +1150,145 @@ async function bootstrap() {
   // Note: Feishu webhook URL should be configured via /api/settings or .env
   // No default webhook URL is set — users must configure their own.
 
+  // ─── Story / Novel Writing Agent API ─────────────────────────────────────
+  const { createStoryRun, getStoryRuns, getStoryRun, updateStoryRun, deleteStoryRun,
+    createStoryNode, getStoryNodes, updateStoryNode } = require('./src/db/sqlite');
+  const { executeStoryNode, resolveExecutionOrder } = require('./src/storyAgent');
+
+  app.get('/api/story/runs', (req, res) => {
+    res.json({ runs: getStoryRuns() });
+  });
+
+  app.post('/api/story/runs', async (req, res) => {
+    const { title, theme, selectedNodes } = req.body;
+    if (!title || !theme) return res.status(400).json({ error: 'title and theme required' });
+
+    const id = Math.random().toString(36).substring(2, 9);
+    const now = new Date().toISOString();
+    createStoryRun({ id, title, theme, status: 'draft', createdAt: now, updatedAt: now });
+
+    // Create nodes based on selection or all default
+    const allNodes: string[] = selectedNodes || ['character', 'background', 'reference', 'story', 'chapter_outline', 'character_event', 'chapter_generate'];
+    const order = resolveExecutionOrder(allNodes as any);
+
+    for (let i = 0; i < order.length; i++) {
+      const nodeType = order[i];
+      const deps = nodeType === 'character' || nodeType === 'background' || nodeType === 'reference'
+        ? null : order.slice(0, i).find(n => true) || null; // simple dependency
+      createStoryNode({
+        id: `${id}-${nodeType}`,
+        runId: id,
+        nodeType,
+        status: 'pending',
+        input: '',
+        output: '',
+        dependsOn: deps
+      });
+    }
+
+    res.json({ id, title, theme, status: 'draft', nodes: getStoryNodes(id) });
+  });
+
+  app.get('/api/story/runs/:id', (req, res) => {
+    const run = getStoryRun(req.params.id);
+    if (!run) return res.status(404).json({ error: 'Run not found' });
+    res.json({ run, nodes: getStoryNodes(req.params.id) });
+  });
+
+  app.delete('/api/story/runs/:id', (req, res) => {
+    deleteStoryRun(req.params.id);
+    res.json({ success: true });
+  });
+
+  app.post('/api/story/runs/:id/nodes/:nodeType/execute', async (req, res) => {
+    const { input, context } = req.body;
+    const { id, nodeType } = req.params;
+
+    const run = getStoryRun(id);
+    if (!run) return res.status(404).json({ error: 'Run not found' });
+
+    const nodeId = `${id}-${nodeType}`;
+    const node = getStoryNodes(id).find((n: any) => n.nodeType === nodeType);
+    if (!node) return res.status(404).json({ error: 'Node not found' });
+
+    // Update status to running
+    updateStoryNode(nodeId, { status: 'running', startedAt: new Date().toISOString() });
+    updateStoryRun(id, { status: 'running' });
+
+    try {
+      const output = await executeStoryNode(nodeType, input || node.input || run.theme, context || {});
+      updateStoryNode(nodeId, {
+        status: 'completed',
+        input: input || node.input,
+        output,
+        completedAt: new Date().toISOString()
+      });
+
+      // Check if all nodes are completed
+      const nodes = getStoryNodes(id);
+      const allDone = nodes.every((n: any) => n.status === 'completed' || n.status === 'pending');
+      if (nodes.every((n: any) => n.status === 'completed')) {
+        updateStoryRun(id, { status: 'completed' });
+      }
+
+      res.json({ success: true, output, node: { ...node, status: 'completed', output } });
+    } catch (e: any) {
+      updateStoryNode(nodeId, {
+        status: 'failed',
+        error: e.message,
+        completedAt: new Date().toISOString()
+      });
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post('/api/story/runs/:id/execute-all', async (req, res) => {
+    const run = getStoryRun(req.params.id);
+    if (!run) return res.status(404).json({ error: 'Run not found' });
+
+    const nodes = getStoryNodes(req.params.id);
+    const order = resolveExecutionOrder(nodes.map((n: any) => n.nodeType) as string[]);
+
+    updateStoryRun(req.params.id, { status: 'running' });
+
+    // Execute sequentially based on dependencies
+    const context: Record<string, string> = {};
+    const results: Record<string, any> = {};
+
+    for (const nodeType of order) {
+      const node = nodes.find((n: any) => n.nodeType === nodeType);
+      if (!node || node.status === 'completed') continue;
+
+      const nodeId = `${req.params.id}-${nodeType}`;
+      updateStoryNode(nodeId, { status: 'running', startedAt: new Date().toISOString() });
+
+      try {
+        const input = node.input || run.theme;
+        const output = await executeStoryNode(nodeType, input, context);
+        updateStoryNode(nodeId, {
+          status: 'completed',
+          input,
+          output,
+          completedAt: new Date().toISOString()
+        });
+
+        // Store in context for downstream nodes
+        context[nodeType] = output;
+        results[nodeType] = { status: 'completed', output };
+      } catch (e: any) {
+        updateStoryNode(nodeId, {
+          status: 'failed',
+          error: e.message,
+          completedAt: new Date().toISOString()
+        });
+        results[nodeType] = { status: 'failed', error: e.message };
+      }
+    }
+
+    updateStoryRun(req.params.id, { status: 'completed' });
+    res.json({ success: true, results });
+  });
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server launched successfully at http://localhost:${PORT}`);
   });

@@ -83,3 +83,36 @@ export interface SubTask {
   createdAt: string;
   updatedAt: string;
 }
+
+// ─── Story / Novel Writing Agent Types ──────────────────────────────────────
+
+export type StoryNodeType =
+  | 'character'        // 角色设定
+  | 'background'       // 背景设定
+  | 'reference'        // 参考资料
+  | 'story'            // 故事提取
+  | 'chapter_outline'  // 章节提取
+  | 'character_event'  // 人物事件
+  | 'chapter_generate'; // 章节生成
+
+export interface StoryRun {
+  id: string;
+  title: string;          // 小说标题
+  theme: string;          // 故事主题
+  status: 'draft' | 'running' | 'completed' | 'failed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoryNode {
+  id: string;
+  runId: string;
+  nodeType: StoryNodeType;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  input: string;          // 输入内容
+  output: string;         // 输出结果
+  dependsOn?: string | null;  // 依赖的上游节点
+  error?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
