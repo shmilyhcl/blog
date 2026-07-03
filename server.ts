@@ -1289,6 +1289,97 @@ async function bootstrap() {
     res.json({ success: true, results });
   });
 
+  // ─── Workflow API ─────────────────────────────────────────────────────────
+  const { getStoryWorkflow, createStoryWorkflow, updateStoryWorkflow, deleteStoryWorkflow } = require('./src/db/sqlite');
+
+  app.get('/api/story/runs/:id/workflow', (req, res) => {
+    const wf = getStoryWorkflow(req.params.id);
+    if (!wf) return res.json({ nodes: [], edges: [] });
+    res.json({ nodes: JSON.parse(wf.nodes), edges: JSON.parse(wf.edges) });
+  });
+
+  app.put('/api/story/runs/:id/workflow', (req, res) => {
+    const { nodes, edges } = req.body;
+    const existing = getStoryWorkflow(req.params.id);
+    if (existing) {
+      updateStoryWorkflow(req.params.id, JSON.stringify(nodes), JSON.stringify(edges));
+    } else {
+      createStoryWorkflow(req.params.id, JSON.stringify(nodes), JSON.stringify(edges));
+    }
+    res.json({ success: true });
+  });
+
+  app.delete('/api/story/runs/:id/workflow', (req, res) => {
+    deleteStoryWorkflow(req.params.id);
+    res.json({ success: true });
+  });
+
+  // Execute single node with context from upstream nodes
+  app.post('/api/story/runs/:id/execute-node', async (req, res) => {
+    const { nodeId, nodeType, input, edges } = req.body;
+
+    try {
+      // Build context from upstream nodes (would need to fetch their outputs)
+      const context: Record<string, string> = {};
+
+      const output = await executeStoryNode(nodeType, input, context);
+      res.json({ success: true, output });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Execute full workflow
+  app.post('/api/story/runs/:id/execute-workflow', async (req, res) => {
+    const { nodes, edges } = req.body;
+    const run = getStoryRun(req.params.id);
+    if (!run) return res.status(404).json({ error: 'Run not found' });
+
+    // Topological sort based on edges
+    const adj: Record<string, string[]> = {};
+    const inDegree: Record<string, number> = {};
+    const nodeMap: Record<string, any> = {};
+
+    for (const node of nodes) {
+      adj[node.id] = [];
+      inDegree[node.id] = 0;
+      nodeMap[node.id] = node;
+    }
+    for (const edge of edges) {
+      adj[edge.fromNode].push(edge.toNode);
+      inDegree[edge.toNode] = (inDegree[edge.toNode] || 0) + 1;
+    }
+
+    // Kahn's algorithm
+    const queue = Object.keys(inDegree).filter(id => inDegree[id] === 0);
+    const order: string[] = [];
+    const context: Record<string, string> = {};
+    const results: Record<string, any> = {};
+
+    while (queue.length > 0) {
+      const nodeId = queue.shift()!;
+      order.push(nodeId);
+
+      const node = nodeMap[nodeId];
+      const input = node.input || run.theme;
+
+      try {
+        const output = await executeStoryNode(node.type, input, context);
+        context[node.type] = output;
+        results[nodeId] = { status: 'completed', output };
+      } catch (e: any) {
+        results[nodeId] = { status: 'failed', error: e.message };
+      }
+
+      for (const next of adj[nodeId] || []) {
+        inDegree[next]--;
+        if (inDegree[next] === 0) queue.push(next);
+      }
+    }
+
+    res.json({ success: true, order, results });
+  });
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server launched successfully at http://localhost:${PORT}`);
   });

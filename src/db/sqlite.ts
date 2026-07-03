@@ -116,6 +116,16 @@ export function initDb() {
       completedAt TEXT,
       FOREIGN KEY (runId) REFERENCES story_runs(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS story_workflows (
+      id TEXT PRIMARY KEY,
+      runId TEXT NOT NULL UNIQUE,
+      nodes TEXT NOT NULL DEFAULT '[]',
+      edges TEXT NOT NULL DEFAULT '[]',
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      FOREIGN KEY (runId) REFERENCES story_runs(id) ON DELETE CASCADE
+    );
   `);
 
   // Run graceful migration migrations for possible stale SQLite schemas
@@ -610,4 +620,39 @@ export function updateStoryNode(nodeId: string, patch: Partial<{ status: string;
 export function deleteStoryNode(nodeId: string) {
   const localDb = initDb();
   localDb.prepare('DELETE FROM story_nodes WHERE id = ?').run(nodeId);
+}
+
+// ─── Story Workflow CRUD ────────────────────────────────────────────────────
+
+export function createStoryWorkflow(runId: string, nodes: string, edges: string) {
+  const localDb = initDb();
+  const id = Math.random().toString(36).substring(2, 9);
+  const now = new Date().toISOString();
+  localDb.prepare('INSERT INTO story_workflows (id, runId, nodes, edges, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)').run(
+    id, runId, nodes, edges, now, now
+  );
+  return id;
+}
+
+export function getStoryWorkflow(runId: string): any | undefined {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM story_workflows WHERE runId = ?').get(runId) as any | undefined;
+}
+
+export function updateStoryWorkflow(runId: string, nodes?: string, edges?: string) {
+  const localDb = initDb();
+  const updates: string[] = [];
+  const values: any[] = [];
+  if (nodes !== undefined) { updates.push('nodes = ?'); values.push(nodes); }
+  if (edges !== undefined) { updates.push('edges = ?'); values.push(edges); }
+  updates.push("updatedAt = datetime('now')");
+  values.push(runId);
+  if (updates.length > 1) {
+    localDb.prepare(`UPDATE story_workflows SET ${updates.join(', ')} WHERE runId = ?`).run(...values);
+  }
+}
+
+export function deleteStoryWorkflow(runId: string) {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM story_workflows WHERE runId = ?').run(runId);
 }
