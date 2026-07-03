@@ -365,13 +365,31 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
             </span>
           </div>
 
-          <div className="space-y-2 max-h-[250px] overflow-y-auto custom-scrollbar pt-1">
+          {/* Source Statistics */}
+          {collectedItems.length > 0 && (
+            <div className="grid grid-cols-3 gap-2">
+              {Object.entries(
+                collectedItems.reduce((acc, item) => {
+                  const src = item.source || '其他';
+                  acc[src] = (acc[src] || 0) + 1;
+                  return acc;
+                }, {} as Record<string, number>)
+              ).slice(0, 6).map(([src, count]) => (
+                <div key={src} className="bg-slate-50 border border-slate-100 p-1.5 rounded text-center">
+                  <div className="text-[9px] text-slate-500 font-mono truncate">{src}</div>
+                  <div className="text-sm font-bold text-indigo-600">{count}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="space-y-2 max-h-[300px] overflow-y-auto custom-scrollbar pt-1">
             {collectedItems.length === 0 ? (
               <div className="text-center py-6 text-[11px] text-slate-400 font-mono">
                 暂无采集成果，启动任务后将实时落库
               </div>
             ) : (
-              collectedItems.slice(0, 4).map(item => {
+              collectedItems.slice(0, 10).map(item => {
                 const isExpanded = expandedItemId === item.id;
                 return (
                   <div
@@ -405,6 +423,12 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
               })
             )}
           </div>
+
+          {collectedItems.length > 10 && (
+            <div className="text-center text-[10px] text-slate-400 font-mono pt-1">
+              仅显示前 10 条，共 {collectedItems.length} 条
+            </div>
+          )}
         </div>
       </div>
 
