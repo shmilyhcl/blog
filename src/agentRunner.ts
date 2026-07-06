@@ -2531,40 +2531,11 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
       // If a tech template was selected, inject its tech requirements
       const techTemplateId = (run as any).techTemplate;
       if (techTemplateId && techTemplateId !== 'custom') {
-        // Tech templates are defined in server.ts; we embed common ones here
-        const TECH_TEMPLATES: Record<string, string> = {
-          'web-fullstack-react': `技术路线要求：
-- 前端：React + TypeScript + Vite，使用函数组件 + Hooks
-- 后端：Node.js + Express + TypeScript
-- 数据库：优先 SQLite（轻量项目）或 PostgreSQL（复杂项目）
-- 样式：Tailwind CSS
-- 前后端通过 REST API 通信，前端放在 frontend/，后端放在 backend/`,
-          'web-lightweight': `技术路线要求：
-- 前端：原生 HTML5 + CSS3 + Vanilla JavaScript，无构建步骤，直接浏览器打开
-- 后端：Node.js + Express + better-sqlite3（同步 API）
-- 样式：纯 CSS，不使用框架
-- 前后端分离，前端放在 frontend/，后端放在 backend/`,
-          'python-fastapi': `技术路线要求：
-- 后端：Python 3.11+ + FastAPI + SQLAlchemy + SQLite/PostgreSQL
-- 前端：原生 HTML/CSS/JS 或通过 Jinja2 模板渲染
-- 使用 pydantic 做数据验证
-- API 遵循 RESTful 规范，自动生成交互式 Swagger 文档`,
-          'go-htmx': `技术路线要求：
-- 后端：Go 1.21+ + 标准库 net/http + Gorilla Mux（或 chi）
-- 前端：HTMX + Alpine.js + Go HTML 模板（服务端渲染）
-- 数据库：SQLite（go-sqlite3）或 PostgreSQL
-- 不写 REST API，HTMX 直接与服务端交互`,
-          'vue-spa': `技术路线要求：
-- 前端：Vue 3 + Vite + Composition API + Pinia 状态管理
-- 后端：Node.js + Express
-- 样式：Element Plus 或 Tailwind CSS
-- 前端 SPA 通过 Vite 构建，后端提供 REST API`
-        };
-
-        const techPrompt = TECH_TEMPLATES[techTemplateId];
-        if (techPrompt) {
-          promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${techPrompt}`;
-          logHere(runId, 'agent_thought', `🛠️ 已注入技术路线模板: ${techTemplateId}`);
+        const { getTechTemplateByKey } = await import('./db/sqlite');
+        const tpl = getTechTemplateByKey(techTemplateId);
+        if (tpl) {
+          promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${tpl.prompt}`;
+          logHere(runId, 'agent_thought', `🛠️ 已注入技术路线模板: ${tpl.name} (${techTemplateId})`);
         }
       }
 

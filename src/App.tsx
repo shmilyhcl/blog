@@ -1,14 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen } from 'lucide-react';
+import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2 } from 'lucide-react';
 import Console from './components/Console';
 import Agent1Panel from './components/Agent1Panel';
 import Agent2Panel from './components/Agent2Panel';
 import Agent3Panel from './components/Agent3Panel';
 import ProjectsPanel from './components/ProjectsPanel';
+import TechTemplatesPanel from './components/TechTemplatesPanel';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'developer' | 'tasker' | 'story' | 'projects' | 'console'>('developer');
+  const [activeTab, setActiveTab] = useState<'developer' | 'tasker' | 'story' | 'projects' | 'templates' | 'console'>('developer');
   const [time, setTime] = useState(new Date());
 
   // Server health state
@@ -129,6 +130,20 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setActiveTab('templates')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+                activeTab === 'templates'
+                  ? 'text-white bg-purple-600 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                <Code2 className="w-3.5 h-3.5" />
+                <span>提示词管理</span>
+              </div>
+            </button>
+
+            <button
               onClick={() => setActiveTab('console')}
               className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
                 activeTab === 'console'
@@ -193,6 +208,9 @@ export default function App() {
               )}
               {activeTab === 'projects' && (
                 <ProjectsPanel onRefreshStatus={fetchStatus} />
+              )}
+              {activeTab === 'templates' && (
+                <TechTemplatesPanel />
               )}
               {activeTab === 'console' && (
                 <Console status={status} onRefreshStatus={fetchStatus} />

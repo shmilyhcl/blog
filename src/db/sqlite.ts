@@ -126,6 +126,16 @@ export function initDb() {
       updatedAt TEXT NOT NULL,
       FOREIGN KEY (runId) REFERENCES story_runs(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS tech_templates (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      templateKey TEXT UNIQUE NOT NULL,
+      prompt TEXT NOT NULL,
+      isDefault INTEGER NOT NULL DEFAULT 0,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
   `);
 
   // Run graceful migration migrations for possible stale SQLite schemas
@@ -211,6 +221,9 @@ export function initDb() {
       );
     }
   }
+
+  // Seed default tech templates from config file (async, non-blocking)
+  seedTechTemplates().catch(e => console.warn('[initDb] seed failed:', e));
 
   return db;
 }
@@ -655,4 +668,89 @@ export function updateStoryWorkflow(runId: string, nodes?: string, edges?: strin
 export function deleteStoryWorkflow(runId: string) {
   const localDb = initDb();
   localDb.prepare('DELETE FROM story_workflows WHERE runId = ?').run(runId);
+}
+
+// ─── Tech Templates CRUD ────────────────────────────────────────────────────
+
+export interface TechTemplate {
+  id: string;
+  name: string;
+  templateKey: string;
+  prompt: string;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function getTechTemplates(): TechTemplate[] {
+  const localDb = initDb();
+  const rows = localDb.prepare('SELECT * FROM tech_templates ORDER BY isDefault DESC, name ASC').all() as any[];
+  return rows.map(r => ({ ...r, isDefault: !!r.isDefault }));
+}
+
+export function getTechTemplateByKey(key: string): TechTemplate | undefined {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM tech_templates WHERE templateKey = ?').get(key) as TechTemplate | undefined;
+}
+
+export function createTechTemplate(template: Omit<TechTemplate, 'id' | 'createdAt' | 'updatedAt'>) {
+  const localDb = initDb();
+  const id = Math.random().toString(36).substring(2, 9);
+  const now = new Date().toISOString();
+  localDb.prepare(
+    'INSERT INTO tech_templates (id, name, templateKey, prompt, isDefault, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(id, template.name, template.templateKey, template.prompt, template.isDefault ? 1 : 0, now, now);
+  return { ...template, id, createdAt: now, updatedAt: now };
+}
+
+export function updateTechTemplate(id: string, patch: Partial<Omit<TechTemplate, 'id' | 'createdAt'>>) {
+  const localDb = initDb();
+  const updates: string[] = [];
+  const values: any[] = [];
+
+  if (patch.name !== undefined) { updates.push('name = ?'); values.push(patch.name); }
+  if (patch.templateKey !== undefined) { updates.push('templateKey = ?'); values.push(patch.templateKey); }
+  if (patch.prompt !== undefined) { updates.push('prompt = ?'); values.push(patch.prompt); }
+  if (patch.isDefault !== undefined) { updates.push('isDefault = ?'); values.push(patch.isDefault ? 1 : 0); }
+
+  if (updates.length === 0) return;
+
+  updates.push("updatedAt = datetime('now')");
+  values.push(id);
+  localDb.prepare(`UPDATE tech_templates SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function deleteTechTemplate(id: string) {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM tech_templates WHERE id = ?').run(id);
+}
+
+/**
+ * Seed default tech templates from config file on first run.
+ * Only inserts if the table is empty.
+ */
+export async function seedTechTemplates(configPath?: string) {
+  const localDb = initDb();
+  const count = localDb.prepare('SELECT COUNT(*) as c FROM tech_templates').get() as { c: number };
+  if (count.c > 0) return; // Already seeded
+
+  try {
+    const fs = await import('fs');
+    const path = await import('path');
+    const filePath = configPath || path.resolve(process.cwd(), 'config', 'tech-templates.json');
+    if (!fs.existsSync(filePath)) return;
+
+    const config = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    const now = new Date().toISOString();
+    const stmt = localDb.prepare(
+      'INSERT OR IGNORE INTO tech_templates (id, name, templateKey, prompt, isDefault, createdAt, updatedAt) VALUES (?, ?, ?, ?, 1, ?, ?)'
+    );
+
+    for (const [key, tpl] of Object.entries(config) as [string, { name: string; prompt: string }][]) {
+      const id = `default-${key}`;
+      stmt.run(id, tpl.name, key, tpl.prompt, now, now);
+    }
+  } catch (e) {
+    console.warn('[seedTechTemplates] Failed to seed default templates:', e);
+  }
 }

@@ -19,8 +19,6 @@ const TASK_TEMPLATES = [
 export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
   const [goal, setGoal] = useState(TASK_TEMPLATES[0].text);
   const [workingDir, setWorkingDir] = useState('assets');
-  const [techTemplate, setTechTemplate] = useState('web-lightweight');
-  const [techTemplates, setTechTemplates] = useState<Array<{ id: string; name: string; description: string }>>([]);
   const [activeRun, setActiveRun] = useState<AgentRun | null>(null);
   const [logs, setLogs] = useState<AgentLog[]>([]);
   const [runsHistory, setRunsHistory] = useState<AgentRun[]>([]);
@@ -104,11 +102,6 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
 
   useEffect(() => {
     fetchHistoryAndActive();
-    // Fetch tech templates
-    fetch('/api/tech-templates')
-      .then(r => r.json())
-      .then(data => setTechTemplates(data.templates || []))
-      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -209,8 +202,7 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
           maxTime: 120,
           maxTokens: 20000,
           maxChats: 6,
-          workingDir,
-          techTemplate
+          workingDir
         })
       });
 
@@ -454,37 +446,6 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
             />
 
             <WorkingDirInput value={workingDir} onChange={setWorkingDir} accent="amber" />
-
-            {/* Tech Stack Template Selector */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-600 flex items-center gap-1.5">
-                🛠️ 技术路线
-              </label>
-              <select
-                value={techTemplate}
-                onChange={(e) => setTechTemplate(e.target.value)}
-                className="w-full bg-white border border-slate-200 text-sm text-slate-700 px-3 py-2 rounded-lg focus:ring-2 focus:ring-amber-500/20 focus:border-amber-400 focus:outline-none font-sans transition-all"
-              >
-                {techTemplates.length > 0
-                  ? techTemplates.map(t => (
-                      <option key={t.id} value={t.id}>{t.name} — {t.description}</option>
-                    ))
-                  : (
-                      <>
-                        <option value="web-lightweight">轻量 Web (Vanilla JS + Express)</option>
-                        <option value="web-fullstack-react">Web 全栈 (React + Node)</option>
-                        <option value="vue-spa">Vue 3 SPA + Node</option>
-                        <option value="python-fastapi">Python 微服务 (FastAPI)</option>
-                        <option value="go-htmx">Go + HTMX</option>
-                        <option value="custom">自定义</option>
-                      </>
-                    )
-                }
-              </select>
-              <p className="text-[10px] text-slate-400">
-                {techTemplates.find(t => t.id === techTemplate)?.description || ''}
-              </p>
-            </div>
 
             {(!activeRun || activeRun.status !== 'running') && (
               <div className="flex flex-wrap gap-2">

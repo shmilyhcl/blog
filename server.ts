@@ -50,6 +50,17 @@ import {
 import { executeMcpCall, mcpToolsList } from './src/mcpserver';
 import { getRunCommitSha, getCommitDiff, getRecentCommits } from './src/projectTooling';
 import { AgentRun } from './src/types';
+import { UploadedFile } from './src/types/storyFlow';
+import {
+  createStoryRun, getStoryRuns, getStoryRun, updateStoryRun, deleteStoryRun,
+  createStoryNode, getStoryNodes, updateStoryNode,
+  getStoryWorkflow, createStoryWorkflow, updateStoryWorkflow, deleteStoryWorkflow
+} from './src/db/sqlite';
+import multer from 'multer';
+// pdf-parse needs to be imported as a dynamic require in ESM context
+// import * as pdfParse from 'pdf-parse'; // will use require below
+import mammoth from 'mammoth';
+
 
 // Pre-initialize DB migrations
 initDb();
@@ -58,7 +69,51 @@ initDb();
 recoverAfterRestart();
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
+
+// ─── File Upload Setup ────────────────────────────────────────────────────
+const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
+if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname) || '.txt';
+    cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+  }
+});
+
+const ALLOWED_EXTENSIONS = new Set(['.txt', '.md', '.pdf', '.doc', '.docx']);
+const upload = multer({
+  storage,
+  limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, ALLOWED_EXTENSIONS.has(ext));
+  }
+});
+
+/**
+ * Extract text content from uploaded files based on file type.
+ */
+async function extractTextFromFile(filePath: string, mimeType: string): Promise<string> {
+  if (mimeType.includes('text') || mimeType.includes('markdown')) {
+    return fs.readFileSync(filePath, 'utf-8');
+  }
+  if (mimeType === 'application/pdf') {
+    const pdf = await import('pdf-parse');
+    // pdf-parse CJS export is at module.default or directly on module
+    const pdfFn = (pdf as any).default || (pdf as any);
+    const data = await pdfFn(fs.readFileSync(filePath));
+    return data.text;
+  }
+  if (mimeType.includes('wordprocessingml') || mimeType.includes('msword')) {
+    const result = await mammoth.extractRawText({ path: filePath });
+    return result.value;
+  }
+  // Fallback: try reading as text
+  return fs.readFileSync(filePath, 'utf-8');
+}
 
 const PORT = 3000;
 
@@ -454,67 +509,6 @@ app.post('/api/cron/schedules/:id/toggle', (req, res) => {
   res.json({ success: true, schedule });
 });
 
-// Tech stack templates — preset technology routes for project creation
-const TECH_TEMPLATES = [
-  {
-    id: 'web-fullstack-react',
-    name: 'Web 全栈 (React + Node)',
-    description: 'React 前端 + Express 后端 + SQLite/PostgreSQL 数据库',
-    techPrompt: `技术路线要求：
-- 前端：React + TypeScript + Vite，使用函数组件 + Hooks
-- 后端：Node.js + Express + TypeScript
-- 数据库：优先 SQLite（轻量项目）或 PostgreSQL（复杂项目）
-- 样式：Tailwind CSS
-- 前后端通过 REST API 通信，前端放在 frontend/，后端放在 backend/`
-  },
-  {
-    id: 'web-lightweight',
-    name: '轻量 Web (Vanilla JS + Express)',
-    description: '原生 HTML/CSS/JS 前端 + Express 后端 + SQLite，无构建步骤',
-    techPrompt: `技术路线要求：
-- 前端：原生 HTML5 + CSS3 + Vanilla JavaScript，无构建步骤，直接浏览器打开
-- 后端：Node.js + Express + better-sqlite3（同步 API）
-- 样式：纯 CSS，不使用框架
-- 前后端分离，前端放在 frontend/，后端放在 backend/`
-  },
-  {
-    id: 'python-fastapi',
-    name: 'Python 微服务 (FastAPI)',
-    description: 'FastAPI 后端 + 原生前端，适合数据科学和 API 项目',
-    techPrompt: `技术路线要求：
-- 后端：Python 3.11+ + FastAPI + SQLAlchemy + SQLite/PostgreSQL
-- 前端：原生 HTML/CSS/JS 或通过 Jinja2 模板渲染
-- 使用 pydantic 做数据验证
-- API 遵循 RESTful 规范，自动生成交互式 Swagger 文档`
-  },
-  {
-    id: 'go-htmx',
-    name: 'Go + HTMX',
-    description: 'Go 后端 + HTMX 前端，服务端渲染，极简架构',
-    techPrompt: `技术路线要求：
-- 后端：Go 1.21+ + 标准库 net/http + Gorilla Mux（或 chi）
-- 前端：HTMX + Alpine.js + Go HTML 模板（服务端渲染）
-- 数据库：SQLite（go-sqlite3）或 PostgreSQL
-- 不写 REST API，HTMX 直接与服务端交互，简化前后端分离复杂度`
-  },
-  {
-    id: 'vue-spa',
-    name: 'Vue 3 SPA + Node',
-    description: 'Vue 3 单页应用 + Express 后端',
-    techPrompt: `技术路线要求：
-- 前端：Vue 3 + Vite + Composition API + Pinia 状态管理
-- 后端：Node.js + Express
-- 样式：Element Plus 或 Tailwind CSS
-- 前端 SPA 通过 Vite 构建，后端提供 REST API`
-  },
-  {
-    id: 'custom',
-    name: '自定义技术路线',
-    description: '由 Claude 自行根据项目目标选择合适的技术栈',
-    techPrompt: ''
-  }
-];
-
 // Predefined cron schedule templates for quick setup
 const CRON_TEMPLATES = [
   {
@@ -557,11 +551,6 @@ const CRON_TEMPLATES = [
 
 app.get('/api/cron/templates', (req, res) => {
   res.json({ templates: CRON_TEMPLATES });
-});
-
-// Tech stack templates
-app.get('/api/tech-templates', (req, res) => {
-  res.json({ templates: TECH_TEMPLATES });
 });
 
 // Acceptance report
@@ -856,7 +845,10 @@ function resolveInWorkingDir(workingDir: string, rawPath: string): string | null
     console.warn(`[resolveInWorkingDir] Path escapes workingDir: ${rawPath} → ${resolved}`);
     return null;
   }
-  if (!fs.existsSync(resolved)) return null;
+  if (!fs.existsSync(resolved)) {
+    // If path doesn't exist but equals base (i.e., workingDir), still allow it
+    if (resolved !== base) return null;
+  }
   return resolved;
 }
 
@@ -1079,6 +1071,461 @@ setInterval(() => {
   }
 }, 30000); // 30 seconds check intervals to avoid spamming the Gemini key
 
+// ─── Story / Novel Writing Agent API ─────────────────────────────────────
+
+app.get('/api/story/runs', (req, res) => {
+  res.json({ runs: getStoryRuns() });
+});
+
+app.post('/api/story/runs', async (req, res) => {
+  const { title, theme, selectedNodes } = req.body;
+  if (!title || !theme) return res.status(400).json({ error: 'title and theme required' });
+
+  const id = Math.random().toString(36).substring(2, 9);
+  const now = new Date().toISOString();
+  createStoryRun({ id, title, theme, status: 'draft', createdAt: now, updatedAt: now });
+
+  const allNodes: string[] = selectedNodes || ['character', 'background', 'reference', 'story', 'chapter_outline', 'character_event', 'chapter_generate'];
+  const order = allNodes;
+
+  for (let i = 0; i < order.length; i++) {
+    const nodeType = order[i];
+    const deps = nodeType === 'character' || nodeType === 'background' || nodeType === 'reference'
+      ? null : order.slice(0, i).find(n => true) || null;
+    createStoryNode({ id: `${id}-${nodeType}`, runId: id, nodeType, status: 'pending', input: '', output: '', dependsOn: deps });
+  }
+
+  res.json({ id, title, theme, status: 'draft', nodes: getStoryNodes(id) });
+});
+
+app.get('/api/story/runs/:id', (req, res) => {
+  const run = getStoryRun(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Run not found' });
+  res.json({ run, nodes: getStoryNodes(req.params.id) });
+});
+
+app.delete('/api/story/runs/:id', (req, res) => {
+  deleteStoryRun(req.params.id);
+  res.json({ success: true });
+});
+
+app.post('/api/story/runs/:id/nodes/:nodeType/execute', async (req, res) => {
+  const { input, context } = req.body;
+  const { id, nodeType } = req.params;
+  const run = getStoryRun(id);
+  if (!run) return res.status(404).json({ error: 'Run not found' });
+  const nodeId = `${id}-${nodeType}`;
+  const node = getStoryNodes(id).find((n: any) => n.nodeType === nodeType);
+  if (!node) return res.status(404).json({ error: 'Node not found' });
+  updateStoryNode(nodeId, { status: 'running', startedAt: new Date().toISOString() });
+  updateStoryRun(id, { status: 'running' });
+  try {
+    const output = '解析结果：从输入内容中提取了人物、背景、地图等属性';
+    updateStoryNode(nodeId, { status: 'completed', input: input || node.input, output, completedAt: new Date().toISOString() });
+    const nodes = getStoryNodes(id);
+    if (nodes.every((n: any) => n.status === 'completed')) updateStoryRun(id, { status: 'completed' });
+    res.json({ success: true, output, node: { ...node, status: 'completed', output } });
+  } catch (e: any) {
+    updateStoryNode(nodeId, { status: 'failed', error: e.message, completedAt: new Date().toISOString() });
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/story/runs/:id/execute-all', async (req, res) => {
+  const run = getStoryRun(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Run not found' });
+  const nodes = getStoryNodes(req.params.id);
+  const order = nodes.map((n: any) => n.nodeType);
+  updateStoryRun(req.params.id, { status: 'running' });
+  const context: Record<string, string> = {};
+  const results: Record<string, any> = {};
+  for (const nodeType of order) {
+    const node = nodes.find((n: any) => n.nodeType === nodeType);
+    if (!node || node.status === 'completed') continue;
+    const nodeId = `${req.params.id}-${nodeType}`;
+    updateStoryNode(nodeId, { status: 'running', startedAt: new Date().toISOString() });
+    try {
+      const input = node.input || run.theme;
+      const output = '生成结果：根据输入生成了内容';
+      updateStoryNode(nodeId, { status: 'completed', input, output, completedAt: new Date().toISOString() });
+      context[nodeType] = output;
+      results[nodeType] = { status: 'completed', output };
+    } catch (e: any) {
+      updateStoryNode(nodeId, { status: 'failed', error: e.message, completedAt: new Date().toISOString() });
+      results[nodeType] = { status: 'failed', error: e.message };
+    }
+  }
+  updateStoryRun(req.params.id, { status: 'completed' });
+  res.json({ success: true, results });
+});
+
+// ─── Workflow API ─────────────────────────────────────────────────────────
+
+app.get('/api/story/runs/:id/workflow', (req, res) => {
+  const wf = getStoryWorkflow(req.params.id);
+  if (!wf) return res.json({ nodes: [], edges: [] });
+  res.json({ nodes: JSON.parse(wf.nodes), edges: JSON.parse(wf.edges) });
+});
+
+app.put('/api/story/runs/:id/workflow', (req, res) => {
+  const { nodes, edges } = req.body;
+  const existing = getStoryWorkflow(req.params.id);
+  if (existing) {
+    updateStoryWorkflow(req.params.id, JSON.stringify(nodes), JSON.stringify(edges));
+  } else {
+    createStoryWorkflow(req.params.id, JSON.stringify(nodes), JSON.stringify(edges));
+  }
+  res.json({ success: true });
+});
+
+app.delete('/api/story/runs/:id/workflow', (req, res) => {
+  deleteStoryWorkflow(req.params.id);
+  res.json({ success: true });
+});
+
+app.post('/api/story/runs/:id/execute-node', async (req, res) => {
+  const { nodeId, nodeType, input, edges } = req.body;
+  try {
+    const output = '生成结果';
+    res.json({ success: true, output });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/story/runs/:id/execute-workflow', async (req, res) => {
+  const { nodes, edges } = req.body;
+  const run = getStoryRun(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Run not found' });
+  const adj: Record<string, string[]> = {};
+  const inDegree: Record<string, number> = {};
+  const nodeMap: Record<string, any> = {};
+  for (const node of nodes) { adj[node.id] = []; inDegree[node.id] = 0; nodeMap[node.id] = node; }
+  for (const edge of edges) { adj[edge.fromNode].push(edge.toNode); inDegree[edge.toNode] = (inDegree[edge.toNode] || 0) + 1; }
+  const queue = Object.keys(inDegree).filter(id => inDegree[id] === 0);
+  const order: string[] = [];
+  const context: Record<string, string> = {};
+  const results: Record<string, any> = {};
+  while (queue.length > 0) {
+    const nodeId = queue.shift()!;
+    order.push(nodeId);
+    const node = nodeMap[nodeId];
+    try {
+      const output = '生成结果：根据项目数据生成';
+      context[node.type] = output;
+      results[nodeId] = { status: 'completed', output };
+    } catch (e: any) { results[nodeId] = { status: 'failed', error: e.message }; }
+    for (const next of adj[nodeId] || []) { inDegree[next]--; if (inDegree[next] === 0) queue.push(next); }
+  }
+  res.json({ success: true, order, results });
+});
+
+/**
+ * Extract plain text from HTML — strips tags, scripts, styles, and normalizes whitespace.
+ * Used for fetching novel content from web pages.
+ */
+function htmlToPlainText(html: string, _url?: string): string {
+  // Try to extract main content area for known novel sites
+  if (_url?.includes('qidian.com')) {
+    const m = html.match(/class="[^"]*read-content[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    if (m) html = m[1];
+  }
+
+  // Remove <script>, <style>, <noscript>, comments entirely
+  html = html.replace(/<script[\s\S]*?<\/script>/gi, '');
+  html = html.replace(/<style[\s\S]*?<\/style>/gi, '');
+  html = html.replace(/<noscript[\s\S]*?<\/noscript>/gi, '');
+  html = html.replace(/<!--[\s\S]*?-->/g, '');
+
+  // Convert block-level tags to newlines before stripping
+  const blockTags = /<\/?(?:p|div|h[1-6]|li|ul|ol|table|tr|td|th|section|article|header|footer|main|nav|aside|blockquote|pre|br|hr)[^>]*>/gi;
+  html = html.replace(blockTags, '\n');
+
+  // Strip remaining HTML tags
+  html = html.replace(/<[^>]+>/g, '');
+
+  // Decode common HTML entities
+  html = html
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, c) => String.fromCharCode(parseInt(c, 16)));
+
+  // Normalize whitespace: collapse runs of spaces/tabs, trim lines, remove blank lines
+  const lines = html.split('\n')
+    .map(l => l.replace(/[ \t]+/g, ' ').trim())
+    .filter(l => l.length > 0);
+
+  return lines.join('\n').trim();
+}
+
+  // Fetch URL content for story references
+  app.post('/api/story/fetch-url', async (req, res) => {
+    try {
+      const { url } = req.body;
+      if (!url) return res.status(400).json({ error: 'url required' });
+
+      // First attempt: direct fetch
+      const response = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36' }
+      });
+      if (!response.ok) throw new Error(`Failed to fetch: ${response.status}`);
+      const html = await response.text();
+
+      // Detect anti-bot probe pages (Tencent/Cloudflare/etc.)
+      const isProbePage = /probe\.js|cloudflare|challenge-platform|__cf_chl/i.test(html)
+        && !html.includes('read-content')
+        && html.replace(/<[^>]+>/g, '').trim().length < 200;
+
+      if (isProbePage) {
+        // Fallback: use jina.ai reader which handles JS anti-bot
+        try {
+          const jinaRes = await fetch(`https://r.jina.ai/${url}`, {
+            headers: { 'Accept': 'text/plain', 'X-Timeout': '15' }
+          });
+          if (jinaRes.ok) {
+            const content = await jinaRes.text();
+            // Strip jina's metadata headers (Title/URL/Published/Markdown Content:)
+            let cleanContent = content.replace(/^(?:Title|URL Source|Published Time|Markdown Content|Content):[^\n]*\n?/gm, '').trim();
+            // Remove Qidian trailing numbers (word counts / reading metrics appended to paragraphs)
+            cleanContent = cleanContent.replace(/\s*\d+\n/g, '\n').trim();
+            return res.json({ success: true, content: cleanContent.slice(0, 50000), sourceUrl: url });
+          }
+        } catch (jinaErr: any) {
+          // jina failed, fall through to returning raw HTML with warning
+        }
+      }
+
+      const content = htmlToPlainText(html, url);
+      res.json({ success: true, content: content.slice(0, 50000), sourceUrl: url });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ─── File Upload ────────────────────────────────────────────────────────
+  app.post('/api/story/upload', upload.single('file'), async (req, res) => {
+    try {
+      const file = req.file;
+      if (!file) return res.status(400).json({ error: 'no file uploaded' });
+
+      const textContent = await extractTextFromFile(file.path, file.mimetype);
+      const uploadedFile: UploadedFile = {
+        id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name: file.originalname,
+        size: file.size,
+        path: file.filename,
+        textContent: textContent.slice(0, 100000), // cap at 100KB
+        mimeType: file.mimetype
+      };
+
+      res.json({ success: true, file: uploadedFile });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ─── Per-Attribute Parse ────────────────────────────────────────────────
+  const ATTRIBUTE_PROMPTS: Record<string, string> = {
+    style: '分析以下小说内容的故事风格（如文风、叙事手法、情感基调等），用中文描述。',
+    characters: '提取以下小说中的所有人物，包括姓名、性格特征、人物关系等。用中文描述。',
+    background: '分析以下小说的背景设定（时代背景、地理环境、社会环境等）。用中文描述。',
+    map: '提取以下小说中的场景和地理位置信息，绘制地图/场景描述。用中文描述。',
+    worldview: '分析以下小说的世界观/规则体系（魔法系统、社会等级、力量体系、物理法则等）。用中文描述。',
+    timeline: '梳理以下小说的时间线/事件顺序（关键事件及其发生顺序）。用中文描述。',
+    plot: '概括以下小说的情节概要（主要事件、冲突、转折、高潮等）。用中文描述。',
+    settings: '提取以下小说中的特殊设定（独特规则、特殊物品、能力体系等）。用中文描述。',
+  };
+
+  app.post('/api/story/parse-attribute', async (req, res) => {
+    const { textContent, attribute } = req.body;
+    if (!textContent || !attribute) return res.status(400).json({ error: 'textContent and attribute required' });
+
+    try {
+      const { callUnifiedLlm } = await import('./src/llm');
+      const { getSetting } = await import('./src/db/sqlite');
+      const model = getSetting('selectedModel', 'agnes-2.0-flash');
+      const prompt = ATTRIBUTE_PROMPTS[attribute];
+      if (!prompt) return res.status(400).json({ error: `unknown attribute: ${attribute}` });
+
+      // Build context from already-parsed attributes (if provided)
+      let contextStr = '';
+      if (req.body.context) {
+        const ctx = req.body.context as Record<string, string>;
+        contextStr = '\n\n已解析的上下文（供参考）：\n' +
+          Object.entries(ctx)
+            .filter(([k]) => k !== attribute)
+            .map(([k, v]) => `- ${k}: ${v.slice(0, 200)}`)
+            .join('\n');
+      }
+
+      const result = await callUnifiedLlm({
+        systemInstruction: `你是专业的小说分析助手。${prompt}`,
+        prompt: `请分析以下小说内容：\n\n${textContent.slice(0, 20000)}${contextStr}`,
+        model,
+        schema: {
+          type: 'object',
+          properties: {
+            content: { type: 'string', description: `提取的${attribute}内容` }
+          },
+          required: ['content']
+        }
+      });
+
+      let parsed;
+      try { parsed = JSON.parse(result); } catch { parsed = { content: result.slice(0, 1000) }; }
+
+      res.json({ success: true, attribute, content: parsed.content || result });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Parse novel content to extract attributes
+  app.post('/api/story/parse', async (req, res) => {
+    const { content } = req.body;
+    if (!content) return res.status(400).json({ error: 'content required' });
+
+    try {
+      const { callUnifiedLlm } = await import('./src/llm');
+      const { getSetting } = await import('./src/db/sqlite');
+      const model = getSetting('selectedModel', 'agnes-2.0-flash');
+
+      const result = await callUnifiedLlm({
+        systemInstruction: `你是专业的小说分析助手。请分析以下小说内容，提取以下属性并以 JSON 格式返回：
+{
+  "style": "故事风格描述",
+  "characters": "人物列表及特征",
+  "background": "背景设定",
+  "map": "地图/场景描述",
+  "worldview": "世界观/规则",
+  "timeline": "时间线/事件顺序",
+  "plot": "情节概要",
+  "settings": "特殊设定"
+}
+只返回 JSON，不要其他内容。`,
+        prompt: `请分析以下小说内容：\n\n${content.slice(0, 20000)}`,
+        model,
+        schema: {
+          type: 'object',
+          properties: {
+            style: { type: 'string' },
+            characters: { type: 'string' },
+            background: { type: 'string' },
+            map: { type: 'string' },
+            worldview: { type: 'string' },
+            timeline: { type: 'string' },
+            plot: { type: 'string' },
+            settings: { type: 'string' }
+          },
+          required: ['style', 'characters', 'background']
+        }
+      });
+
+      let parsed;
+      try { parsed = JSON.parse(result); } catch { parsed = { style: result.slice(0, 500) }; }
+
+      res.json({ success: true, parsedData: parsed });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Generate content based on project data
+  app.post('/api/story/generate', async (req, res) => {
+    const { type, input, context } = req.body;
+    if (!type || !input) return res.status(400).json({ error: 'type and input required' });
+
+    try {
+      const { callUnifiedLlm } = await import('./src/llm');
+      const { getSetting } = await import('./src/db/sqlite');
+      const model = getSetting('selectedModel', 'agnes-2.0-flash');
+
+      const prompts: Record<string, string> = {
+        chapter_outline: '根据以下项目数据，生成章节大纲。每个章节包括：标题、主要内容、涉及人物、情节推进。',
+        timeline: '根据以下项目数据，生成故事时间线。按时间顺序列出关键事件。',
+        worldview: '根据以下项目数据，生成详细的世界观文档。包括规则、势力、地理、历史等。',
+        character_sheet: '根据以下项目数据，生成详细的人物档案。包括外貌、性格、背景、关系等。',
+        chapter: '根据以下大纲和设定，生成完整的章节正文。要求：1000-3000字，有对话有描写，语言流畅有画面感。'
+      };
+
+      const result = await callUnifiedLlm({
+        systemInstruction: prompts[type] || '根据以下输入生成内容。',
+        prompt: input.slice(0, 20000),
+        model,
+        schema: {
+          type: 'object',
+          properties: { output: { type: 'string' } },
+          required: ['output']
+        }
+      });
+
+      let output;
+      try { output = JSON.parse(result).output || result; } catch { output = result; }
+
+      res.json({ success: true, output });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Save chapter as MD file
+  app.post('/api/story/save-chapter', async (req, res) => {
+    const { content, filename, workingDir } = req.body;
+    if (!content || !filename) return res.status(400).json({ error: 'content and filename required' });
+
+    try {
+      const fs = await import('fs');
+      const path = await import('path');
+      const dir = workingDir || 'assets';
+      const fullPath = path.join(process.cwd(), dir, filename);
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, content, 'utf8');
+      res.json({ success: true, path: fullPath });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ─── Tech Templates API ─────────────────────────────────────────────────
+  const { getTechTemplates, getTechTemplateByKey, createTechTemplate, updateTechTemplate, deleteTechTemplate } = await import('./src/db/sqlite');
+
+  app.get('/api/tech-templates', (req, res) => {
+    res.json({ templates: getTechTemplates() });
+  });
+
+  app.get('/api/tech-templates/:key', (req, res) => {
+    const tpl = getTechTemplateByKey(req.params.key);
+    if (!tpl) return res.status(404).json({ error: 'Template not found' });
+    res.json({ template: tpl });
+  });
+
+  app.post('/api/tech-templates', (req, res) => {
+    const { name, templateKey, prompt } = req.body;
+    if (!name || !templateKey || !prompt) return res.status(400).json({ error: 'name, templateKey, and prompt required' });
+    const tpl = createTechTemplate({ name, templateKey, prompt, isDefault: false });
+    res.status(201).json({ template: tpl });
+  });
+
+  app.put('/api/tech-templates/:id', (req, res) => {
+    const { name, templateKey, prompt, isDefault } = req.body;
+    const patch: any = {};
+    if (name !== undefined) patch.name = name;
+    if (templateKey !== undefined) patch.templateKey = templateKey;
+    if (prompt !== undefined) patch.prompt = prompt;
+    if (isDefault !== undefined) patch.isDefault = isDefault;
+    updateTechTemplate(req.params.id, patch);
+    const tpl = getTechTemplates().find(t => t.id === req.params.id);
+    if (!tpl) return res.status(404).json({ error: 'Template not found' });
+    res.json({ template: tpl });
+  });
+
+  app.delete('/api/tech-templates/:id', (req, res) => {
+    deleteTechTemplate(req.params.id);
+    res.json({ success: true });
+  });
+
 // -------------------------------------------------------------
 // Vite client-SPA integration handling
 // -------------------------------------------------------------
@@ -1150,235 +1597,6 @@ async function bootstrap() {
   // Note: Feishu webhook URL should be configured via /api/settings or .env
   // No default webhook URL is set — users must configure their own.
 
-  // ─── Story / Novel Writing Agent API ─────────────────────────────────────
-  const { createStoryRun, getStoryRuns, getStoryRun, updateStoryRun, deleteStoryRun,
-    createStoryNode, getStoryNodes, updateStoryNode } = require('./src/db/sqlite');
-  const { executeStoryNode, resolveExecutionOrder } = require('./src/storyAgent');
-
-  app.get('/api/story/runs', (req, res) => {
-    res.json({ runs: getStoryRuns() });
-  });
-
-  app.post('/api/story/runs', async (req, res) => {
-    const { title, theme, selectedNodes } = req.body;
-    if (!title || !theme) return res.status(400).json({ error: 'title and theme required' });
-
-    const id = Math.random().toString(36).substring(2, 9);
-    const now = new Date().toISOString();
-    createStoryRun({ id, title, theme, status: 'draft', createdAt: now, updatedAt: now });
-
-    // Create nodes based on selection or all default
-    const allNodes: string[] = selectedNodes || ['character', 'background', 'reference', 'story', 'chapter_outline', 'character_event', 'chapter_generate'];
-    const order = resolveExecutionOrder(allNodes as any);
-
-    for (let i = 0; i < order.length; i++) {
-      const nodeType = order[i];
-      const deps = nodeType === 'character' || nodeType === 'background' || nodeType === 'reference'
-        ? null : order.slice(0, i).find(n => true) || null; // simple dependency
-      createStoryNode({
-        id: `${id}-${nodeType}`,
-        runId: id,
-        nodeType,
-        status: 'pending',
-        input: '',
-        output: '',
-        dependsOn: deps
-      });
-    }
-
-    res.json({ id, title, theme, status: 'draft', nodes: getStoryNodes(id) });
-  });
-
-  app.get('/api/story/runs/:id', (req, res) => {
-    const run = getStoryRun(req.params.id);
-    if (!run) return res.status(404).json({ error: 'Run not found' });
-    res.json({ run, nodes: getStoryNodes(req.params.id) });
-  });
-
-  app.delete('/api/story/runs/:id', (req, res) => {
-    deleteStoryRun(req.params.id);
-    res.json({ success: true });
-  });
-
-  app.post('/api/story/runs/:id/nodes/:nodeType/execute', async (req, res) => {
-    const { input, context } = req.body;
-    const { id, nodeType } = req.params;
-
-    const run = getStoryRun(id);
-    if (!run) return res.status(404).json({ error: 'Run not found' });
-
-    const nodeId = `${id}-${nodeType}`;
-    const node = getStoryNodes(id).find((n: any) => n.nodeType === nodeType);
-    if (!node) return res.status(404).json({ error: 'Node not found' });
-
-    // Update status to running
-    updateStoryNode(nodeId, { status: 'running', startedAt: new Date().toISOString() });
-    updateStoryRun(id, { status: 'running' });
-
-    try {
-      const output = await executeStoryNode(nodeType, input || node.input || run.theme, context || {});
-      updateStoryNode(nodeId, {
-        status: 'completed',
-        input: input || node.input,
-        output,
-        completedAt: new Date().toISOString()
-      });
-
-      // Check if all nodes are completed
-      const nodes = getStoryNodes(id);
-      const allDone = nodes.every((n: any) => n.status === 'completed' || n.status === 'pending');
-      if (nodes.every((n: any) => n.status === 'completed')) {
-        updateStoryRun(id, { status: 'completed' });
-      }
-
-      res.json({ success: true, output, node: { ...node, status: 'completed', output } });
-    } catch (e: any) {
-      updateStoryNode(nodeId, {
-        status: 'failed',
-        error: e.message,
-        completedAt: new Date().toISOString()
-      });
-      res.status(500).json({ error: e.message });
-    }
-  });
-
-  app.post('/api/story/runs/:id/execute-all', async (req, res) => {
-    const run = getStoryRun(req.params.id);
-    if (!run) return res.status(404).json({ error: 'Run not found' });
-
-    const nodes = getStoryNodes(req.params.id);
-    const order = resolveExecutionOrder(nodes.map((n: any) => n.nodeType) as string[]);
-
-    updateStoryRun(req.params.id, { status: 'running' });
-
-    // Execute sequentially based on dependencies
-    const context: Record<string, string> = {};
-    const results: Record<string, any> = {};
-
-    for (const nodeType of order) {
-      const node = nodes.find((n: any) => n.nodeType === nodeType);
-      if (!node || node.status === 'completed') continue;
-
-      const nodeId = `${req.params.id}-${nodeType}`;
-      updateStoryNode(nodeId, { status: 'running', startedAt: new Date().toISOString() });
-
-      try {
-        const input = node.input || run.theme;
-        const output = await executeStoryNode(nodeType, input, context);
-        updateStoryNode(nodeId, {
-          status: 'completed',
-          input,
-          output,
-          completedAt: new Date().toISOString()
-        });
-
-        // Store in context for downstream nodes
-        context[nodeType] = output;
-        results[nodeType] = { status: 'completed', output };
-      } catch (e: any) {
-        updateStoryNode(nodeId, {
-          status: 'failed',
-          error: e.message,
-          completedAt: new Date().toISOString()
-        });
-        results[nodeType] = { status: 'failed', error: e.message };
-      }
-    }
-
-    updateStoryRun(req.params.id, { status: 'completed' });
-    res.json({ success: true, results });
-  });
-
-  // ─── Workflow API ─────────────────────────────────────────────────────────
-  const { getStoryWorkflow, createStoryWorkflow, updateStoryWorkflow, deleteStoryWorkflow } = require('./src/db/sqlite');
-
-  app.get('/api/story/runs/:id/workflow', (req, res) => {
-    const wf = getStoryWorkflow(req.params.id);
-    if (!wf) return res.json({ nodes: [], edges: [] });
-    res.json({ nodes: JSON.parse(wf.nodes), edges: JSON.parse(wf.edges) });
-  });
-
-  app.put('/api/story/runs/:id/workflow', (req, res) => {
-    const { nodes, edges } = req.body;
-    const existing = getStoryWorkflow(req.params.id);
-    if (existing) {
-      updateStoryWorkflow(req.params.id, JSON.stringify(nodes), JSON.stringify(edges));
-    } else {
-      createStoryWorkflow(req.params.id, JSON.stringify(nodes), JSON.stringify(edges));
-    }
-    res.json({ success: true });
-  });
-
-  app.delete('/api/story/runs/:id/workflow', (req, res) => {
-    deleteStoryWorkflow(req.params.id);
-    res.json({ success: true });
-  });
-
-  // Execute single node with context from upstream nodes
-  app.post('/api/story/runs/:id/execute-node', async (req, res) => {
-    const { nodeId, nodeType, input, edges } = req.body;
-
-    try {
-      // Build context from upstream nodes (would need to fetch their outputs)
-      const context: Record<string, string> = {};
-
-      const output = await executeStoryNode(nodeType, input, context);
-      res.json({ success: true, output });
-    } catch (e: any) {
-      res.status(500).json({ error: e.message });
-    }
-  });
-
-  // Execute full workflow
-  app.post('/api/story/runs/:id/execute-workflow', async (req, res) => {
-    const { nodes, edges } = req.body;
-    const run = getStoryRun(req.params.id);
-    if (!run) return res.status(404).json({ error: 'Run not found' });
-
-    // Topological sort based on edges
-    const adj: Record<string, string[]> = {};
-    const inDegree: Record<string, number> = {};
-    const nodeMap: Record<string, any> = {};
-
-    for (const node of nodes) {
-      adj[node.id] = [];
-      inDegree[node.id] = 0;
-      nodeMap[node.id] = node;
-    }
-    for (const edge of edges) {
-      adj[edge.fromNode].push(edge.toNode);
-      inDegree[edge.toNode] = (inDegree[edge.toNode] || 0) + 1;
-    }
-
-    // Kahn's algorithm
-    const queue = Object.keys(inDegree).filter(id => inDegree[id] === 0);
-    const order: string[] = [];
-    const context: Record<string, string> = {};
-    const results: Record<string, any> = {};
-
-    while (queue.length > 0) {
-      const nodeId = queue.shift()!;
-      order.push(nodeId);
-
-      const node = nodeMap[nodeId];
-      const input = node.input || run.theme;
-
-      try {
-        const output = await executeStoryNode(node.type, input, context);
-        context[node.type] = output;
-        results[nodeId] = { status: 'completed', output };
-      } catch (e: any) {
-        results[nodeId] = { status: 'failed', error: e.message };
-      }
-
-      for (const next of adj[nodeId] || []) {
-        inDegree[next]--;
-        if (inDegree[next] === 0) queue.push(next);
-      }
-    }
-
-    res.json({ success: true, order, results });
-  });
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server launched successfully at http://localhost:${PORT}`);

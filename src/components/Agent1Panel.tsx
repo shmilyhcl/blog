@@ -21,6 +21,8 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   const [maxBudgetUsd, setMaxBudgetUsd] = useState(5);
   const [workingDir, setWorkingDir] = useState('assets');
   const [agentMode, setAgentMode] = useState<'simulated' | 'claude-real'>('claude-real');
+  const [techTemplate, setTechTemplate] = useState('web-fullstack-react');
+  const [techTemplates, setTechTemplates] = useState<Array<{ id: string; name: string; templateKey: string }>>([]);
   const [steeringFeedback, setSteeringFeedback] = useState('');
 
   const [activeRun, setActiveRun] = useState<AgentRun | null>(null);
@@ -125,6 +127,11 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   // Poll active runs automatically
   useEffect(() => {
     fetchHistoryAndActive();
+    // Fetch tech templates from API
+    fetch('/api/tech-templates')
+      .then(r => r.json())
+      .then(data => setTechTemplates(data.templates || []))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -199,7 +206,8 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
           maxChats,
           workingDir,
           agentMode,
-          maxBudgetUsd
+          maxBudgetUsd,
+          techTemplate
         })
       });
 
@@ -429,6 +437,23 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
             </div>
 
             <WorkingDirInput value={workingDir} onChange={setWorkingDir} accent="indigo" />
+
+            {/* Tech Stack Template Selector */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-600 flex items-center gap-1.5">
+                🛠️ 技术路线
+              </label>
+              <select
+                value={techTemplate}
+                onChange={(e) => setTechTemplate(e.target.value)}
+                className="w-full bg-white border border-slate-200 text-sm text-slate-700 px-3 py-2 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400 focus:outline-none font-sans transition-all"
+              >
+                {techTemplates.map(t => (
+                  <option key={t.id} value={t.templateKey}>{t.name}</option>
+                ))}
+                <option value="custom">自定义</option>
+              </select>
+            </div>
           </div>
         </div>
 
