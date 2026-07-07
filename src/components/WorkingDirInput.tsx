@@ -110,74 +110,74 @@ export default function WorkingDirInput({ value, onChange, accent = 'indigo', pl
 
       {showModal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-sm"
           onClick={() => setShowModal(false)}
         >
           <div
-            className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-lg max-h-[70vh] flex flex-col overflow-hidden"
+            className="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-sm max-h-[60vh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100">
+            <div className="flex items-center justify-between px-3 py-2 border-b border-slate-100">
               <div className="flex items-center gap-2 text-slate-700">
-                <Folder className={`w-4 h-4 ${accentText}`} />
-                <h3 className="text-sm font-semibold">选择工作目录</h3>
+                <Folder className={`w-3.5 h-3.5 ${accentText}`} />
+                <h3 className="text-xs font-semibold">选择目录</h3>
               </div>
               <button
                 onClick={() => setShowModal(false)}
-                className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-all cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded transition-all cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
 
-            <div className="px-4 py-2.5 border-b border-slate-100 bg-slate-50/60">
+            <div className="px-3 py-2 border-b border-slate-100 bg-slate-50/60">
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => browseParent && browseParent !== browsePath && loadDirListing(browseParent)}
                   disabled={!browseParent || browseParent === browsePath}
-                  className={`flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-md border border-slate-200 bg-white text-slate-600 ${accentUpButton} disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer`}
+                  className={`flex items-center gap-1 text-[10px] font-medium px-1.5 py-1 rounded border border-slate-200 bg-white text-slate-600 ${accentUpButton} disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer`}
                 >
                   <ArrowUp className="w-3 h-3" />
                   上级
                 </button>
-                <span className="font-mono text-[11px] text-slate-600 truncate" title={browsePath}>{browsePath}</span>
+                <span className="font-mono text-[10px] text-slate-600 truncate flex-1" title={browsePath}>{browsePath}</span>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto custom-scrollbar p-2">
+            <div className="flex-1 overflow-y-auto custom-scrollbar p-1.5">
               {loading ? (
-                <div className="flex items-center justify-center py-8 text-[11px] text-slate-400">
-                  <Loader2 className="w-4 h-4 animate-spin mr-2" />
+                <div className="flex items-center justify-center py-6 text-[10px] text-slate-400">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />
                   读取中...
                 </div>
               ) : error ? (
-                <div className="text-center py-8 text-[11px] text-rose-500">{error}</div>
+                <div className="text-center py-6 text-[10px] text-rose-500">{error}</div>
               ) : browseDirs.length === 0 ? (
-                <div className="text-center py-8 text-[11px] text-slate-400 font-mono">无子目录</div>
+                <div className="text-center py-6 text-[10px] text-slate-400 font-mono">无子目录</div>
               ) : (
                 browseDirs.map((d) => (
                   <button
                     key={d.name}
                     onClick={() => loadDirListing(browsePath + '/' + d.name)}
-                    className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-[12px] text-slate-700 ${accentHoverItem} transition-all cursor-pointer`}
+                    className={`w-full flex items-center gap-1.5 px-2 py-1.5 rounded text-left text-[11px] text-slate-700 ${accentHoverItem} transition-all cursor-pointer`}
                   >
-                    <Folder className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                    <Folder className="w-3 h-3 text-amber-400 flex-shrink-0" />
                     <span className="font-mono truncate">{d.name}</span>
                   </button>
                 ))
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2 px-4 py-3 border-t border-slate-100 bg-slate-50/60">
-              <span className="font-mono text-[11px] text-slate-500 truncate" title={browsePath}>
-                当前: {browsePath}
+            <div className="flex items-center justify-between gap-2 px-3 py-2 border-t border-slate-100 bg-slate-50/60">
+              <span className="font-mono text-[10px] text-slate-500 truncate flex-1" title={browsePath}>
+                {browsePath}
               </span>
               <button
                 onClick={confirm}
-                className={`flex items-center gap-1.5 ${accentButton} text-white text-xs font-medium px-3.5 py-1.5 rounded-lg transition-all cursor-pointer`}
+                className={`flex items-center gap-1 ${accentButton} text-white text-[10px] font-medium px-2.5 py-1 rounded transition-all cursor-pointer`}
               >
-                <Check className="w-3.5 h-3.5" />
-                选择此目录
+                <Check className="w-3 h-3" />
+                选择
               </button>
             </div>
           </div>

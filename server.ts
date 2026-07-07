@@ -1488,7 +1488,218 @@ function htmlToPlainText(html: string, _url?: string): string {
     }
   });
 
-  // ─── Tech Templates API ─────────────────────────────────────────────────
+  // ─── Execute Attribute (AI generation for intermediate nodes) ───────────
+  const ATTRIBUTE_PROMPTS_SERVER: Record<string, string> = {
+    style: '请根据上游参考内容的风格特征，结合以下补充要求，生成精炼的风格描述：',
+    characters: '请根据上游参考内容的人物设定，结合以下补充要求，生成人物描述：',
+    background: '请根据上游参考内容的背景设定，结合以下补充要求，生成背景描述：',
+    map: '请根据上游参考内容的地理信息，结合以下补充要求，生成地图/场景描述：',
+    worldview: '请根据上游参考内容的规则体系，结合以下补充要求，生成世界观描述：',
+    timeline: '请根据上游参考内容的事件顺序，结合以下补充要求，生成时间线描述：',
+    plot: '请根据上游参考内容的情节概要，结合以下补充要求，生成情节描述：',
+    settings: '请根据上游参考内容的特殊设定，结合以下补充要求，生成特殊设定描述：',
+  };
+  const ATTRIBUTE_LABELS_SERVER: Record<string, string> = {
+    style: '风格', characters: '人物', background: '背景', map: '地图',
+    worldview: '世界观', timeline: '时间线', plot: '情节', settings: '设定'
+  };
+
+  app.post('/api/story/execute-attribute', async (req, res) => {
+    const { upstreamData, userInput, attribute } = req.body;
+    if (!attribute) return res.status(400).json({ error: 'attribute required' });
+
+    try {
+      const { callUnifiedLlm } = await import('./src/llm');
+      const { getSetting } = await import('./src/db/sqlite');
+      const model = getSetting('selectedModel', 'agnes-2.0-flash');
+      const prompt = ATTRIBUTE_PROMPTS_SERVER[attribute];
+      const fullInput = `${prompt}\n\n${upstreamData || ''}${userInput ? `用户补充：\n${userInput}` : ''}`;
+
+      const result = await callUnifiedLlm({
+        systemInstruction: `你是专业的小说创作助手。请根据上游参考内容和用户要求，生成精炼的${ATTRIBUTE_LABELS_SERVER[attribute] || attribute}描述。只输出内容，不要解释。`,
+        prompt: fullInput, model,
+        schema: { type: 'object', properties: { content: { type: 'string' } }, required: ['content'] }
+      });
+
+      let content = result;
+      try { const j = JSON.parse(result); content = j.content || result; } catch {}
+
+      res.json({ success: true, content });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ── Execute Project (generate full novel) ─────────────────────────────
+  app.post('/api/story/execute-project', async (req, res) => {
+    const { attrData, chapterCount, wordsPerChapter, title } = req.body;
+    if (!attrData || !chapterCount) return res.status(400).json({ error: 'attrData and chapterCount required' });
+
+    try {
+      const { callUnifiedLlm } = await import('./src/llm');
+      const { getSetting } = await import('./src/db/sqlite');
+      const model = getSetting('selectedModel', 'agnes-2.0-flash');
+
+      // Build context from attributes
+      let context = `小说标题: ${title || '未命名'}\n`;
+      context += `计划章节数: ${chapterCount} 章\n`;
+      context += `每章字数: 约 ${wordsPerChapter} 字\n\n`;
+      if (attrData.style) context += `【风格】${attrData.style}\n\n`;
+      if (attrData.characters) context += `【人物】${attrData.characters}\n\n`;
+      if (attrData.background) context += `【背景】${attrData.background}\n\n`;
+      if (attrData.worldview) context += `【世界观】${attrData.worldview}\n\n`;
+      if (attrData.plot) context += `【情节】${attrData.plot}\n\n`;
+      if (attrData.timeline) context += `【时间线】${attrData.timeline}\n\n`;
+      if (attrData.settings) context += `【设定】${attrData.settings}\n\n`;
+      if (attrData.map) context += `【地图】${attrData.map}\n\n`;
+
+      // Generate chapter outline first
+      const outlineResult = await callUnifiedLlm({
+        systemInstruction: '你是专业的小说策划师。请根据提供的设定，生成详细的章节大纲。',
+        prompt: `${context}\n请生成 ${chapterCount} 章的详细大纲，每章包括：章节标题、主要内容概要、出场人物、情节要点。返回 JSON 格式：{"chapters": [{"number": 1, "title": "...", "summary": "...", "characters": "...", "plotPoints": "..."}]}`,
+        model,
+        schema: { type: 'object', properties: { chapters: { type: 'array', items: { type: 'object', properties: { number: { type: 'number' }, title: { type: 'string' }, summary: { type: 'string' }, characters: { type: 'string' }, plotPoints: { type: 'string' } }, required: ['number', 'title', 'summary'] } } }, required: ['chapters'] }
+      });
+
+      let outline;
+      try { outline = JSON.parse(outlineResult); } catch { outline = { chapters: [] }; }
+
+      // Save outline to file
+      const fs = await import('fs');
+      const path = await import('path');
+      const outputDir = path.join(process.cwd(), 'assets', 'novel_' + Date.now());
+      fs.mkdirSync(outputDir, { recursive: true });
+
+      const outlinePath = path.join(outputDir, 'outline.md');
+      let outlineMd = `# ${title || '未命名小说'} - 章节大纲\n\n`;
+      outlineMd += `共 ${chapterCount} 章，每章约 ${wordsPerChapter} 字\n\n`;
+      for (const ch of (outline.chapters || [])) {
+        outlineMd += `## 第${ch.number}章 ${ch.title}\n\n`;
+        outlineMd += `**概要**: ${ch.summary}\n\n`;
+        if (ch.characters) outlineMd += `**人物**: ${ch.characters}\n\n`;
+        if (ch.plotPoints) outlineMd += `**情节**: ${ch.plotPoints}\n\n`;
+      }
+      fs.writeFileSync(outlinePath, outlineMd, 'utf8');
+
+      res.json({
+        success: true,
+        summary: `已生成 ${chapterCount} 章大纲，保存在 ${outputDir}`,
+        outputPath: outputDir,
+        outline: outline.chapters || []
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ─── Export Novel ─────────────────────────────────────────────────────
+  app.post('/api/story/export-novel', async (req, res) => {
+    const { attrData, outline, chapterCount, wordsPerChapter, title, outputPath } = req.body;
+    if (!outputPath) return res.status(400).json({ error: 'outputPath required' });
+
+    try {
+      const fs = await import('fs');
+      const path = await import('path');
+      const { callUnifiedLlm } = await import('./src/llm');
+      const { getSetting } = await import('./src/db/sqlite');
+      const model = getSetting('selectedModel', 'agnes-2.0-flash');
+
+      const fullDir = path.isAbsolute(outputPath) ? outputPath : path.join(process.cwd(), outputPath);
+      fs.mkdirSync(fullDir, { recursive: true });
+
+      // Build context from attributes
+      let context = `小说标题: ${title || '未命名'}\n共 ${chapterCount || 10} 章，每章约 ${wordsPerChapter || 2000} 字\n\n`;
+      if (attrData?.style) context += `【风格】${attrData.style}\n\n`;
+      if (attrData?.characters) context += `【人物】${attrData.characters}\n\n`;
+      if (attrData?.background) context += `【背景】${attrData.background}\n\n`;
+      if (attrData?.worldview) context += `【世界观】${attrData.worldview}\n\n`;
+      if (attrData?.plot) context += `【情节】${attrData.plot}\n\n`;
+      if (attrData?.timeline) context += `【时间线】${attrData.timeline}\n\n`;
+      if (attrData?.settings) context += `【设定】${attrData.settings}\n\n`;
+      if (attrData?.map) context += `【地图】${attrData.map}\n\n`;
+
+      const chapters = outline?.chapters || outline || [];
+
+      // If no outline provided, generate one first
+      let chaptersToUse = chapters;
+      if (chaptersToUse.length === 0 && attrData) {
+        const outlineResult = await callUnifiedLlm({
+          systemInstruction: '你是专业的小说策划师。请根据提供的设定，生成详细的章节大纲。',
+          prompt: `${context}\n请生成 ${chapterCount || 10} 章的详细大纲，每章包括：章节标题、主要内容概要、出场人物、情节要点。返回 JSON 格式：{"chapters": [{"number": 1, "title": "...", "summary": "...", "characters": "...", "plotPoints": "..."}]}`,
+          model,
+          schema: { type: 'object', properties: { chapters: { type: 'array', items: { type: 'object', properties: { number: { type: 'number' }, title: { type: 'string' }, summary: { type: 'string' }, characters: { type: 'string' }, plotPoints: { type: 'string' } }, required: ['number', 'title', 'summary'] } } }, required: ['chapters'] }
+        });
+        try { const j = JSON.parse(outlineResult); chaptersToUse = j.chapters || []; } catch {}
+      }
+
+      // Save outline
+      const outlinePath = path.join(fullDir, 'outline.md');
+      let outlineMd = `# ${title || '未命名小说'} - 章节大纲\n\n共 ${chapterCount || chaptersToUse.length} 章，每章约 ${wordsPerChapter || 2000} 字\n\n`;
+      for (const ch of chaptersToUse) {
+        outlineMd += `## 第${ch.number}章 ${ch.title}\n\n`;
+        outlineMd += `**概要**: ${ch.summary}\n\n`;
+        if (ch.characters) outlineMd += `**人物**: ${ch.characters}\n\n`;
+        if (ch.plotPoints) outlineMd += `**情节**: ${ch.plotPoints}\n\n`;
+      }
+      fs.writeFileSync(outlinePath, outlineMd, 'utf8');
+
+      // Generate chapters
+      const chaptersDir = path.join(fullDir, 'chapters');
+      fs.mkdirSync(chaptersDir, { recursive: true });
+
+      let allContent = `# ${title || '未命名小说'}\n\n`;
+      const generatedChapters = [];
+
+      for (const ch of chaptersToUse) {
+        const chapterFile = `chapter_${String(ch.number).padStart(2, '0')}_${ch.title}.md`;
+        const chapterPath = path.join(chaptersDir, chapterFile);
+
+        // Skip if chapter already exists (resume support)
+        if (fs.existsSync(chapterPath)) {
+          const existingContent = fs.readFileSync(chapterPath, 'utf8');
+          allContent += `\n\n${existingContent}\n\n---\n`;
+          generatedChapters.push(ch.number);
+          continue;
+        }
+
+        try {
+          const chapterPrompt = `${context}\n\n章节大纲：\n第${ch.number}章 ${ch.title}\n概要: ${ch.summary}\n人物: ${ch.characters || ''}\n情节要点: ${ch.plotPoints || ''}\n\n请根据以上设定和大纲，撰写第${ch.number}章的完整正文。要求：约${wordsPerChapter || 2000}字，有对话有描写，语言流畅有画面感。只输出章节内容，不要解释。`;
+
+          const result = await callUnifiedLlm({
+            systemInstruction: '你是专业的小说作家。请根据提供的大纲和设定，撰写高质量的章节正文。',
+            prompt: chapterPrompt,
+            model,
+            schema: { type: 'object', properties: { content: { type: 'string' } }, required: ['content'] }
+          });
+
+          let chapterContent = result;
+          try { const j = JSON.parse(result); chapterContent = j.content || result; } catch {}
+
+          fs.writeFileSync(chapterPath, `# 第${ch.number}章 ${ch.title}\n\n${chapterContent}`, 'utf8');
+          allContent += `\n\n# 第${ch.number}章 ${ch.title}\n\n${chapterContent}\n\n---\n`;
+          generatedChapters.push(ch.number);
+        } catch (e: any) {
+          console.error(`[export-novel] Chapter ${ch.number} failed:`, e.message);
+          // Continue with remaining chapters instead of failing entirely
+        }
+      }
+
+      // Save combined novel (always write, even if partial)
+      const novelPath = path.join(fullDir, 'novel.md');
+      fs.writeFileSync(novelPath, allContent, 'utf8');
+
+      res.json({
+        success: true,
+        summary: `已生成 ${generatedChapters.length} 章正文 + 大纲，保存在 ${fullDir}`,
+        outputPath: fullDir,
+        chapterCount: generatedChapters.length
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ─── Tech Templates API ────────────────────────────────────────────────
   const { getTechTemplates, getTechTemplateByKey, createTechTemplate, updateTechTemplate, deleteTechTemplate } = await import('./src/db/sqlite');
 
   app.get('/api/tech-templates', (req, res) => {
