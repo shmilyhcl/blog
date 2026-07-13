@@ -12,6 +12,8 @@
  * conservative — only flag things we are confident about.
  */
 
+import path from 'path';
+
 export type SafetyDecision = 'allow' | 'block' | 'uncertain';
 
 export interface SafetyVerdict {
@@ -135,13 +137,18 @@ function isSafeFastPath(toolName: string, args: any, workingDir?: string): { saf
       if (/(~|\$HOME)\/\.|\.ssh\/|\.aws\/|\.env(\.|$)/i.test(target)) {
         return { safe: false, reason: '目标文件指向敏感路径' };
       }
-      // If workingDir given, require target inside it (absolute path) — relative is also OK
-      if (workingDir && target.startsWith('/') && !target.startsWith(workingDir)) {
-        return { safe: false, reason: `目标路径不在 workingDir(${workingDir}) 范围内` };
-      }
-      // Don't auto-allow writes to common system dotfiles
-      if (/^\/(etc|System|usr|bin|sbin|boot|root)\//.test(lower)) {
-        return { safe: false, reason: '目标文件位于系统目录' };
+      // If workingDir given, require target inside it — handle both relative and absolute target paths
+      if (workingDir && target.startsWith('/')) {
+        // Check if target contains workingDir as a path segment (absolute target + relative workingDir)
+        const absWorkingDir = process.cwd() + '/' + workingDir;
+        if (!target.startsWith(absWorkingDir)) {
+          return { safe: false, reason: `目标路径不在 workingDir(${absWorkingDir}) 范围内` };
+        }
+      } else if (workingDir && !target.startsWith('/')) {
+        // Both relative: check if target starts with workingDir
+        if (!target.startsWith(workingDir)) {
+          return { safe: false, reason: `目标路径不在 workingDir(${workingDir}) 范围内` };
+        }
       }
       return { safe: true, reason: `${toolName} 写入 workingDir 内合法路径` };
     }

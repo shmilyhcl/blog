@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { AgentRun, AgentLog, CronSchedule, CollectedItem, SubTask } from '../types';
 import path from 'path';
+import fs from 'fs';
 
 export let db: any;
 
@@ -136,7 +137,84 @@ export function initDb() {
       createdAt TEXT NOT NULL,
       updatedAt TEXT NOT NULL
     );
+
+    -- ─── Knowledge Base Tables ──────────────────────────────────────────
+    CREATE TABLE IF NOT EXISTS knowledge_docs (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      path TEXT NOT NULL UNIQUE,
+      category TEXT,
+      content TEXT NOT NULL,
+      summary TEXT,                       -- AI-generated summary
+      wordCount INTEGER DEFAULT 0,
+      source TEXT DEFAULT 'manual',       -- 'file' | 'url' | 'manual'
+      sourceUrl TEXT,
+      tags TEXT DEFAULT '[]',             -- JSON array
+      annotations TEXT DEFAULT '[]',      -- JSON array
+      relatedDocIds TEXT DEFAULT '[]',    -- JSON array
+      status TEXT DEFAULT 'active',       -- 'active' | 'archived' | 'draft'
+      hasEmbedding INTEGER DEFAULT 0,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS doc_chunks (
+      id TEXT PRIMARY KEY,
+      docId TEXT NOT NULL,
+      chunkIndex INTEGER NOT NULL,
+      content TEXT NOT NULL,
+      metadata TEXT,                      -- JSON: {docTitle, category, tags, source}
+      hasEmbedding INTEGER DEFAULT 0,
+      createdAt TEXT NOT NULL,
+      FOREIGN KEY (docId) REFERENCES knowledge_docs(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS knowledge_categories (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      parentPath TEXT,
+      description TEXT,
+      sortOrder INTEGER DEFAULT 0,
+      createdAt TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS embedding_cache (
+      id TEXT PRIMARY KEY,
+      textHash TEXT NOT NULL UNIQUE,      -- SHA-256 of the text
+      embedding TEXT NOT NULL,            -- JSON array of floats
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      dimensions INTEGER NOT NULL,
+      createdAt TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_doc_chunks_docId ON doc_chunks(docId);
+    CREATE INDEX IF NOT EXISTS idx_doc_chunks_hasEmbedding ON doc_chunks(hasEmbedding);
+    CREATE INDEX IF NOT EXISTS idx_knowledge_docs_status ON knowledge_docs(status);
+    CREATE INDEX IF NOT EXISTS idx_knowledge_docs_category ON knowledge_docs(category);
   `);
+
+  // ─── Knowledge Base Initialization ──────────────────────────────────────
+  // Create FTS5 virtual table for hybrid search
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(
+        content,
+        content='doc_chunks',
+        content_rowid='rowid'
+      )
+    `);
+  } catch (e) {
+    console.warn('[initDb] FTS5 not available:', e);
+  }
+
+  // Initialize knowledge base directories
+  const kbDir = path.resolve(process.cwd(), 'assets', 'knowledge');
+  const docsDir = path.join(kbDir, 'docs');
+  const catsDir = path.join(kbDir, 'categories');
+  if (!fs.existsSync(kbDir)) fs.mkdirSync(kbDir, { recursive: true });
+  if (!fs.existsSync(docsDir)) fs.mkdirSync(docsDir, { recursive: true });
+  if (!fs.existsSync(catsDir)) fs.mkdirSync(catsDir, { recursive: true });
 
   // Run graceful migration migrations for possible stale SQLite schemas
   try {
@@ -176,6 +254,16 @@ export function initDb() {
   }
   try {
     db.exec('ALTER TABLE runs ADD COLUMN planDoc TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN allowedTools TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN disallowedTools TEXT');
   } catch (error) {
     // Already exists or ignore
   }
@@ -274,16 +362,20 @@ export function updateRun(run: Partial<AgentRun> & { id: string }) {
   const merged = { ...current, ...run, updatedAt: new Date().toISOString() };
   const stmt = localDb.prepare(`
     UPDATE runs
-    SET status = ?, currentTokens = ?, currentChats = ?, updatedAt = ?, claudeSessionId = ?, maxBudgetUsd = ?
+    SET status = ?, currentTokens = ?, currentChats = ?, createdAt = ?, updatedAt = ?, claudeSessionId = ?, maxBudgetUsd = ?, workingDir = ?, allowedTools = ?, disallowedTools = ?
     WHERE id = ?
   `);
   stmt.run(
     merged.status ?? 'failed',
     merged.currentTokens ?? 0,
     merged.currentChats ?? 0,
+    merged.createdAt ?? new Date().toISOString(),
     merged.updatedAt ?? new Date().toISOString(),
     merged.claudeSessionId ?? null,
     merged.maxBudgetUsd ?? null,
+    merged.workingDir ?? null,
+    merged.allowedTools ?? null,
+    merged.disallowedTools ?? null,
     merged.id
   );
 }
@@ -753,4 +845,225 @@ export async function seedTechTemplates(configPath?: string) {
   } catch (e) {
     console.warn('[seedTechTemplates] Failed to seed default templates:', e);
   }
+}
+
+// ─── Knowledge Base CRUD ──────────────────────────────────────────────────
+
+export interface KnowledgeDocRow {
+  id: string;
+  title: string;
+  path: string;
+  category: string | null;
+  content: string;
+  summary: string | null;
+  wordCount: number;
+  source: string;
+  sourceUrl: string | null;
+  tags: string;            // JSON
+  annotations: string;     // JSON
+  relatedDocIds: string;   // JSON
+  status: string;
+  hasEmbedding: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function listKnowledgeDocs(filter?: { status?: string; category?: string }): KnowledgeDocRow[] {
+  const localDb = initDb();
+  let sql = 'SELECT * FROM knowledge_docs WHERE 1=1';
+  const params: any[] = [];
+  if (filter?.status) { sql += ' AND status = ?'; params.push(filter.status); }
+  if (filter?.category) { sql += ' AND category = ?'; params.push(filter.category); }
+  sql += ' ORDER BY updatedAt DESC';
+  return localDb.prepare(sql).all(...params) as KnowledgeDocRow[];
+}
+
+export function getKnowledgeDoc(id: string): KnowledgeDocRow | undefined {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM knowledge_docs WHERE id = ?').get(id) as KnowledgeDocRow | undefined;
+}
+
+export function getKnowledgeDocByPath(path: string): KnowledgeDocRow | undefined {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM knowledge_docs WHERE path = ?').get(path) as KnowledgeDocRow | undefined;
+}
+
+export function createKnowledgeDoc(doc: {
+  id: string; title: string; path: string; category?: string;
+  content: string; summary?: string; source?: string; sourceUrl?: string;
+  tags?: string[]; status?: string;
+}): KnowledgeDocRow {
+  const localDb = initDb();
+  const now = new Date().toISOString();
+  const tags = JSON.stringify(doc.tags || []);
+  localDb.prepare(`
+    INSERT INTO knowledge_docs (id, title, path, category, content, summary, wordCount, source, sourceUrl, tags, annotations, relatedDocIds, status, hasEmbedding, createdAt, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, 0, ?, ?)
+  `).run(
+    doc.id, doc.title, doc.path, doc.category || null, doc.content,
+    doc.summary || null, doc.content.length, doc.source || 'manual',
+    doc.sourceUrl || null, tags, doc.status || 'active', now, now
+  );
+  return localDb.prepare('SELECT * FROM knowledge_docs WHERE id = ?').get(doc.id) as KnowledgeDocRow;
+}
+
+export function updateKnowledgeDoc(id: string, patch: Partial<{
+  title: string; content: string; summary: string; category: string;
+  tags: string[]; annotations: any[]; relatedDocIds: string[];
+  status: string; sourceUrl: string;
+}>): void {
+  const localDb = initDb();
+  const doc = getKnowledgeDoc(id);
+  if (!doc) return;
+
+  const fields: string[] = [];
+  const values: any[] = [];
+
+  if (patch.title !== undefined) { fields.push('title = ?'); values.push(patch.title); }
+  if (patch.content !== undefined) { fields.push('content = ?'); values.push(patch.content); fields.push('wordCount = ?'); values.push(patch.content.length); fields.push('hasEmbedding = ?'); values.push(0); }
+  if (patch.summary !== undefined) { fields.push('summary = ?'); values.push(patch.summary); }
+  if (patch.category !== undefined) { fields.push('category = ?'); values.push(patch.category); }
+  if (patch.tags !== undefined) { fields.push('tags = ?'); values.push(JSON.stringify(patch.tags)); }
+  if (patch.annotations !== undefined) { fields.push('annotations = ?'); values.push(JSON.stringify(patch.annotations)); }
+  if (patch.relatedDocIds !== undefined) { fields.push('relatedDocIds = ?'); values.push(JSON.stringify(patch.relatedDocIds)); }
+  if (patch.status !== undefined) { fields.push('status = ?'); values.push(patch.status); }
+  if (patch.sourceUrl !== undefined) { fields.push('sourceUrl = ?'); values.push(patch.sourceUrl); }
+
+  if (fields.length === 0) return;
+  fields.push("updatedAt = datetime('now')");
+  values.push(id);
+  localDb.prepare(`UPDATE knowledge_docs SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function deleteKnowledgeDoc(id: string): void {
+  const localDb = initDb();
+  // Delete chunks first (cascade should handle this, but be explicit)
+  localDb.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(id);
+  localDb.prepare('DELETE FROM knowledge_docs WHERE id = ?').run(id);
+}
+
+export function getDocChunks(docId: string): any[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM doc_chunks WHERE docId = ? ORDER BY chunkIndex ASC').all(docId) as any[];
+}
+
+export function addDocChunk(chunk: { id: string; docId: string; chunkIndex: number; content: string; metadata?: object }): void {
+  const localDb = initDb();
+  localDb.prepare(`
+    INSERT INTO doc_chunks (id, docId, chunkIndex, content, metadata, hasEmbedding, createdAt)
+    VALUES (?, ?, ?, ?, ?, 0, ?)
+  `).run(chunk.id, chunk.docId, chunk.chunkIndex, chunk.content, JSON.stringify(chunk.metadata || {}), new Date().toISOString());
+}
+
+export function bulkAddDocChunks(chunks: Array<{ id: string; docId: string; chunkIndex: number; content: string; metadata?: object }>): void {
+  const localDb = initDb();
+  const insert = localDb.prepare(`
+    INSERT INTO doc_chunks (id, docId, chunkIndex, content, metadata, hasEmbedding, createdAt)
+    VALUES (?, ?, ?, ?, ?, 0, ?)
+  `);
+  const now = new Date().toISOString();
+  const insertMany = localDb.transaction((rows: any[]) => {
+    for (const c of rows) {
+      insert.run(c.id, c.docId, c.chunkIndex, c.content, JSON.stringify(c.metadata || {}), now);
+    }
+  });
+  insertMany(chunks);
+}
+
+export function deleteDocChunks(docId: string): void {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(docId);
+}
+
+export function markDocEmbedded(docId: string): void {
+  const localDb = initDb();
+  localDb.prepare("UPDATE knowledge_docs SET hasEmbedding = 1 WHERE id = ?").run(docId);
+}
+
+export function markChunkEmbedded(chunkId: string): void {
+  const localDb = initDb();
+  localDb.prepare("UPDATE doc_chunks SET hasEmbedding = 1 WHERE id = ?").run(chunkId);
+}
+
+export function getUnembeddedDocs(): string[] {
+  const localDb = initDb();
+  const rows = localDb.prepare("SELECT id FROM knowledge_docs WHERE hasEmbedding = 0 AND status = 'active'").all() as { id: string }[];
+  return rows.map(r => r.id);
+}
+
+export function getUnembeddedChunks(docId: string): any[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM doc_chunks WHERE docId = ? AND hasEmbedding = 0').all(docId) as any[];
+}
+
+// ─── Knowledge Categories CRUD ────────────────────────────────────────────
+
+export function listKnowledgeCategories(): any[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM knowledge_categories ORDER BY sortOrder ASC, name ASC').all() as any[];
+}
+
+export function getKnowledgeCategory(id: string): any | undefined {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM knowledge_categories WHERE id = ?').get(id) as any | undefined;
+}
+
+export function createKnowledgeCategory(cat: { id: string; name: string; parentPath?: string; description?: string; sortOrder?: number }): void {
+  const localDb = initDb();
+  localDb.prepare(`
+    INSERT INTO knowledge_categories (id, name, parentPath, description, sortOrder, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(cat.id, cat.name, cat.parentPath || null, cat.description || '', cat.sortOrder || 0, new Date().toISOString());
+}
+
+export function updateKnowledgeCategory(id: string, patch: Partial<{ name: string; parentPath: string; description: string; sortOrder: number }>): void {
+  const localDb = initDb();
+  const fields: string[] = [];
+  const values: any[] = [];
+  if (patch.name !== undefined) { fields.push('name = ?'); values.push(patch.name); }
+  if (patch.parentPath !== undefined) { fields.push('parentPath = ?'); values.push(patch.parentPath); }
+  if (patch.description !== undefined) { fields.push('description = ?'); values.push(patch.description); }
+  if (patch.sortOrder !== undefined) { fields.push('sortOrder = ?'); values.push(patch.sortOrder); }
+  if (fields.length === 0) return;
+  values.push(id);
+  localDb.prepare(`UPDATE knowledge_categories SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function deleteKnowledgeCategory(id: string): void {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM knowledge_categories WHERE id = ?').run(id);
+}
+
+export function getDocCountByCategory(): Array<{ category: string | null; count: number }> {
+  const localDb = initDb();
+  return localDb.prepare('SELECT category, COUNT(*) as count FROM knowledge_docs WHERE status = "active" GROUP BY category').all() as Array<{ category: string | null; count: number }>;
+}
+
+export function getKnowledgeStats(): { totalDocs: number; activeDocs: number; totalChunks: number; embeddedChunks: number; totalCategories: number } {
+  const localDb = initDb();
+  const totalDocs = (localDb.prepare('SELECT COUNT(*) as c FROM knowledge_docs').get() as { c: number }).c;
+  const activeDocs = (localDb.prepare('SELECT COUNT(*) as c FROM knowledge_docs WHERE status = "active"').get() as { c: number }).c;
+  const totalChunks = (localDb.prepare('SELECT COUNT(*) as c FROM doc_chunks').get() as { c: number }).c;
+  const embeddedChunks = (localDb.prepare('SELECT COUNT(*) as c FROM doc_chunks WHERE hasEmbedding = 1').get() as { c: number }).c;
+  const totalCategories = (localDb.prepare('SELECT COUNT(*) as c FROM knowledge_categories').get() as { c: number }).c;
+  return { totalDocs, activeDocs, totalChunks, embeddedChunks, totalCategories };
+}
+
+// ─── Embedding Cache ──────────────────────────────────────────────────────
+
+export function getCachedEmbedding(textHash: string): number[] | null {
+  const localDb = initDb();
+  const row = localDb.prepare('SELECT embedding FROM embedding_cache WHERE textHash = ?').get(textHash) as { embedding: string } | undefined;
+  if (!row) return null;
+  try { return JSON.parse(row.embedding); } catch { return null; }
+}
+
+export function setCachedEmbedding(textHash: string, embedding: number[], provider: string, model: string, dimensions: number): void {
+  const localDb = initDb();
+  localDb.prepare(`
+    INSERT OR REPLACE INTO embedding_cache (id, textHash, embedding, provider, model, dimensions, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    textHash, textHash, JSON.stringify(embedding), provider, model, dimensions, new Date().toISOString()
+  );
 }

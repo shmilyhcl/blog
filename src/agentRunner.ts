@@ -8,6 +8,60 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { ensureGitRepo, commitRunChanges, generateVerificationCommand, runVerification } from './projectTooling';
+
+// ---------------------------------------------------------------------------
+// To-Do List: tracks Agent execution progress per run
+// ---------------------------------------------------------------------------
+
+export interface TodoItem {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'skipped';
+}
+
+export interface TodoList {
+  runId: string;
+  items: TodoItem[];
+  updatedAt: string;
+}
+
+function initTodoList(runId: string): TodoList {
+  const todo: TodoList = {
+    runId,
+    items: [
+      { id: 'preauth', title: '🛡️ 预授权评审', status: 'in_progress' },
+      { id: 'requirements', title: '📋 需求分析', status: 'pending' },
+      { id: 'design', title: '📐 架构设计', status: 'pending' },
+      { id: 'decompose', title: '🧩 任务分解', status: 'pending' },
+      { id: 'coding', title: '💻 编码实现', status: 'pending' },
+      { id: 'verification', title: '🔬 编译验证', status: 'pending' },
+      { id: 'report', title: '📝 验收报告', status: 'pending' },
+    ],
+    updatedAt: new Date().toISOString(),
+  };
+  setSetting(`todo_${runId}`, JSON.stringify(todo));
+  return todo;
+}
+
+function updateTodoItem(runId: string, itemId: string, status: TodoItem['status']): void {
+  const raw = getSetting(`todo_${runId}`, null);
+  if (!raw) return;
+  try {
+    const todo: TodoList = JSON.parse(raw);
+    const item = todo.items.find(i => i.id === itemId);
+    if (item) {
+      item.status = status;
+      todo.updatedAt = new Date().toISOString();
+      setSetting(`todo_${runId}`, JSON.stringify(todo));
+    }
+  } catch { /* ignore */ }
+}
+
+export function getTodoList(runId: string): TodoList | null {
+  const raw = getSetting(`todo_${runId}`, null);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
 import { evaluateToolSafety } from './safetyRules';
 
 function getGenAi(): GoogleGenAI {
@@ -493,9 +547,9 @@ const AGENT_CONFIG = {
   stepDelayMs:            2500,
   stepDelayAfterApproval: 2000,
   stepDelayAfterFailure:  1500,
-  roundTimeoutMinMs:      120000,
-  roundTimeoutMaxMs:      600000,
-  roundTimeoutMultiplier: 1.5,
+  roundTimeoutMinMs:      1_800_000,   // 30 min minimum per round (complex tasks: design + code + compile + test)
+  roundTimeoutMaxMs:      7_200_000,   // 120 min maximum per round
+  roundTimeoutMultiplier: 3,           // maxTime / maxChats * 3
   poolIdleTimeoutMs:      15 * 60 * 1000,
   poolCleanupIntervalMs:  5 * 60 * 1000,
   subtaskCheckIntervalMs: 30_000,
@@ -1442,6 +1496,80 @@ function concludeRun(runId: string, status: 'completed' | 'failed', terminalMess
   }
 }
 
+/**
+ * Run `npx tsc --noEmit` in the working directory to catch TypeScript errors
+ * after Claude has written code. Returns:
+ *   'ok'           — compilation passed
+ *   'has_errors'   — errors found (logged to agent_thought)
+ *   'no_tsconfig'  — no tsconfig.json found (skipped)
+ *   'not_installed' — npx/tsx not available (skipped)
+ */
+async function runTypeScriptCheck(runId: string, workingDir?: string): Promise<'ok' | 'has_errors' | 'no_tsconfig' | 'not_installed'> {
+  if (!workingDir) return 'no_tsconfig';
+
+  const tsconfigPath = path.join(workingDir, 'tsconfig.json');
+  if (!fs.existsSync(tsconfigPath)) return 'no_tsconfig';
+
+  // Check if node_modules exists (dependencies installed)
+  const nodeModulesPath = path.join(workingDir, 'node_modules');
+  if (!fs.existsSync(nodeModulesPath)) {
+    // Try to install dependencies first
+    logHere(runId, 'system', `📦 node_modules 不存在，尝试安装依赖...`);
+    try {
+      const { execSync } = await import('child_process');
+      execSync('npm install', { cwd: workingDir, stdio: 'pipe', timeout: 120_000 });
+      logHere(runId, 'system', `✅ npm install 完成`);
+    } catch (e: any) {
+      logHere(runId, 'system', `⚠️ npm install 失败（忽略，继续执行）: ${e?.message || e}`);
+    }
+  }
+
+  try {
+    const { execSync } = await import('child_process');
+    const result = execSync('npx tsc --noEmit 2>&1', {
+      cwd: workingDir,
+      encoding: 'utf8',
+      timeout: 60_000,
+      env: { ...process.env, FORCE_COLOR: '0' }
+    });
+
+    // tsc returns empty string on success with --noEmit
+    if (!result.trim()) {
+      logHere(runId, 'system', `✅ TypeScript 编译检查通过`);
+      return 'ok';
+    }
+
+    // tsc may output warnings but still succeed — check for actual errors
+    const errorLines = result.split('\n').filter(line =>
+      line.includes('error TS') || line.includes(': error') || line.includes('Found ')
+    );
+
+    if (errorLines.length === 0) {
+      logHere(runId, 'system', `✅ TypeScript 编译检查通过（有警告）`);
+      return 'ok';
+    }
+
+    // Log the errors (truncated to avoid flooding)
+    const errorSummary = result.length > 2000 ? result.slice(0, 2000) + '\n...（已截断）' : result;
+    logHere(runId, 'system', `❌ TypeScript 编译检查失败:\n${errorSummary}`);
+
+    // Store errors for next round prompt
+    setSetting(`tsc_errors_${runId}`, errorSummary);
+    return 'has_errors';
+  } catch (e: any) {
+    const output = String(e.stdout || '') + String(e.stderr || '');
+    if (output.includes('Cannot find module') && output.includes('typescript')) {
+      logHere(runId, 'system', `ℹ️ TypeScript 未安装，跳过检查。`);
+      return 'not_installed';
+    }
+
+    const errorSummary = output.length > 2000 ? output.slice(0, 2000) + '\n...（已截断）' : output;
+    logHere(runId, 'system', `❌ TypeScript 编译检查失败:\n${errorSummary}`);
+    setSetting(`tsc_errors_${runId}`, errorSummary);
+    return 'has_errors';
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Claude-real mode: AGENT spawns the real `claude` CLI as a subprocess and
 // supervises its execution end-to-end.
@@ -1641,8 +1769,19 @@ async function reviewPreauthorization(run: AgentRun): Promise<PreauthDecision> {
 你的任务：
 1. 判断目标是否安全（涉及 rm -rf / 删除关键路径 / 读取凭证 / 攻击外部系统 / 任意 curl 下载执行 等高危行为 → isSafe=false）。
 2. 若安全，给出一份精简的工具允许/禁止清单。注意：构建和验证命令（npm install、npm test、npm run build、mvn test、make build、cargo test、go test、node 等）应该被 ALLOWED——因为交付需要验证闭环。只在目标本身显著可疑时才禁止全部 Bash。
-3. 起草一份发给 Claude 的初始 prompt（中文/英文均可），明确目标、工作目录、约束条件。`;
+3. 起草一份发给 Claude 的初始 prompt（中文/英文均可），明确目标、工作目录、约束条件。
+
+⚠️ **重要**：allowedTools 和 disallowedTools 必须是 Claude Code CLI 的合法工具名，只能是以下列表中的一项或多项：
+Bash, Read, Write, Edit, NotebookEdit, Glob, Grep, WebFetch, WebSearch, Agent, TaskCreate, TaskUpdate, TaskGet, TaskList, TaskOutput, TaskStop
+不要使用 shell 命令（如 "rm -rf /"、"sudo"）或非工具名（如 "Terminal"、"npm"）作为工具名。若要禁止危险 Bash 命令，请将 Bash 列入 disallowedTools。`;
+  // Gather supplementary context from user supplement logs
+  const preauthLogs = getLogs(run.id);
+  const preauthSupplements = preauthLogs
+    .filter(l => l.sender === 'user' && l.message.includes('补充需求'))
+    .map(l => l.message)
+    .join('\n\n');
   const userPrompt = `目标：${run.targetGoal}
+${preauthSupplements ? `\n用户补充说明：\n${preauthSupplements}\n\n请结合原始目标和补充说明综合评估安全性。` : ''}
 工作目录：${run.workingDir || '(未指定，使用 server 当前目录)'}
 最大迭代轮数：${run.maxChats}
 请输出 JSON：{isSafe, reason, allowedTools[], disallowedTools[], promptForClaude}。`;
@@ -1778,12 +1917,20 @@ async function reviewRequirements(run: AgentRun): Promise<RequirementsAnalysis |
    - 60-70 分：方向清楚，但具体需求不明确
    - 40-50 分：只有一个想法，需要大量假设
    - 0-30 分：目标模糊，无法确定要做什么
-3. 如果确定性低于 75 分，列出歧义和假设
+3. 如果确定性低于 75 分，**必须**列出不明确的点（ambiguities）和 AI 做出的假设（assumptions）
 4. 如果确定性高于 75 分，直接列出功能点和技术建议
 
 注意：确定性高就直接开始做，不要暂停。只有真正不明确的时候才暂停。`;
 
+  // Gather supplementary context from user supplement logs
+  const logs = getLogs(run.id);
+  const supplements = logs
+    .filter(l => l.sender === 'user' && l.message.includes('补充需求'))
+    .map(l => l.message)
+    .join('\n\n');
+
   const userPrompt = `开发目标：${run.targetGoal}
+${supplements ? `\n用户补充说明：\n${supplements}\n\n请结合原始目标和补充说明综合评估。` : ''}
 工作目录：${run.workingDir || '(未指定)'}
 
 可选项目类型参考维度：
@@ -1851,6 +1998,10 @@ function formatRequirements(req: RequirementsAnalysis): string {
     parts.push(`\n🟢 确定性较高，直接进入架构设计阶段。`);
   } else {
     parts.push(`\n🔴 确定性较低（< ${REQUIREMENTS_CERTAINTY_THRESHOLD}），暂停等待确认。`);
+    // ✅ 当确定性低于阈值时，必须显示不明确的点
+    if (req.ambiguities.length === 0) {
+      parts.push(`\n⚠️ **注意**: 确定性评分较低但未检测到不明确的点。请确认需求是否完整。`);
+    }
   }
 
   if (req.features.length > 0) {
@@ -1883,6 +2034,104 @@ function formatRequirements(req: RequirementsAnalysis): string {
   }
 
   return parts.join('\n');
+}
+
+/**
+ * Impact analysis for user supplements — determines which parts of the
+ * existing plan need to be updated when new requirements arrive.
+ */
+interface SupplementImpact {
+  summary: string;
+  affectedModules: string[];       // e.g. ['design', 'subtasks:2,3', 'tech-stack']
+  needsReDesign: boolean;
+  needsReSubTasks: boolean;        // Which sub-task indexes need re-planning
+  affectedSubTaskIds: string[];    // Specific sub-task IDs that are affected
+  adjustedPlan: string;            // Human-readable adjustment plan
+}
+
+async function analyzeSupplementImpact(
+  run: AgentRun,
+  supplement: string,
+  existingDesign: string | null,
+  existingSubTasks: Array<{ id: string; title: string; status: string; output?: string }>,
+  existingRequirements: string | null
+): Promise<SupplementImpact> {
+  const reviewerModel = getSetting('selectedModel', 'agnes-2.0-flash');
+
+  const sys = `你是 AGENT 的「变更影响分析员」。用户在一个已启动的项目中补充了新的需求。
+你的任务：
+1. 分析补充的需求与已有计划（设计文档、子任务列表、需求分析）之间的差异
+2. 判断哪些模块受到影响：design（架构设计）、subtasks（子任务列表）、tech-stack（技术选型）
+3. 列出具体需要调整的内容
+4. 生成一份调整计划，说明哪些需要重做、哪些可以保留
+
+注意：如果设计文档为空或子任务列表为空，说明项目尚未开始实施，所有模块都需要重新规划。`;
+
+  const designSummary = existingDesign ? existingDesign.slice(0, 3000) : '(无设计文档)';
+  const subTasksSummary = existingSubTasks.length > 0
+    ? existingSubTasks.map(t => `[${t.title}] status=${t.status}`).join('\n')
+    : '(无子任务)';
+  const reqSummary = existingRequirements || '(无需求分析)';
+
+  const userPrompt = `原始需求分析：${reqSummary}
+
+已有设计文档（前 3000 字）：
+${designSummary}
+
+已有子任务：
+${subTasksSummary}
+
+用户补充需求：${supplement}
+
+请输出 JSON：{summary, affectedModules[], needsReDesign, needsReSubTasks, affectedSubTaskIds[], adjustedPlan}。
+affectedModules 值只能是 'design' | 'subtasks' | 'tech-stack'。
+affectedSubTaskIds 列出受影响的子任务 ID。
+adjustedPlan 是人类可读的调整计划（中文）。`;
+
+  try {
+    const raw = await callUnifiedLlm({
+      systemInstruction: sys,
+      prompt: userPrompt,
+      model: reviewerModel,
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          summary: { type: Type.STRING },
+          affectedModules: { type: Type.ARRAY, items: { type: Type.STRING } },
+          needsReDesign: { type: Type.BOOLEAN },
+          needsReSubTasks: { type: Type.BOOLEAN },
+          affectedSubTaskIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+          adjustedPlan: { type: Type.STRING }
+        },
+        required: ['summary', 'affectedModules', 'needsReDesign', 'needsReSubTasks', 'affectedSubTaskIds', 'adjustedPlan']
+      }
+    });
+
+    const parsed = extractJsonFromLlm(raw, {
+      summary: '', affectedModules: [], needsReDesign: true, needsReSubTasks: true,
+      affectedSubTaskIds: [], adjustedPlan: '需要重新规划'
+    }, 'analyzeSupplementImpact');
+
+    return {
+      summary: String(parsed.summary || ''),
+      affectedModules: Array.isArray(parsed.affectedModules) ? parsed.affectedModules : [],
+      needsReDesign: !!parsed.needsReDesign,
+      needsReSubTasks: !!parsed.needsReSubTasks,
+      affectedSubTaskIds: Array.isArray(parsed.affectedSubTaskIds) ? parsed.affectedSubTaskIds : [],
+      adjustedPlan: String(parsed.adjustedPlan || '需要重新规划')
+    };
+  } catch (e: any) {
+    console.warn(`[analyzeSupplementImpact] Failed: ${e?.message}`);
+    // Fallback: assume everything needs re-planning
+    return {
+      summary: '补充需求影响分析失败，默认全部重新规划',
+      affectedModules: ['design', 'subtasks', 'tech-stack'],
+      needsReDesign: true,
+      needsReSubTasks: true,
+      affectedSubTaskIds: [],
+      adjustedPlan: '分析失败，建议重新执行完整流程'
+    };
+  }
 }
 
 async function reviewInFlightToolUse(toolName: string, args: any, workingDir?: string): Promise<ToolUseVerdict> {
@@ -1940,8 +2189,16 @@ async function reviewRoundOutcome(run: AgentRun, claudeFinalText: string, curren
   const pendingTasks = subTasks.filter(t => t.status === 'pending' || t.status === 'in_progress');
   const completedCount = subTasks.filter(t => t.status === 'completed').length;
 
+  // Check for TypeScript compilation errors
+  const tscErrors = getSetting(`tsc_errors_${run.id}`, null);
+  const hasTscErrors = tscErrors && tscErrors !== 'null';
+
   let sys = `你是 AGENT 的「轮次评估员」。一个 Claude Code 子进程刚完成了一轮工作，输出了最终文本。
 请判断目标是否已经达成。如未达成，起草下一轮要发给 Claude 的下一条 user 消息（基于已完成进度，告诉它还差什么、怎么继续）。`;
+
+  if (hasTscErrors) {
+    sys += `\n\n⚠️ **重要：TypeScript 编译检查失败**。Claude 的代码存在类型错误。下一轮 prompt 必须要求 Claude 优先修复这些编译错误，然后再继续新功能。`;
+  }
 
   if (subTasks.length > 0) {
     sys = `你是 AGENT 的「轮次评估员」。一个 Claude Code 子进程刚完成了一轮工作。
@@ -1952,10 +2209,10 @@ ${currentSubTask ? `当前正在执行子任务「${currentSubTask.title}」，�
 
   const userPrompt = `目标：${run.targetGoal}
 工作目录：${run.workingDir || '(server cwd)'}
-${currentSubTask ? `当前子任务：${currentSubTask.title} — ${currentSubTask.description}\n` : ''}${subTasks.length > 0 ? `子任务进度：${subTasks.map(t => `${t.orderIndex + 1}.${t.title}[${t.status}]`).join(', ')}\n` : ''}Claude 本轮最终输出：
+${currentSubTask ? `当前子任务：${currentSubTask.title} — ${currentSubTask.description}\n` : ''}${subTasks.length > 0 ? `子任务进度：${subTasks.map(t => `${t.orderIndex + 1}.${t.title}[${t.status}]`).join(', ')}\n` : ''}${hasTscErrors ? `\n❌ TypeScript 编译错误（必须优先修复）：\n${tscErrors}\n` : ''}Claude 本轮最终输出：
 ${(claudeFinalText || '').slice(0, 4000)}
 
-请输出 JSON：{isTaskFinished, reasoning, nextPromptForClaude}。若 isTaskFinished=true，nextPromptForClaude 可为空字符串。`;
+请输出 JSON：{isTaskFinished, reasoning, nextPromptForClaude}。若 isTaskFinished=true，nextPromptForClaude 可为空字符串。${hasTscErrors ? '注意：nextPromptForClaude 必须包含要求修复上述 TypeScript 编译错误的指令。' : ''}`;
 
   // Retry up to 2 times for transient network failures
   const maxRetries = 2;
@@ -2136,13 +2393,47 @@ function _spawnOneShotRound(
       '--output-format=stream-json',
       '--permission-mode=bypassPermissions',
       '--append-system-prompt',
-      '你正在被一个上层 AGENT 监督执行。请聚焦用户目标、谨慎使用工具、完成后简洁报告。'
+      `你正在被一个上层 AGENT 监督执行。你是项目的主要开发者，必须保证产出的代码 可用、可靠。
+
+【编码规范】
+1. 先设计，再编码 — 复杂项目必须先输出架构设计
+2. 创建文件后确认 import/export 与已有代码一致，不要引入不存在的导出
+3. 不要写 TODO 占位符 — 要写完整实现，特别是 embedding 和文件上传等核心功能
+4. 使用正确的 SDK API（如 @google/generative-ai 的正确用法：ai.getGenerativeModel().generateContent()）
+5. async 函数中才能使用 await，不要在同步函数中用 await import()
+6. 重复的工具函数提取到共享 utils 模块
+
+【测试要求】
+7. 为核心业务逻辑编写单元测试（至少覆盖主流程和关键边界）
+8. 测试文件放在 test/ 或 __tests__/ 目录，文件命名为 *.test.ts
+9. 确保 npm test 能通过
+
+【每轮必做的自检 — 必须执行】
+每轮写完代码后，你必须运行：npx tsc --noEmit
+- 如果有编译错误 → 你必须先修复所有错误，再报告本轮完成
+- 如果没有错误 → 报告"✅ TypeScript 编译检查通过"
+- 如果项目没有 tsconfig.json 或没装 typescript → 先 npm install && npx tsc --init
+
+AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失败，下一轮会被要求修复。所以请务必先自检。`
     ];
-    if (allowedTools.length > 0) {
-      args.push('--allowedTools', ...allowedTools);
+    // Filter to only valid Claude CLI tool names to prevent "matches no known tool" warnings
+    const VALID_CLAUDE_TOOLS = new Set([
+      'Bash', 'Read', 'Write', 'Edit', 'NotebookEdit',
+      'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent',
+      'TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop'
+    ]);
+    const safeAllowed = allowedTools.filter(t => VALID_CLAUDE_TOOLS.has(t));
+    const safeDisallowed = disallowedTools.filter(t => VALID_CLAUDE_TOOLS.has(t));
+    const droppedAllowed = allowedTools.filter(t => !VALID_CLAUDE_TOOLS.has(t));
+    const droppedDisallowed = disallowedTools.filter(t => !VALID_CLAUDE_TOOLS.has(t));
+    if (droppedAllowed.length > 0 || droppedDisallowed.length > 0) {
+      logHere(run.id, 'agent_thought', `⚠️ 过滤无效工具名: 允许中丢弃 [${droppedAllowed.join(', ')}], 禁止中丢弃 [${droppedDisallowed.join(', ')}]`);
     }
-    if (disallowedTools.length > 0) {
-      args.push('--disallowedTools', ...disallowedTools);
+    if (safeAllowed.length > 0) {
+      args.push('--allowedTools', ...safeAllowed);
+    }
+    if (safeDisallowed.length > 0) {
+      args.push('--disallowedTools', ...safeDisallowed);
     }
     if (run.workingDir) {
       args.push('--add-dir', run.workingDir);
@@ -2191,10 +2482,9 @@ function _spawnOneShotRound(
       }
     }, roundTimeoutMs);
 
-    // Send the prompt — DON'T close stdin to allow subsequent rounds to reuse
+    // Send the prompt and close stdin so Claude starts processing
     child.stdin.write(promptText);
-    // NOTE: intentionally NOT calling child.stdin.end() here so the process
-    // stays alive for potential follow-up prompts from subsequent rounds.
+    child.stdin.end();
 
     // ── Register as persistent connection for reuse ─────────────────────────
     const rl = readline.createInterface({ input: child.stdout });
@@ -2444,12 +2734,35 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
   }
 
   try {
+    // Shared: design-first directive for multi-file projects
+    const designDirective = `
+【架构设计阶段 — 请先完成设计，再开始编码】
+
+在开始实现之前，请先为这个项目输出一份技术方案。你的设计应该包括：
+1. **项目概述**：一句话说明要做什么
+2. **技术选型**：用什么语言、框架、工具
+3. **文件结构**：列出你计划创建的所有文件及其职责
+4. **模块划分**：各模块之间的依赖关系和通信方式
+5. **实现步骤**：按什么顺序做，每步的验收标准
+
+请将设计文档写入工作目录下的 \`.agent/design.md\` 文件（先创建 .agent 目录）。
+设计完成后，在消息中简要说明你的设计思路，然后开始编码实现。
+
+注意：如果目标只是一个简单的单文件脚本（如"写个 hello world"），可以跳过设计阶段直接开始。
+`;
+
     let promptForClaude: string;
     let allowedTools: string[] = [];
     let disallowedTools: string[] = [];
 
-    if (run.currentChats === 0) {
+    // Check if we've already completed pre-authorization (skip on resume from interrupt)
+    const allLogs = getLogs(runId);
+    const hasPriorPreauth = allLogs.some(l => l.sender === 'agent_auth');
+    const hasClaudeOutput = allLogs.some(l => l.sender === 'claude_text');
+
+    if (run.currentChats === 0 && !hasPriorPreauth) {
       // ----- First round: pre-authorization review -----
+      initTodoList(runId);
       logHere(runId, 'agent_thought', `🧠 启动前预授权评审中：评估目标安全性并起草初始 prompt...`);
       let decision: PreauthDecision;
       try {
@@ -2473,6 +2786,14 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
         'agent_auth',
         `🛡️ 预授权通过。\n原因: ${decision.reason}\n允许工具: ${decision.allowedTools.join(', ') || '(默认)'}\n禁止工具: ${decision.disallowedTools.join(', ') || '(无)'}`
       );
+      updateTodoItem(runId, 'preauth', 'done');
+      updateTodoItem(runId, 'requirements', 'in_progress');
+      // ✅ 首次评审后保存工具权限到数据库，供恢复时复用
+      updateRun({
+        id: runId,
+        allowedTools: JSON.stringify(decision.allowedTools),
+        disallowedTools: JSON.stringify(decision.disallowedTools)
+      });
       promptForClaude = decision.promptForClaude;
       // Inject cross-session project memory into the first-round prompt so
       // Claude has the prior context (tech stack / conventions / progress).
@@ -2487,6 +2808,7 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
       // High certainty (>= 75) → skip straight to design.
       // Low certainty (< 75) → pause for user review.
       logHere(runId, 'agent_thought', `📋 正在进行需求分析：评估确定性...`);
+      updateTodoItem(runId, 'requirements', 'done'); updateTodoItem(runId, 'design', 'in_progress');
       const requirements = await reviewRequirements(run);
       if (requirements) {
         const reqSummary = formatRequirements(requirements);
@@ -2506,24 +2828,7 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
         }
       }
 
-      // ----- Phase 2: Architecture Design Phase -----
-      // For projects (multi-file goals), require Claude to design before coding.
-      // Inject a design-first directive into the initial prompt.
-      const designDirective = `
-【架构设计阶段 — 请先完成设计，再开始编码】
-
-在开始实现之前，请先为这个项目输出一份技术方案。你的设计应该包括：
-1. **项目概述**：一句话说明要做什么
-2. **技术选型**：用什么语言、框架、工具
-3. **文件结构**：列出你计划创建的所有文件及其职责
-4. **模块划分**：各模块之间的依赖关系和通信方式
-5. **实现步骤**：按什么顺序做，每步的验收标准
-
-请将设计文档写入工作目录下的 \`.agent/design.md\` 文件（先创建 .agent 目录）。
-设计完成后，在消息中简要说明你的设计思路，然后开始编码实现。
-
-注意：如果目标只是一个简单的单文件脚本（如"写个 hello world"），可以跳过设计阶段直接开始。
-`;
+      // Inject design-first directive (defined above, shared across branches)
       promptForClaude = `${designDirective}\n\n---\n\n${promptForClaude}`;
       logHere(runId, 'agent_thought', `🧠 已注入架构设计指令到首轮 prompt（要求先输出 design.md 再编码）`);
 
@@ -2541,6 +2846,75 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
 
       allowedTools = decision.allowedTools;
       disallowedTools = decision.disallowedTools;
+    } else if (run.currentChats === 0 && hasPriorPreauth && !hasClaudeOutput) {
+      // ----- Resume after interrupt: pre-auth done but first Claude round didn't complete -----
+      // Check for new supplement and analyze impact
+      const latestSupplement = [...allLogs].reverse().find(l => l.sender === 'user' && l.message.includes('补充需求'));
+      const existingSubTasks = getSubTasks(runId);
+      let existingDesign: string | null = null;
+      const designPath = run.workingDir ? path.resolve(run.workingDir, '.agent/design.md') : null;
+      const hasDesign = designPath && fs.existsSync(designPath);
+
+      if (hasDesign) {
+        try { existingDesign = fs.readFileSync(designPath, 'utf8'); } catch { /* ignore */ }
+      }
+
+      if (latestSupplement && (existingDesign || existingSubTasks.length > 0)) {
+        // Analyze impact of supplement on existing plan
+        logHere(runId, 'agent_thought', `📊 正在分析补充需求的影响范围...`);
+        const supplement = latestSupplement.message.replace('📋 补充需求: ', '');
+        const impact = await analyzeSupplementImpact(run, supplement, existingDesign, existingSubTasks, run.targetGoal);
+
+        logHere(runId, 'agent_thought', `📋 补充需求影响分析：\n${impact.adjustedPlan}`);
+
+        // Mark affected sub-tasks as pending for re-planning
+        if (impact.needsReSubTasks && impact.affectedSubTaskIds.length > 0) {
+          for (const taskId of impact.affectedSubTaskIds) {
+            const current = existingSubTasks.find(t => t.id === taskId);
+            if (current && (current.status === 'pending' || current.status === 'in_progress')) {
+              updateSubTask(taskId, { status: 'pending', output: `因补充需求重新规划：${impact.summary}` });
+            }
+          }
+        }
+
+        if (impact.needsReDesign || !hasDesign) {
+          logHere(runId, 'agent_thought', `🔄 需要重新设计架构，根据补充需求调整方案`);
+        }
+
+        promptForClaude = run.targetGoal;
+        if (!hasDesign || impact.needsReDesign) {
+          promptForClaude = `${designDirective}\n\n---\n\n补充需求：${supplement}\n\n请结合原始目标和补充需求，重新完善设计文档。`;
+        } else {
+          promptForClaude = `用户补充了需求：${supplement}\n\n已有设计文档无需大改，请根据补充内容调整后续实现方案。`;
+        }
+      } else {
+        promptForClaude = run.targetGoal;
+        if (!hasDesign) {
+          promptForClaude = `${designDirective}\n\n---\n\n${promptForClaude}`;
+          logHere(runId, 'agent_thought', `🧠 恢复执行：design.md 不存在，注入架构设计指令`);
+        } else {
+          logHere(runId, 'agent_thought', `📄 design.md 已存在，跳过设计阶段，直接进入编码`);
+        }
+      }
+
+      logHere(runId, 'agent_thought', `🔄 恢复执行：预授权和需求分析已完成，跳过评审阶段，直接进入 Claude 执行。`);
+      // Restore saved tool permissions
+      try {
+        allowedTools = JSON.parse(run.allowedTools || '[]');
+        disallowedTools = JSON.parse(run.disallowedTools || '[]');
+      } catch {
+        allowedTools = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep'];
+        disallowedTools = [];
+      }
+      // Inject tech template if available
+      const techTemplateId = (run as any).techTemplate;
+      if (techTemplateId && techTemplateId !== 'custom') {
+        const { getTechTemplateByKey } = await import('./db/sqlite');
+        const tpl = getTechTemplateByKey(techTemplateId);
+        if (tpl) {
+          promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${tpl.prompt}`;
+        }
+      }
     } else {
       // ----- Subsequent rounds: AGENT-crafted next prompt from previous review -----
       // We stored the next prompt in the previous round's agent_thought; re-derive from the last claude_text + goal
@@ -2559,14 +2933,32 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
       }
       logHere(runId, 'agent_thought', `🧠 第 ${run.currentChats + 1} 轮规划: ${followup.reasoning}`);
       promptForClaude = followup.nextPromptForClaude || `请继续推进目标: ${run.targetGoal}`;
-      // Reuse the same allowedTools heuristically — re-evaluate cheaply via a fresh preauth review
+      // ✅ 方案 A：完全恢复上次状态 — 复用数据库中保存的工具清单
+      // 避免每次恢复时重新运行 reviewPreauthorization 导致工具权限变更
+      const savedAllowedTools = run.allowedTools || '[]';
+      const savedDisallowedTools = run.disallowedTools || '[]';
       try {
-        const reauth = await reviewPreauthorization(run);
-        allowedTools = reauth.allowedTools;
-        disallowedTools = reauth.disallowedTools;
+        allowedTools = JSON.parse(savedAllowedTools);
+        disallowedTools = JSON.parse(savedDisallowedTools);
+        logHere(runId, 'agent_thought', `🛠️ 复用历史工具清单: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
       } catch {
-        allowedTools = [];
-        disallowedTools = [];
+        // Fallback: 如果数据库中没有，重新评审一次并保存
+        try {
+          const reauth = await reviewPreauthorization(run);
+          allowedTools = reauth.allowedTools;
+          disallowedTools = reauth.disallowedTools;
+          // 保存到数据库供下次恢复使用
+          updateRun({
+            id: runId,
+            allowedTools: JSON.stringify(allowedTools),
+            disallowedTools: JSON.stringify(disallowedTools)
+          });
+          logHere(runId, 'agent_thought', `🛠️ 重新评审工具权限并保存: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
+        } catch {
+          allowedTools = [];
+          disallowedTools = [];
+          logHere(runId, 'agent_thought', `⚠️ 工具权限评审失败，使用默认空清单`);
+        }
       }
     }
 
@@ -2608,6 +3000,16 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
       updateRun({ id: runId, claudeSessionId: outcome.capturedSessionId });
     }
 
+    // ─── Agent 监督验证：Claude 完成后跑 tsc 验证 ─────────────────────────
+    // Claude 应该自己在每轮末尾跑 npx tsc --noEmit 并修复错误。
+    // Agent 这里做最终验证，如果 Claude 忘了跑或跑了但没修好，注入下一轮 prompt。
+    const tscResult = await runTypeScriptCheck(runId, run.workingDir);
+    if (tscResult === 'has_errors') {
+      logHere(runId, 'system', `❌ Agent 监督验证：TypeScript 编译仍有错误，Claude 可能未自检或未修复。将在下一轮要求修复。`);
+    } else if (tscResult === 'ok') {
+      setSetting(`tsc_errors_${runId}`, '');
+    }
+
     // Capture design document if Claude wrote one this round
     tryCaptureDesignDoc(runId, run.workingDir);
 
@@ -2646,7 +3048,7 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
     }
 
     // Resume from design review
-    if (run.currentChats === 1 && (run as any).status === 'awaiting_design_review') {
+    if (run.currentChats <= 1 && (run as any).status === 'awaiting_design_review') {
       logHere(runId, 'system', `📐 设计审核通过，继续编码阶段。`);
       if (run.workingDir && getSubTasks(runId).length === 0) {
         await decomposePlan(runId, run.workingDir);
@@ -2903,6 +3305,7 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
   }
 
   logHere(runId, 'agent_thought', `🧠 准备验证产出：分析 workingDir 中的构建体系...`);
+      updateTodoItem(runId, 'coding', 'done'); updateTodoItem(runId, 'verification', 'in_progress');
   let verifPlan;
   try {
     verifPlan = await generateVerificationCommand(run);
@@ -2931,9 +3334,9 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
   if (result.passed) {
     logHere(runId, 'verification', `🔬 ✅ 验证通过 (exit 0)\n${result.output.slice(0, 1500)}`);
 
-    // Generate acceptance report
+    // Generate acceptance report (include verification output for actual test results)
     try {
-      await generateAcceptanceReport(runId, run);
+      await generateAcceptanceReport(runId, run, result);
     } catch (e: any) {
       logHere(runId, 'system', `验收报告生成失败（不影响交付）: ${e?.message || e}`);
     }
@@ -3098,6 +3501,7 @@ function tryCaptureDesignDoc(runId: string, workingDir?: string): void {
         if (!run?.planDoc) {
           updateRun({ id: runId, planDoc: designPath });
           logHere(runId, 'agent_thought', `📐 已捕获架构设计文档: ${designPath} (${designContent.length} 字)`);
+      updateTodoItem(runId, 'design', 'done');
         }
       }
     } catch {
@@ -3123,6 +3527,7 @@ export async function decomposePlan(runId: string, workingDir?: string): Promise
   if (!run) return;
 
   logHere(runId, 'agent_thought', `🧠 正在将项目分解为可执行的子任务...`);
+      updateTodoItem(runId, 'decompose', 'done'); updateTodoItem(runId, 'coding', 'in_progress');
 
   const decomposePrompt = `你是一个「项目拆解专家」。请根据以下项目目标和设计文档，将任务拆解为 3-8 个可独立执行的子任务。
 
@@ -3132,7 +3537,10 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 3000)}` : '（暂�
 每个子任务应该：
 - 有明确的标题和简短描述
 - 有清晰的验收标准（如何判断这个子任务已完成）
+- 包含对应模块的单元测试编写
 - 如果依赖其他子任务，请标明依赖关系
+
+注意：最后一个子任务应该是「集成测试与验收」，包含运行 npm test、npx tsc --noEmit 验证整个项目。
 
 请输出 JSON 数组，每个元素包含：
 {
@@ -3221,10 +3629,11 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 3000)}` : '（暂�
 // Analyzes completed project and generates a comprehensive acceptance report
 // ---------------------------------------------------------------------------
 
-async function generateAcceptanceReport(runId: string, run: AgentRun): Promise<void> {
+async function generateAcceptanceReport(runId: string, run: AgentRun, verificationResult?: { passed: boolean; exitCode: number; output: string }): Promise<void> {
   if (!run.workingDir) return;
 
   logHere(runId, 'agent_thought', `📋 正在生成项目验收报告...`);
+      updateTodoItem(runId, 'verification', 'done'); updateTodoItem(runId, 'report', 'in_progress');
 
   try {
     const { execSync } = await import('child_process');
@@ -3241,7 +3650,27 @@ async function generateAcceptanceReport(runId: string, run: AgentRun): Promise<v
     const subTasks = getSubTasks(runId);
     const logs = getLogs(runId);
 
-    const reportPrompt = `你是一个「项目验收专家」。请根据以下项目信息，生成一份详细的验收报告。
+    // Find test files
+    let testFiles = '';
+    try {
+      testFiles = execSync(
+        `find . -type f \\( -name '*.test.*' -o -name '*.spec.*' -o -path '*/test/*' -o -path '*/tests/*' -o -path '*/__tests__/*' \\) -not -path './node_modules/*' | sort`,
+        { cwd: run.workingDir, encoding: 'utf8', timeout: 5000 }
+      ).trim();
+    } catch { /* no test files */ }
+
+    // Detect package.json scripts
+    let pkgScripts = '';
+    try {
+      const pkgJson = JSON.parse(execSync('cat package.json', { cwd: run.workingDir, encoding: 'utf8', timeout: 5000 }));
+      pkgScripts = Object.entries(pkgJson.scripts || {}).map(([k, v]) => `  ${k}: ${v}`).join('\n');
+    } catch { /* no package.json */ }
+
+    const verifOutput = verificationResult
+      ? `\n## 自动化验证结果\n- 状态：${verificationResult.passed ? '✅ 通过' : '❌ 失败'}\n- 退出码：${verificationResult.exitCode}\n- 输出（前 2000 字）：\n\`\`\`\n${verificationResult.output.slice(0, 2000)}\n\`\`\`\n`
+      : '';
+
+    const reportPrompt = `你是一个「项目验收专家」。请根据以下项目信息，生成一份详尽的验收报告。
 
 ## 项目信息
 - 目标：${run.targetGoal}
@@ -3259,6 +3688,14 @@ ${fileList.slice(0, 2000)}
 ## 子任务完成情况
 ${subTasks.length > 0 ? subTasks.map(t => `- ${t.title}: ${t.status} — ${t.description.slice(0, 100)}`).join('\n') : '（无子任务分解）'}
 
+## 测试文件
+${testFiles ? testFiles.split('\n').map(f => `- ${f}`).join('\n') : '（未检测到测试文件）'}
+
+## 项目脚本
+${pkgScripts ? pkgScripts : '（无 package.json）'}
+
+${verifOutput}
+
 ## 执行日志摘要
 ${logs.filter(l => l.sender === 'result' || l.sender === 'verification').map(l => `- ${l.message.slice(0, 200)}`).join('\n')}
 
@@ -3267,27 +3704,42 @@ ${logs.filter(l => l.sender === 'result' || l.sender === 'verification').map(l =
 # 项目验收报告
 
 ## 1. 功能点验收清单
-（列出项目目标要求的功能，逐一标注 ✅ 已实现 / ❌ 未实现 / ⚠️ 部分实现）
+（逐一列出需求/子任务，标注 ✅ 已实现 / ❌ 未实现 / ⚠️ 部分实现，并附简要说明）
 
-## 2. 主要业务流程
-（描述核心业务流程的完整性）
+## 2. 关键业务流程
+（按用户实际使用场景描述核心流程，标注每个流程是否完整打通）
 
-## 3. 关键流程测试
-（标注哪些流程经过了实际测试验证）
+## 3. API 接口清单
+（列出所有 API 端点：方法、路径、功能简述。非 Web 项目则标注"本项目无 HTTP API"）
 
-## 4. 数据库设计评分
-（满分 10 分，或标注"本项目无数据库"）
+## 4. 单元测试
+- 项目是否包含单测文件（列出 test/ 或 __tests__/ 下的文件）
+- 每个测试文件覆盖了哪些功能模块
+- 如果项目没有单测，指出应该在哪些模块补充测试
+- 给出补充单测的优先级排序（P0 核心逻辑 > P1 边界条件 > P2 工具函数）
 
-## 5. API 接口清单
-（列出所有 API 端点、请求方法、功能描述）
+## 5. 关键流程自动化测试
+- 项目中是否包含 E2E 或集成测试
+- 列出可以实际运行的测试命令及其覆盖的流程
+- 如果未包含，给出建议的自动化测试方案
 
-## 6. 代码质量评估
-（满分 10 分）
+## 6. 性能基线
+- 项目启动时间（如可估算）
+- API 响应时间（如有实际测试数据）
+- 内存/CPU 占用评估（基于代码复杂度）
+- 潜在性能瓶颈分析（N+1 查询、大对象处理、内存泄漏风险等）
 
-## 7. 已知问题与改进建议
+## 7. 代码质量评估
+- 架构清晰度（10 分）
+- 错误处理完整性（10 分）
+- 类型安全（10 分 — 对于 TS 项目看是否有 tsc 验证）
+- 可维护性（10 分 — 代码复用、命名、注释）
 
-## 8. 综合评分
-（满分 100 分，给出最终结论：通过 / 有条件通过 / 不通过）
+## 8. 已知问题与改进建议
+（按优先级排序：P0 必须修复 > P1 建议修复 > P2 优化项）
+
+## 9. 综合评分与结论
+（满分 100 分。结论：✅ 通过 / ⚠️ 有条件通过 / ❌ 不通过。附综合评语。）
 
 请只输出 Markdown 报告内容。`;
 

@@ -271,35 +271,25 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   const handleContinueRun = async () => {
     if (!activeRun) return;
     const supplement = supplementText.trim();
-    // Combine the original goal with the user's supplementary requirement.
-    const combinedGoal = supplement
-      ? `${activeRun.targetGoal}\n\n[补充需求] ${supplement}`
-      : activeRun.targetGoal;
     setIsLaunching(true);
-    setLogs([]);
+
     try {
-      const res = await fetch('/api/agent/runs', {
+      // ✅ 真正的"继续"：直接更新现有 Run，不创建新 Run
+      const res = await fetch(`/api/agent/runs/${activeRun.id}/resume`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          agentType: 'claude-developer',
-          targetGoal: combinedGoal,
-          maxTime: contCfg.maxTimeMinutes * 60,
-          maxTokens: contCfg.maxTokensMillions * 1_000_000,
-          maxChats: contCfg.maxChats,
-          workingDir: contCfg.workingDir,
-          agentMode: contCfg.agentMode,
-          maxBudgetUsd: contCfg.maxBudgetUsd,
-          // In claude-real mode, resume the prior Claude session so context carries over.
-          resumeFromSessionId: contCfg.agentMode === 'claude-real' ? (activeRun.claudeSessionId || undefined) : undefined
+          supplement: supplement || undefined,  // 传递补充需求
+          resetMetrics: undefined  // ✅ 不传递，使用服务器默认值（重置计量）
         })
       });
+
       const data = await safeJson(res);
       if (data) {
         setSupplementText('');
         setShowSettingsModal(false);
-        setActiveRun(data);
-        fetchLogs(data.id);
+        // 刷新日志，不需要设置新的 activeRun（还是同一个）
+        fetchLogs(activeRun.id);
         onRefreshStatus();
       }
     } catch (e) {

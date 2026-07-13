@@ -24,6 +24,9 @@ export interface AgentRun {
   maxBudgetUsd?: number; // hard dollar limit for a claude run (--max-budget-usd)
   techTemplate?: string; // selected tech stack template ID
   planDoc?: string; // path to architecture design document (for large projects)
+  // Tool permissions saved after first pre-auth review, reused on resume to avoid changing permissions
+  allowedTools?: string; // JSON string of allowed tool names
+  disallowedTools?: string; // JSON string of disallowed tool names
 }
 
 export interface AgentLog {
@@ -82,6 +85,101 @@ export interface SubTask {
   orderIndex: number; // execution order
   createdAt: string;
   updatedAt: string;
+}
+
+// ─── Knowledge Base / RAG Types ─────────────────────────────────────────────
+
+export interface KnowledgeDoc {
+  id: string;
+  title: string;
+  path: string;                    // relative path under assets/knowledge
+  category: string | null;         // e.g. "tech/ai/rag"
+  content: string;                 // full markdown content
+  wordCount: number;
+  source: 'file' | 'url' | 'manual';
+  sourceUrl: string | null;
+  tags: string[];
+  annotations: Annotation[];
+  relatedDocIds: string[];
+  status: 'active' | 'archived' | 'draft';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Annotation {
+  id: string;
+  text: string;           // highlighted text
+  note: string;           // user's annotation
+  createdAt: string;
+}
+
+export interface DocChunk {
+  id: string;
+  docId: string;
+  chunkIndex: number;
+  content: string;
+  metadata: ChunkMetadata;
+  embedding?: number[];   // not stored in this table, stored in vec table
+  createdAt: string;
+}
+
+export interface ChunkMetadata {
+  docTitle: string;
+  category: string;
+  tags: string[];
+  source: string;
+  docPath: string;
+}
+
+export interface KnowledgeCategory {
+  id: string;
+  name: string;
+  parentPath: string | null;
+  description: string;
+  sortOrder: number;
+  createdAt: string;
+}
+
+export interface RagSearchRequest {
+  query: string;
+  topK?: number;
+  category?: string;
+  tags?: string[];
+  strategy?: 'semantic' | 'hybrid' | 'filtered';
+}
+
+export interface RagSearchResult {
+  chunk: DocChunk;
+  score: number;
+  docTitle: string;
+  docPath: string;
+}
+
+export interface RagChatRequest {
+  message: string;
+  topK?: number;
+  category?: string;
+  model?: string;
+  provider?: string;
+}
+
+export interface RagChatResponse {
+  answer: string;
+  sources: Array<{ docTitle: string; docPath: string; score: number; chunkContent: string }>;
+  model: string;
+  provider: string;
+}
+
+export interface CollectorFetchRequest {
+  url: string;
+  category?: string;
+  tags?: string[];
+}
+
+export interface ChunkerOptions {
+  chunkSize?: number;       // default 500
+  overlap?: number;          // default 50
+  separator?: string;        // default "\n\n"
 }
 
 // ─── Story / Novel Writing Agent Types ──────────────────────────────────────

@@ -44,7 +44,8 @@ import {
   recoverAfterRestart,
   getMetrics,
   getConnectionPoolStatus,
-  compactHistoryForRun
+  compactHistoryForRun,
+  getTodoList
 } from './src/agentRunner';
 
 import { executeMcpCall, mcpToolsList } from './src/mcpserver';
@@ -60,6 +61,7 @@ import multer from 'multer';
 // pdf-parse needs to be imported as a dynamic require in ESM context
 // import * as pdfParse from 'pdf-parse'; // will use require below
 import mammoth from 'mammoth';
+import knowledgeRoutes from './src/routes/knowledge';
 
 
 // Pre-initialize DB migrations
@@ -74,6 +76,12 @@ app.use(express.json({ limit: '10mb' }));
 // ─── File Upload Setup ────────────────────────────────────────────────────
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+// Helper: safely parse JSON strings
+function safeJsonParse(json: string | null | undefined, fallback: any): any {
+  if (!json) return fallback;
+  try { return JSON.parse(json); } catch { return fallback; }
+}
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
@@ -138,6 +146,13 @@ app.get('/api/metrics', (req, res) => {
     agent: getMetrics(),
     pool: getConnectionPoolStatus()
   });
+});
+
+// API Route 1c: Agent To-Do List
+app.get('/api/agent/runs/:id/todo', (req, res) => {
+  const todo = getTodoList(req.params.id);
+  if (!todo) return res.json({ runId: req.params.id, items: [] });
+  res.json(todo);
 });
 
 // API Route 2: MCP tools
@@ -318,21 +333,81 @@ app.delete('/api/agent/runs/:id', (req, res) => {
 app.post('/api/agent/runs/:id/resume', (req, res) => {
   const run = getRun(req.params.id);
   if (!run) return res.status(404).json({ error: 'Run not found' });
-  if (run.status !== 'interrupted' && run.status !== 'failed') {
-    return res.status(400).json({ error: `Cannot resume run with status "${run.status}". Only interrupted or failed runs can be resumed.` });
+  if (!['interrupted', 'failed', 'completed', 'awaiting_requirements_confirm', 'awaiting_approval', 'awaiting_design_review'].includes(run.status)) {
+    return res.status(400).json({ error: `Cannot resume run with status "${run.status}". Only interrupted, failed, or completed runs can be resumed.` });
   }
 
-  updateRun({ id: run.id, status: 'running' });
-  createLog({
-    id: Math.random().toString(36).substring(2, 9),
-    runId: run.id,
-    sender: 'system',
-    message: `▶️ 用户手动恢复执行。从中断点继续完成任务。`,
-    isSafe: true,
-    requiresApproval: false,
-    isApproved: true,
-    timestamp: new Date().toISOString()
-  });
+  // Handle supplement requirement if provided
+  const { supplement, resetMetrics = true } = req.body; // ✅ 默认重置计量
+
+  // Determine if this is a "fresh" resume (awaiting_* states) vs a "continue" resume (interrupted/failed)
+  const isFreshResume = ['awaiting_requirements_confirm', 'awaiting_approval', 'awaiting_design_review'].includes(run.status);
+  const shouldResetMetrics = isFreshResume ? resetMetrics !== false : false; // Only reset for fresh resumes
+
+  if (supplement && supplement.trim()) {
+    // Add supplement as a log entry, don't modify targetGoal
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId: run.id,
+      sender: 'user',
+      message: `📋 补充需求: ${supplement.trim()}`,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+
+    // ✅ 更新状态 + 重置计时器 + 按需重置计量
+    const updateData: any = {
+      id: run.id,
+      status: 'running',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    if (shouldResetMetrics) {
+      updateData.currentChats = 0;
+      updateData.currentTokens = 0;
+    }
+
+    updateRun(updateData);
+
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId: run.id,
+      sender: 'system',
+      message: `🔄 基于补充需求继续执行。Agent 将处理新的需求。${shouldResetMetrics ? '计量已重置' : '从中断点继续，计量不重置'}。`,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+  } else {
+    // Normal resume without supplement
+    const updateData: any = {
+      id: run.id,
+      status: 'running',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    if (shouldResetMetrics) {
+      updateData.currentChats = 0;
+      updateData.currentTokens = 0;
+    }
+
+    updateRun(updateData);
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId: run.id,
+      sender: 'system',
+      message: `▶️ 用户手动恢复执行。从中断点继续，${shouldResetMetrics ? '计量已重置' : '保留已有进度'}。`,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString()
+    });
+  }
 
   if (run.agentType === 'claude-developer') {
     setTimeout(() => runClaudeRealAgentStep(run.id), 500);
@@ -1735,6 +1810,185 @@ function htmlToPlainText(html: string, _url?: string): string {
   app.delete('/api/tech-templates/:id', (req, res) => {
     deleteTechTemplate(req.params.id);
     res.json({ success: true });
+  });
+
+  // ─── Knowledge Base API ──────────────────────────────────────────────────
+
+  const kb = await import('./src/db/sqlite');
+  const docManager = await import('./src/knowledge/docManager');
+  const collector = await import('./src/knowledge/collector');
+  const retriever = await import('./src/rag/retriever');
+  const { htmlToMarkdown, cleanMarkdown } = await import('./src/knowledge/htmlToMd');
+
+  // List docs
+  app.get('/api/knowledge/docs', (req, res) => {
+    const filter: any = {};
+    if (req.query.status) filter.status = req.query.status as string;
+    if (req.query.category) filter.category = req.query.category as string;
+    const docs = kb.listKnowledgeDocs(filter);
+    res.json({ docs: docs.map((d: any) => ({ ...d, tags: safeJsonParse(d.tags, []), annotations: safeJsonParse(d.annotations, []), relatedDocIds: safeJsonParse(d.relatedDocIds, []) })) });
+  });
+
+  // Get doc detail
+  app.get('/api/knowledge/docs/:id', (req, res) => {
+    const doc = kb.getKnowledgeDoc(req.params.id);
+    if (!doc) return res.status(404).json({ error: 'Not found' });
+    res.json({ doc: { ...doc, tags: safeJsonParse(doc.tags, []), annotations: safeJsonParse(doc.annotations, []), relatedDocIds: safeJsonParse(doc.relatedDocIds, []) } });
+  });
+
+  // Create doc
+  app.post('/api/knowledge/docs', async (req, res) => {
+    try {
+      const { title, path: docPath, category, content, source, sourceUrl, tags } = req.body;
+      if (!title || !content) return res.status(400).json({ error: 'title and content required' });
+      const docId = `doc_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+      const doc = kb.createKnowledgeDoc({ id: docId, title, path: docPath || `docs/${title.replace(/\s+/g, '-')}.md`, category, content, source, sourceUrl, tags, status: 'active' });
+      res.status(201).json({ doc: { ...doc, tags: safeJsonParse(doc.tags, []), annotations: safeJsonParse(doc.annotations, []), relatedDocIds: safeJsonParse(doc.relatedDocIds, []) } });
+    } catch (e: any) { res.status(400).json({ error: e.message }); }
+  });
+
+  // Update doc
+  app.put('/api/knowledge/docs/:id', (req, res) => {
+    const patch = req.body;
+    kb.updateKnowledgeDoc(req.params.id, patch);
+    const doc = kb.getKnowledgeDoc(req.params.id);
+    if (!doc) return res.status(404).json({ error: 'Not found' });
+    res.json({ doc: { ...doc, tags: safeJsonParse(doc.tags, []), annotations: safeJsonParse(doc.annotations, []), relatedDocIds: safeJsonParse(doc.relatedDocIds, []) } });
+  });
+
+  // Delete doc
+  app.delete('/api/knowledge/docs/:id', (req, res) => {
+    kb.deleteKnowledgeDoc(req.params.id);
+    res.json({ success: true });
+  });
+
+  // Add annotation
+  app.post('/api/knowledge/docs/:id/annotate', (req, res) => {
+    const { text, note } = req.body;
+    if (!text || !note) return res.status(400).json({ error: 'text and note required' });
+    const doc = kb.getKnowledgeDoc(req.params.id);
+    if (!doc) return res.status(404).json({ error: 'Not found' });
+    const annotations = safeJsonParse(doc.annotations, []);
+    annotations.push({ id: `ann_${Date.now()}`, text, note, createdAt: new Date().toISOString() });
+    kb.updateKnowledgeDoc(req.params.id, { annotations });
+    res.json({ success: true, annotations });
+  });
+
+  // Relate docs
+  app.post('/api/knowledge/docs/:id/relate', (req, res) => {
+    const { relatedDocIds } = req.body;
+    if (!Array.isArray(relatedDocIds)) return res.status(400).json({ error: 'relatedDocIds array required' });
+    kb.updateKnowledgeDoc(req.params.id, { relatedDocIds });
+    res.json({ success: true });
+  });
+
+  // Ingest doc (chunk + embed)
+  app.post('/api/knowledge/ingest/:id', async (req, res) => {
+    const result = await collector.ingestDocument(req.params.id);
+    if (result.error) return res.status(400).json({ error: result.error });
+    res.json({ chunks: result.chunks });
+  });
+
+  // Categories
+  app.get('/api/knowledge/categories', (req, res) => {
+    const cats = kb.listKnowledgeCategories();
+    const tree = docManager.buildCategoryTree();
+    res.json({ categories: cats, tree });
+  });
+
+  app.post('/api/knowledge/categories', (req, res) => {
+    const { name, parentPath, description, sortOrder } = req.body;
+    if (!name) return res.status(400).json({ error: 'name required' });
+    const id = `cat_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    kb.createKnowledgeCategory({ id, name, parentPath, description, sortOrder });
+    res.status(201).json({ success: true, id });
+  });
+
+  app.delete('/api/knowledge/categories/:id', (req, res) => {
+    kb.deleteKnowledgeCategory(req.params.id);
+    res.json({ success: true });
+  });
+
+  // Stats
+  app.get('/api/knowledge/stats', (req, res) => {
+    res.json(kb.getKnowledgeStats());
+  });
+
+  // ─── RAG API ─────────────────────────────────────────────────────────────
+
+  app.post('/api/rag/search', async (req, res) => {
+    try {
+      const result = await retriever.searchRag(req.body);
+      res.json(result);
+    } catch (e: any) { res.status(500).json({ error: e.message }); }
+  });
+
+  app.post('/api/rag/chat', async (req, res) => {
+    try {
+      const result = await retriever.chatWithRag(req.body);
+      res.json(result);
+    } catch (e: any) { res.status(500).json({ error: e.message }); }
+  });
+
+  app.get('/api/rag/recommend/:docId', async (req, res) => {
+    try {
+      const results = await retriever.recommendSimilarDocs(req.params.docId);
+      res.json({ docs: results });
+    } catch (e: any) { res.status(500).json({ error: e.message }); }
+  });
+
+  app.post('/api/rag/rebuild', async (req, res) => {
+    try {
+      const result = await collector.scanAndIngest();
+      res.json(result);
+    } catch (e: any) { res.status(500).json({ error: e.message }); }
+  });
+
+  // ─── Collector API ───────────────────────────────────────────────────────
+
+  app.post('/api/collector/fetch', async (req, res) => {
+    const { url, category, tags } = req.body;
+    if (!url) return res.status(400).json({ error: 'url required' });
+    const result = await collector.saveUrlAsMd(url, category, tags);
+    if (result.error) return res.status(400).json({ error: result.error });
+    // Auto-ingest
+    await collector.ingestDocument(result.docId);
+    res.json(result);
+  });
+
+  app.post('/api/collector/watch', (req, res) => {
+    const { action } = req.body;
+    if (action === 'start') {
+      collector.startFileWatcher();
+      res.json({ success: true, status: collector.getWatcherStatus() });
+    } else if (action === 'stop') {
+      collector.stopFileWatcher();
+      res.json({ success: true, status: collector.getWatcherStatus() });
+    } else {
+      res.status(400).json({ error: 'action must be start or stop' });
+    }
+  });
+
+  app.get('/api/collector/watch/status', (req, res) => {
+    res.json(collector.getWatcherStatus());
+  });
+
+  app.post('/api/collector/scan', async (req, res) => {
+    const result = await collector.scanAndIngest();
+    res.json(result);
+  });
+
+  // Generate summary
+  app.post('/api/knowledge/docs/:id/summarize', async (req, res) => {
+    const result = await collector.generateSummary(req.params.id);
+    if (result.error) return res.status(400).json({ error: result.error });
+    res.json({ summary: result.summary });
+  });
+
+  // Scan docs dir for new files (list only, no ingest)
+  app.get('/api/knowledge/scan', (req, res) => {
+    const files = docManager.scanDocsForNew();
+    res.json({ files });
   });
 
 // -------------------------------------------------------------

@@ -1,15 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2 } from 'lucide-react';
+import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library } from 'lucide-react';
 import Console from './components/Console';
 import Agent1Panel from './components/Agent1Panel';
 import Agent2Panel from './components/Agent2Panel';
 import Agent3Panel from './components/Agent3Panel';
 import ProjectsPanel from './components/ProjectsPanel';
 import TechTemplatesPanel from './components/TechTemplatesPanel';
+import KnowledgePanel from './components/KnowledgePanel';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'developer' | 'tasker' | 'story' | 'projects' | 'templates' | 'console'>('developer');
+  const [activeTab, setActiveTab] = useState<'developer' | 'tasker' | 'story' | 'knowledge' | 'projects' | 'templates' | 'console'>('developer');
   const [time, setTime] = useState(new Date());
 
   // Server health state
@@ -116,6 +117,20 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setActiveTab('knowledge')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+                activeTab === 'knowledge'
+                  ? 'text-white bg-teal-600 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                <Library className="w-3.5 h-3.5" />
+                <span>知识库</span>
+              </div>
+            </button>
+
+            <button
               onClick={() => setActiveTab('projects')}
               className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
                 activeTab === 'projects'
@@ -205,6 +220,9 @@ export default function App() {
               )}
               {activeTab === 'story' && (
                 <Agent3Panel />
+              )}
+              {activeTab === 'knowledge' && (
+                <KnowledgePanel />
               )}
               {activeTab === 'projects' && (
                 <ProjectsPanel onRefreshStatus={fetchStatus} />
