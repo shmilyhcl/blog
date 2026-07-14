@@ -2176,6 +2176,150 @@ function loadHistoricalLessons(workingDir: string | undefined, targetGoal: strin
   }
 }
 
+// ---------------------------------------------------------------------------
+// Code Review: Claude B reviews Claude A's code quality
+// ---------------------------------------------------------------------------
+
+interface CodeReviewResult {
+  passed: boolean;
+  summary: string;
+  issues: string;
+  score: number; // 0-10
+}
+
+/**
+ * Review code quality after a sub-task is completed.
+ * Uses LLM to analyze the code structure, patterns, error handling, etc.
+ */
+async function reviewCodeQuality(runId: string, workingDir: string | undefined, task: SubTask): Promise<CodeReviewResult> {
+  if (!workingDir) return { passed: true, summary: '无工作目录，跳过审查', issues: '', score: 5 };
+
+  try {
+    // Get file list and key file contents for review
+    const { execSync } = await import('child_process');
+    const fileList = execSync(`find . -type f -name "*.ts" -o -name "*.js" -o -name "*.json" | grep -v node_modules | grep -v ".test." | head -30`, {
+      cwd: workingDir, encoding: 'utf8', timeout: 5000
+    }).trim();
+
+    // Read 2-3 key files for review
+    const keyFiles = fileList.split('\n').filter(Boolean).slice(0, 5);
+    let fileContents = '';
+    for (const f of keyFiles) {
+      try {
+        const content = fs.readFileSync(path.join(workingDir, f), 'utf8').slice(0, 2000);
+        fileContents += `\n## ${f}\n\`\`\`\n${content}\n\`\`\`\n`;
+      } catch { /* skip unreadable files */ }
+    }
+
+    const reviewResult = await callUnifiedLlm({
+      systemInstruction: `你是一个「代码审查专家」。请审查以下代码的质量和规范性。
+只关注关键问题，不要吹毛求疵。如果代码质量合格，直接标记 passed=true。`,
+      prompt: `子任务：${task.title}
+任务描述：${task.description.slice(0, 300)}
+
+文件列表：
+${fileList}
+
+关键文件内容：
+${fileContents.slice(0, 8000)}
+
+请输出 JSON：
+{
+  "passed": true/false (代码是否基本合格，小问题不影响运行则 true),
+  "score": 0-10 的评分,
+  "summary": "一句话总结代码质量",
+  "issues": "如果有问题，列出需要修复的具体问题（每行一个）。如果没有严重问题，留空字符串。"
+}`,
+      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          passed: { type: Type.BOOLEAN },
+          score: { type: Type.NUMBER },
+          summary: { type: Type.STRING },
+          issues: { type: Type.STRING }
+        },
+        required: ['passed', 'summary']
+      }
+    });
+
+    return {
+      passed: !!(reviewResult as any)?.passed,
+      summary: (reviewResult as any)?.summary || '审查完成',
+      issues: (reviewResult as any)?.issues || '',
+      score: (reviewResult as any)?.score || 5
+    };
+
+  } catch (e: any) {
+    logHere(runId, 'system', `⚠️ 代码审查异常：${e?.message?.slice(0, 100) || e}`);
+    return { passed: true, summary: '审查失败，默认通过', issues: '', score: 5 };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Design Review: automatically review design.md quality
+// ---------------------------------------------------------------------------
+
+interface DesignReviewResult {
+  passed: boolean;
+  summary: string;
+  issues: string;
+}
+
+async function reviewDesignQuality(runId: string, workingDir: string): Promise<DesignReviewResult> {
+  try {
+    const designPath = path.join(workingDir, '.agent', 'design.md');
+    if (!fs.existsSync(designPath)) {
+      return { passed: true, summary: '无设计文档，跳过评审', issues: '' };
+    }
+
+    const designContent = fs.readFileSync(designPath, 'utf8');
+
+    const reviewResult = await callUnifiedLlm({
+      systemInstruction: `你是一个「架构设计评审专家」。请审查以下技术方案设计的质量。
+只关注关键问题：架构是否合理、技术选型是否恰当、模块划分是否清晰。
+小问题不要打回，只打回严重的设计缺陷。`,
+      prompt: `项目目标：(请参考 run targetGoal)
+
+设计方案全文：
+${designContent.slice(0, 10000)}
+
+请从以下维度评审：
+1. 架构合理性 — 是否分层清晰、职责明确
+2. 技术选型 — 是否选择了合适的技术栈
+3. 模块划分 — 是否模块间耦合度低
+4. 可扩展性 — 是否容易后续扩展
+
+请输出 JSON：
+{
+  "passed": true/false (设计是否基本合格),
+  "summary": "一句话总结设计质量",
+  "issues": "如果有严重问题，列出需要修改的点。如果没有严重问题，留空字符串。"
+}`,
+      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          passed: { type: Type.BOOLEAN },
+          summary: { type: Type.STRING },
+          issues: { type: Type.STRING }
+        },
+        required: ['passed', 'summary']
+      }
+    });
+
+    return {
+      passed: !!(reviewResult as any)?.passed,
+      summary: (reviewResult as any)?.summary || '设计评审完成',
+      issues: (reviewResult as any)?.issues || ''
+    };
+
+  } catch (e: any) {
+    logHere(runId, 'system', `⚠️ 设计评审异常：${e?.message?.slice(0, 100) || e}`);
+    return { passed: true, summary: '评审失败，默认通过', issues: '' };
+  }
+}
+
 function _destroyConnection(runId: string): void {
   const conn = claudeConnectionPool.get(runId);
   if (conn) {
@@ -3529,6 +3673,14 @@ ${topProjects.map(p => `### ${p.name}
         promptForClaude = `${failureContext}\n\n---\n\n${promptForClaude}`;
         logHere(runId, 'agent_thought', `🔧 已注入失败分析到下一轮 prompt`);
       }
+
+      // Inject code review issues if there are issues to fix
+      const codeReviewIssues = getSetting(`code_review_${runId}`, '');
+      if (codeReviewIssues) {
+        const reviewBlock = `【代码审查意见 — 请修复以下问题】\n${codeReviewIssues}`;
+        promptForClaude = `${reviewBlock}\n\n---\n\n${promptForClaude}`;
+        logHere(runId, 'agent_thought', `🔍 已注入代码审查意见到下一轮 prompt`);
+      }
       // ✅ 方案 A：完全恢复上次状态 — 复用数据库中保存的工具清单
       // 避免每次恢复时重新运行 reviewPreauthorization 导致工具权限变更
       const savedAllowedTools = run.allowedTools || '[]';
@@ -3640,10 +3792,25 @@ ${topProjects.map((p: any) => `### ${p.name}
       const designPath = path.join(run.workingDir!, '.agent', 'design.md');
       const existingTasks = getSubTasks(runId);
       if (fs.existsSync(designPath) && existingTasks.length === 0) {
-        // For project tasks (maxChats > 2), pause for design review
+        // ─── 设计评审：自动审查 design.md 质量 ─────────────────────────
+        const designReview = await reviewDesignQuality(runId, run.workingDir!);
+        if (!designReview.passed) {
+          logHere(runId, 'system', `🔍 设计评审未通过：\n${designReview.issues.slice(0, 500)}`);
+          // 注入评审意见，要求重新设计
+          setSetting(`design_review_${runId}`, designReview.issues);
+          // 继续当前轮次，让 Claude 重新设计
+          run = getRun(runId) as AgentRun;
+          if (!run) return;
+          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+          return;
+        }
+        logHere(runId, 'agent_thought', `🔍 设计评审通过：${designReview.summary || '设计合理'}`);
+        setSetting(`design_review_${runId}`, '');
+
+        // For project tasks (maxChats > 2), pause for human review
         if (run.maxChats > 2) {
           updateRun({ id: runId, status: 'awaiting_design_review' });
-          logHere(runId, 'system', `📐 设计文档已生成，暂停等待审核。请在控制台确认后继续编码。`);
+          logHere(runId, 'system', `📐 设计文档已生成并通过自动评审，暂停等待人工审核。请在控制台确认后继续编码。`);
           return;
         }
         await decomposePlan(runId, run.workingDir);
@@ -3684,6 +3851,12 @@ ${topProjects.map((p: any) => `### ${p.name}
       if (run.workingDir && getSubTasks(runId).length === 0) {
         await decomposePlan(runId, run.workingDir);
       }
+    }
+
+    // Inject design review issues if design needs rework
+    const designReviewIssues = getSetting(`design_review_${runId}`, '');
+    if (designReviewIssues) {
+      logHere(runId, 'agent_thought', `🔧 设计需要修改：\n${designReviewIssues.slice(0, 300)}`);
     }
 
     // Phase 5: After decomposition, try to run independent sub-tasks in parallel
@@ -3766,6 +3939,22 @@ ${topProjects.map((p: any) => `### ${p.name}
         // Mark current sub-task as completed
         updateSubTask(currentTask.id, { status: 'completed', output: review.reasoning });
         logHere(runId, 'agent_thought', `✅ 子任务完成: 「${currentTask.title}」(验证通过)`);
+
+        // ─── 代码审查：Claude B 审查 Claude A 的代码 ─────────────────
+        const reviewResult = await reviewCodeQuality(runId, run.workingDir, currentTask);
+        if (!reviewResult.passed) {
+          logHere(runId, 'system', `🔍 代码审查未通过：\n${reviewResult.issues.slice(0, 500)}`);
+          // 打回修复
+          updateSubTask(currentTask.id, { status: 'in_progress', output: `代码审查未通过，需要修复：\n${reviewResult.issues.slice(0, 300)}` });
+          // 注入审查意见到下一轮
+          setSetting(`code_review_${runId}`, reviewResult.issues);
+          run = getRun(runId) as AgentRun;
+          if (!run) return;
+          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+          return;
+        }
+        logHere(runId, 'agent_thought', `🔍 代码审查通过：${reviewResult.summary || '代码质量良好'}`);
+        setSetting(`code_review_${runId}`, '');
 
         // Find next pending sub-task
         const nextTask = allTasks.find(t =>
@@ -4181,8 +4370,16 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 3000)}` : '（暂�
 每个子任务应该：
 - 有明确的标题和简短描述
 - 有清晰的验收标准（如何判断这个子任务已完成）
-- 包含对应模块的单元测试编写
 - 如果依赖其他子任务，请标明依赖关系
+
+【TDD 要求 — 测试驱动开发】
+每个功能模块子任务应该拆解为两个步骤：
+1. **编写单测** — 先写测试文件，定义预期行为
+2. **实现功能** — 写代码让测试通过
+
+例如：「实现用户 CRUD」应该拆为：
+- 「编写用户 CRUD 单测（先定义接口和预期行为）」
+- 「实现用户 CRUD 让测试通过」
 
 注意：最后一个子任务应该是「集成测试与验收」，包含运行 npm test、npx tsc --noEmit 验证整个项目。
 
