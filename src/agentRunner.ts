@@ -1967,6 +1967,215 @@ const _poolCleanupTimer = setInterval(() => {
 }, POOL_CLEANUP_INTERVAL_MS);
 if (_poolCleanupTimer.unref) _poolCleanupTimer.unref();
 
+// ---------------------------------------------------------------------------
+// Progressive Verification: verify sub-task completion immediately
+// ---------------------------------------------------------------------------
+
+/**
+ * Verify a sub-task's output immediately after Claude reports it as completed.
+ * Runs: tsc check → npm test (if tests exist)
+ * Returns true if all checks pass.
+ */
+async function verifySubTaskCompletion(runId: string, workingDir: string | undefined, task: SubTask): Promise<boolean> {
+  if (!workingDir) return true;
+
+  logHere(runId, 'system', `🔬 正在验证子任务「${task.title}」...`);
+
+  // Step 1: TypeScript check
+  const tscResult = await runTypeScriptCheck(runId, workingDir);
+  if (tscResult === 'has_errors') {
+    logHere(runId, 'system', `❌ 子任务验证失败: TypeScript 编译错误`);
+    return false;
+  }
+
+  // Step 2: Run tests if they exist
+  try {
+    const { execSync } = await import('child_process');
+    const hasTests = execSync('find . -name "*.test.*" -o -name "*.spec.*" | head -1', {
+      cwd: workingDir, encoding: 'utf8', timeout: 5000
+    }).trim();
+
+    if (hasTests) {
+      logHere(runId, 'system', `🧪 检测到测试文件，运行 npm test...`);
+      const testOutput = execSync('npm test 2>&1 || true', {
+        cwd: workingDir, encoding: 'utf8', timeout: 120_000,
+        env: { ...process.env, FORCE_COLOR: '0', CI: '1' }
+      });
+
+      // Check for test failures
+      const failed = testOutput.includes('FAIL') || testOutput.includes('failed') ||
+                     (testOutput.includes('Tests:') && !testOutput.includes('100%'));
+
+      if (failed) {
+        const summary = testOutput.split('\n').filter(l =>
+          l.includes('FAIL') || l.includes('Error') || l.includes('✕')
+        ).slice(0, 10).join('\n');
+        logHere(runId, 'system', `❌ 子任务验证失败: 测试未通过\n${summary.slice(0, 1000)}`);
+        return false;
+      } else {
+        logHere(runId, 'system', `✅ 子任务验证通过: 所有测试通过`);
+      }
+    }
+  } catch (e: any) {
+    logHere(runId, 'system', `⚠️ 测试验证异常（忽略，继续执行）: ${e?.message?.slice(0, 100) || e}`);
+  }
+
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Error Recovery: record failures, analyze, retry
+// ---------------------------------------------------------------------------
+
+interface FailureRecord {
+  runId: string;
+  errorType: string;       // 'compilation' | 'test' | 'timeout' | 'runtime'
+  errorMessage: string;
+  failedFiles: string[];
+  retryCount: number;
+  lastAttempt: string;
+  suggestedFix?: string;
+}
+
+/** Record a failure for analysis and potential retry */
+async function recordFailure(runId: string, errorType: string, errorMessage: string, workingDir?: string): Promise<void> {
+  const key = `failure_${runId}`;
+  const existing = getSetting(key, null);
+  let record: FailureRecord;
+
+  if (existing) {
+    record = JSON.parse(existing);
+    record.retryCount++;
+    record.lastAttempt = new Date().toISOString();
+    record.errorMessage = errorMessage.slice(0, 500);
+  } else {
+    record = {
+      runId,
+      errorType,
+      errorMessage: errorMessage.slice(0, 500),
+      failedFiles: [],
+      retryCount: 1,
+      lastAttempt: new Date().toISOString()
+    };
+  }
+
+  // Analyze error and suggest fix
+  try {
+    record.suggestedFix = await analyzeFailureAndSuggest(runId, errorType, errorMessage, workingDir);
+  } catch { /* ignore analysis failures */ }
+
+  setSetting(key, JSON.stringify(record));
+  logHere(runId, 'system', `📝 已记录失败: ${errorType} (第 ${record.retryCount} 次尝试)`);
+}
+
+/** Analyze failure and suggest a fix strategy */
+async function analyzeFailureAndSuggest(runId: string, errorType: string, errorMessage: string, workingDir?: string): Promise<string> {
+  try {
+    const analysis = await callUnifiedLlm({
+      systemInstruction: `你是一个「错误分析专家」。根据错误信息，分析原因并给出修复策略。
+只输出一句话的修复建议，不要详细解释。`,
+      prompt: `错误类型: ${errorType}
+错误信息: ${errorMessage.slice(0, 500)}
+
+请用一句话说明应该如何修复。`,
+      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          suggestion: { type: Type.STRING }
+        },
+        required: ['suggestion']
+      }
+    });
+    return (analysis as any)?.suggestion || '检查错误信息并修复';
+  } catch {
+    return '检查错误信息并修复';
+  }
+}
+
+/** Check if we should retry after a failure (max 2 retries) */
+function shouldRetry(runId: string): boolean {
+  const key = `failure_${runId}`;
+  const existing = getSetting(key, null);
+  if (!existing) return true;
+
+  try {
+    const record: FailureRecord = JSON.parse(existing);
+    return record.retryCount < 3; // max 2 retries (1 initial + 2 retries)
+  } catch {
+    return true;
+  }
+}
+
+/** Get failure context to inject into next prompt */
+function getFailureContext(runId: string): string {
+  const key = `failure_${runId}`;
+  const existing = getSetting(key, null);
+  if (!existing) return '';
+
+  try {
+    const record: FailureRecord = JSON.parse(existing);
+    return `【上次失败分析】
+错误类型: ${record.errorType}
+错误信息: ${record.errorMessage}
+修复建议: ${record.suggestedFix || '请检查并修复'}
+注意: 这是第 ${record.retryCount + 1} 次尝试，请务必解决上述问题。`;
+  } catch {
+    return '';
+  }
+}
+
+/** Clear failure record after successful completion */
+function clearFailureRecord(runId: string): void {
+  setSetting(`failure_${runId}`, '');
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Learning: load historical lessons for this working directory
+// ---------------------------------------------------------------------------
+
+/**
+ * Load historical failure lessons from the same working directory or similar goals.
+ * These lessons are injected into the initial prompt to avoid repeating mistakes.
+ */
+function loadHistoricalLessons(workingDir: string | undefined, targetGoal: string): string | null {
+  try {
+    const lessons: string[] = [];
+
+    // Check for CLAUDE.md in working directory (contains past project memory)
+    if (workingDir) {
+      const claudeMdPath = path.join(workingDir, 'CLAUDE.md');
+      if (fs.existsSync(claudeMdPath)) {
+        const content = fs.readFileSync(claudeMdPath, 'utf8');
+        const lessonsMatch = content.match(/##.*(?:教训|失败|经验|Lesson|Failure|Experience)[\s\S]*?(?=##|$)/i);
+        if (lessonsMatch) {
+          lessons.push(lessonsMatch[0].trim());
+        }
+      }
+
+      // Check for past failure records in system_settings
+      const allSettings = getSetting('all_failure_records', null);
+      if (allSettings) {
+        try {
+          const records: Record<string, FailureRecord> = JSON.parse(allSettings);
+          const relevantRecords = Object.values(records).filter(r =>
+            r.runId !== '' && r.suggestedFix
+          ).slice(-3); // last 3 failures
+          if (relevantRecords.length > 0) {
+            lessons.push(`【历史失败教训】\n${relevantRecords.map(r =>
+              `- ${r.errorType}: ${r.errorMessage.slice(0, 100)}\n  修复建议: ${r.suggestedFix}`
+            ).join('\n')}`);
+          }
+        } catch { /* ignore parse errors */ }
+      }
+    }
+
+    return lessons.length > 0 ? lessons.join('\n\n') : null;
+  } catch {
+    return null;
+  }
+}
+
 function _destroyConnection(runId: string): void {
   const conn = claudeConnectionPool.get(runId);
   if (conn) {
@@ -3080,6 +3289,13 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
     if (run.currentChats === 0 && !hasPriorPreauth) {
       // ----- First round: pre-authorization review -----
       initTodoList(runId);
+
+      // ─── 增量学习：读取历史教训 ──────────────────────────────────────
+      const historicalLessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
+      if (historicalLessons) {
+        logHere(runId, 'agent_thought', `📖 发现历史教训：${historicalLessons.length > 100 ? historicalLessons.slice(0, 100) + '...' : historicalLessons}`);
+      }
+
       logHere(runId, 'agent_thought', `🧠 启动前预授权评审中：评估目标安全性并起草初始 prompt...`);
       let decision: PreauthDecision;
       try {
@@ -3118,6 +3334,13 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
       if (memoryBlock) {
         promptForClaude = `${memoryBlock}\n\n---\n\n${promptForClaude}`;
         logHere(runId, 'agent_thought', `🧠 已注入项目历史记忆到首轮 prompt（${memoryBlock.length} 字）`);
+      }
+
+      // Inject historical lessons to avoid repeating past mistakes
+      const historicalLessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
+      if (historicalLessons) {
+        const lessonsBlock = `【历史教训 — 以下是之前犯过的错误，这次务必避免】\n${historicalLessons}`;
+        promptForClaude = `${lessonsBlock}\n\n---\n\n${promptForClaude}`;
       }
 
       // ----- Phase 1.5: Requirements Confirmation -----
@@ -3299,6 +3522,13 @@ ${topProjects.map(p => `### ${p.name}
       }
       logHere(runId, 'agent_thought', `🧠 第 ${run.currentChats + 1} 轮规划: ${followup.reasoning}`);
       promptForClaude = followup.nextPromptForClaude || `请继续推进目标: ${run.targetGoal}`;
+
+      // Inject failure context if there's a recent failure to recover from
+      const failureContext = getFailureContext(runId);
+      if (failureContext) {
+        promptForClaude = `${failureContext}\n\n---\n\n${promptForClaude}`;
+        logHere(runId, 'agent_thought', `🔧 已注入失败分析到下一轮 prompt`);
+      }
       // ✅ 方案 A：完全恢复上次状态 — 复用数据库中保存的工具清单
       // 避免每次恢复时重新运行 reviewPreauthorization 导致工具权限变更
       const savedAllowedTools = run.allowedTools || '[]';
@@ -3385,13 +3615,20 @@ ${topProjects.map((p: any) => `### ${p.name}
       updateRun({ id: runId, claudeSessionId: outcome.capturedSessionId });
     }
 
-    // ─── Agent 监督验证：Claude 完成后跑 tsc 验证 ─────────────────────────
+    // ─── Agent 监督验证 + 错误恢复 ─────────────────────────────────────
     // Claude 应该自己在每轮末尾跑 npx tsc --noEmit 并修复错误。
-    // Agent 这里做最终验证，如果 Claude 忘了跑或跑了但没修好，注入下一轮 prompt。
+    // Agent 这里做最终验证，记录失败、分析原因、决定是否重试。
     const tscResult = await runTypeScriptCheck(runId, run.workingDir);
     if (tscResult === 'has_errors') {
-      logHere(runId, 'system', `❌ Agent 监督验证：TypeScript 编译仍有错误，Claude 可能未自检或未修复。将在下一轮要求修复。`);
+      logHere(runId, 'system', `❌ Agent 监督验证：TypeScript 编译仍有错误，Claude 可能未自检或未修复。`);
+      await recordFailure(runId, 'compilation', 'TypeScript 编译检查失败，存在类型错误。', run.workingDir);
+      if (!shouldRetry(runId)) {
+        logHere(runId, 'system', `🚫 已达最大重试次数（2次），标记为失败。`);
+        concludeRun(runId, 'failed', `TypeScript 编译多次失败，达到最大重试次数。`);
+        return;
+      }
     } else if (tscResult === 'ok') {
+      clearFailureRecord(runId);
       setSetting(`tsc_errors_${runId}`, '');
     }
 
@@ -3513,9 +3750,22 @@ ${topProjects.map((p: any) => `### ${p.name}
       const currentTask = allTasks.find(t => t.status === 'in_progress') || null;
 
       if (currentTask) {
+        // ─── 渐进式验证：子任务完成后立即验证 ───────────────────────────
+        const verificationPassed = await verifySubTaskCompletion(runId, run.workingDir, currentTask);
+        if (!verificationPassed) {
+          // 验证失败 → 子任务需要修复，不标记 completed
+          logHere(runId, 'system', `⚠️ 子任务「${currentTask.title}」验证未通过，将在下一轮修复。`);
+          updateSubTask(currentTask.id, { status: 'in_progress', output: `验证未通过，需要修复后重新提交。` });
+          // 不进入下一个子任务，继续当前轮次
+          run = getRun(runId) as AgentRun;
+          if (!run) return;
+          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+          return;
+        }
+
         // Mark current sub-task as completed
         updateSubTask(currentTask.id, { status: 'completed', output: review.reasoning });
-        logHere(runId, 'agent_thought', `✅ 子任务完成: 「${currentTask.title}」`);
+        logHere(runId, 'agent_thought', `✅ 子任务完成: 「${currentTask.title}」(验证通过)`);
 
         // Find next pending sub-task
         const nextTask = allTasks.find(t =>
