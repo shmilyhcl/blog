@@ -177,14 +177,35 @@ ${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.sum
         }
       }
 
-      // Add supplementary projects
+      // Add supplementary projects (with verification)
       if (Array.isArray((analysisResult as any)?.additionalProjects)) {
         for (const p of (analysisResult as any).additionalProjects) {
-          if (p.name && p.url && !allProjects.find(ep => ep.url === p.url)) {
+          if (!p.name || !p.url) continue;
+          // Verify project actually exists on GitHub
+          try {
+            const repoPath = p.url.replace('https://github.com/', '');
+            if (!repoPath.includes('/')) continue;
+            const apiResp = await fetch(`https://api.github.com/repos/${repoPath}`, {
+              headers: { 'User-Agent': 'Agent-Research/1.0' },
+              signal: AbortSignal.timeout(5000)
+            });
+            if (!apiResp.ok) {
+              logHere(runId, 'agent_thought', `⚠️ 项目 ${p.name} 在 GitHub 上不存在，跳过`);
+              continue;
+            }
+            const repoInfo = await apiResp.json();
+            p.stars = `${Math.round(repoInfo.stargazers_count / 100) * 100}+`;
+            p.summary = repoInfo.description || p.summary;
+            p.keyFeatures = (repoInfo.topics || []).slice(0, 5);
+          } catch {
+            logHere(runId, 'agent_thought', `⚠️ 无法验证项目 ${p.name}，跳过`);
+            continue;
+          }
+          if (!allProjects.find(ep => ep.url === p.url)) {
             allProjects.push(p as ResearchProject);
           }
         }
-        logHere(runId, 'agent_thought', `📚 LLM 补充了 ${((analysisResult as any).additionalProjects as any[]).length} 个项目`);
+        logHere(runId, 'agent_thought', `📚 LLM 补充了 ${((analysisResult as any).additionalProjects as any[]).length} 个项目（经 GitHub API 验证）`);
       }
     } catch (e: any) {
       logHere(runId, 'agent_thought', `⚠️ LLM 分析失败：${e?.message?.slice(0, 150) || e}`);
@@ -1940,13 +1961,40 @@ async function recordFailure(runId: string, errorType: string, errorMessage: str
 /** Analyze failure and suggest a fix strategy */
 async function analyzeFailureAndSuggest(runId: string, errorType: string, errorMessage: string, workingDir?: string): Promise<string> {
   try {
+    const key = `failure_${runId}`;
+    const existing = getSetting(key, null);
+    const retryCount = existing ? (JSON.parse(existing) as FailureRecord).retryCount : 0;
+
+    // Determine alternative strategy based on error type and retry count
+    let strategyHint = '';
+    if (errorType === 'compilation' && retryCount >= 1) {
+      strategyHint = `
+【策略建议 — 已重试 ${retryCount} 次，请换一种方式修复】
+- 如果上次是类型错误 → 考虑使用 any 类型或类型断言临时绕过
+- 如果是模块导入错误 → 检查文件路径和 .js 后缀
+- 如果问题持续 → 先写最小可运行版本，再逐步扩展`;
+    } else if (errorType === 'test' && retryCount >= 1) {
+      strategyHint = `
+【策略建议 — 测试失败，已重试 ${retryCount} 次】
+- 先修复最简单的测试用例，确保至少一个测试通过
+- 如果 mock 有问题 → 简化 mock，使用真实依赖
+- 如果测试依赖未安装 → 先 npm install`;
+    } else if (errorType === 'timeout') {
+      strategyHint = `
+【策略建议 — 超时，任务太慢】
+- 拆分为更小的子任务，每步只做一件事
+- 避免大规模文件读写操作
+- 先写核心逻辑，再优化`;
+    }
+
     const analysis = await callUnifiedLlm({
       systemInstruction: `你是一个「错误分析专家」。根据错误信息，分析原因并给出修复策略。
-只输出一句话的修复建议，不要详细解释。`,
+输出一句话修复建议 + 如果重试多次失败的替代策略。`,
       prompt: `错误类型: ${errorType}
 错误信息: ${errorMessage.slice(0, 500)}
+重试次数: ${retryCount}
 
-请用一句话说明应该如何修复。`,
+请用一句话说明应该如何修复。如果重试超过 1 次，请给出替代策略。`,
       model: getSetting('selectedModel', 'agnes-2.0-flash'),
       schema: {
         type: Type.OBJECT,
@@ -1956,7 +2004,7 @@ async function analyzeFailureAndSuggest(runId: string, errorType: string, errorM
         required: ['suggestion']
       }
     });
-    return (analysis as any)?.suggestion || '检查错误信息并修复';
+    return ((analysis as any)?.suggestion || '检查错误信息并修复') + strategyHint;
   } catch {
     return '检查错误信息并修复';
   }
@@ -2063,60 +2111,113 @@ interface CodeReviewResult {
 async function reviewCodeQuality(runId: string, workingDir: string | undefined, task: SubTask): Promise<CodeReviewResult> {
   if (!workingDir) return { passed: true, summary: '无工作目录，跳过审查', issues: '', score: 5 };
 
+  const issues: string[] = [];
+  let score = 7;
+
   try {
-    // Get file list and key file contents for review
     const { execSync } = await import('child_process');
+
+    // ─── 1. 检查是否有测试文件（TDD 强制验证） ─────────────────────────
+    const testFiles = execSync(`find . -type f \\( -name "*.test.*" -o -name "*.spec.*" \\) | grep -v node_modules | head -5`, {
+      cwd: workingDir, encoding: 'utf8', timeout: 5000
+    }).trim();
+
+    if (!testFiles) {
+      issues.push('⚠️ 未检测到测试文件。TDD 要求先写单测再写实现。');
+      score -= 2;
+    }
+
+    // ─── 2. 运行测试（如果存在） ─────────────────────────────────────────
+    if (testFiles) {
+      try {
+        logHere(runId, 'system', `🧪 代码审查：运行测试...`);
+        const testOutput = execSync('npm test 2>&1 || true', {
+          cwd: workingDir, encoding: 'utf8', timeout: 120_000,
+          env: { ...process.env, FORCE_COLOR: '0', CI: '1' }
+        });
+
+        const hasFailures = testOutput.includes('FAIL') || testOutput.includes('failed') ||
+                           (testOutput.includes('Tests:') && !testOutput.includes('passed'));
+
+        if (hasFailures) {
+          const failedTests = testOutput.split('\n').filter(l =>
+            l.includes('✕') || l.includes('FAIL') || l.includes('Error:')
+          ).slice(0, 5).join('\n');
+          issues.push(`❌ 测试未通过:\n${failedTests.slice(0, 300)}`);
+          score -= 3;
+        } else {
+          logHere(runId, 'system', `✅ 代码审查：所有测试通过`);
+          score += 1;
+        }
+      } catch { /* test command failed, will be caught above */ }
+    }
+
+    // ─── 3. TypeScript 编译检查 ──────────────────────────────────────────
+    const tscResult = await runTypeScriptCheck(runId, workingDir);
+    if (tscResult === 'has_errors') {
+      issues.push('❌ TypeScript 编译失败，存在类型错误');
+      score -= 3;
+    }
+
+    // ─── 4. LLM 代码质量审查 ─────────────────────────────────────────────
     const fileList = execSync(`find . -type f -name "*.ts" -o -name "*.js" -o -name "*.json" | grep -v node_modules | grep -v ".test." | head -30`, {
       cwd: workingDir, encoding: 'utf8', timeout: 5000
     }).trim();
 
-    // Read 2-3 key files for review
     const keyFiles = fileList.split('\n').filter(Boolean).slice(0, 5);
     let fileContents = '';
     for (const f of keyFiles) {
       try {
         const content = fs.readFileSync(path.join(workingDir, f), 'utf8').slice(0, 2000);
         fileContents += `\n## ${f}\n\`\`\`\n${content}\n\`\`\`\n`;
-      } catch { /* skip unreadable files */ }
+      } catch { /* skip */ }
     }
 
     const reviewResult = await callUnifiedLlm({
-      systemInstruction: `你是一个「代码审查专家」。请审查以下代码的质量和规范性。
-只关注关键问题，不要吹毛求疵。如果代码质量合格，直接标记 passed=true。`,
+      systemInstruction: `你是一个「代码审查专家」。请审查以下代码的质量。
+只关注关键问题：错误处理是否完整、边界条件是否考虑、是否有明显的 bug。
+小问题不要打回。`,
       prompt: `子任务：${task.title}
 任务描述：${task.description.slice(0, 300)}
+
+${testFiles ? `测试文件:\n${testFiles}\n` : ''}
 
 文件列表：
 ${fileList}
 
 关键文件内容：
-${fileContents.slice(0, 8000)}
+${fileContents.slice(0, 6000)}
 
 请输出 JSON：
 {
-  "passed": true/false (代码是否基本合格，小问题不影响运行则 true),
-  "score": 0-10 的评分,
-  "summary": "一句话总结代码质量",
-  "issues": "如果有问题，列出需要修复的具体问题（每行一个）。如果没有严重问题，留空字符串。"
+  "issues": "如果有问题，列出需要修复的具体问题（每行一个）。没有则空字符串。",
+  "summary": "一句话总结代码质量"
 }`,
       model: getSetting('selectedModel', 'agnes-2.0-flash'),
       schema: {
         type: Type.OBJECT,
         properties: {
-          passed: { type: Type.BOOLEAN },
-          score: { type: Type.NUMBER },
           summary: { type: Type.STRING },
           issues: { type: Type.STRING }
         },
-        required: ['passed', 'summary']
+        required: ['summary']
       }
     });
 
+    const llmIssues = (reviewResult as any)?.issues || '';
+    if (llmIssues) {
+      issues.push(llmIssues.slice(0, 300));
+      score -= 1;
+    }
+
+    score = Math.max(0, Math.min(10, score));
+    const passed = score >= 4 && !issues.some(i => i.includes('❌'));
+
     return {
-      passed: !!(reviewResult as any)?.passed,
-      summary: (reviewResult as any)?.summary || '审查完成',
-      issues: (reviewResult as any)?.issues || '',
-      score: (reviewResult as any)?.score || 5
+      passed,
+      summary: (reviewResult as any)?.summary || `审查完成，评分 ${score}/10`,
+      issues: issues.join('\n'),
+      score
     };
 
   } catch (e: any) {
