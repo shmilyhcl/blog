@@ -89,55 +89,29 @@ async function conductOnlineResearch(runId: string, run: AgentRun): Promise<Rese
   logHere(runId, 'agent_thought', `🔍 正在搜索 "${run.targetGoal.slice(0, 80)}..." 相关的开源方案...`);
 
   try {
-    // Step 1: Use LLM to generate search queries for multiple platforms
-    const queryResult = await callUnifiedLlm({
-      systemInstruction: `你是一个「技术调研专家」。根据用户的需求，生成搜索关键词。
-输出 JSON 对象，包含 GitHub 搜索词、技术文章搜索词、最佳实践搜索词。`,
-      prompt: `需求：${run.targetGoal}
-技术方向：${(run as any).techTemplate || '通用'}
-
-请输出 JSON：
-{
-  "github": ["GitHub 搜索关键词1", "关键词2"],
-  "articles": ["技术文章搜索词，用于 Dev.to / Medium / Hacker News"],
-  "bestPractices": ["最佳实践/架构设计搜索词"]
-}`,
-      model: getSetting('selectedModel', 'agnes-2.0-flash'),
-      schema: {
-        type: Type.OBJECT,
-        properties: {
-          github: { type: Type.ARRAY, items: { type: Type.STRING } },
-          articles: { type: Type.ARRAY, items: { type: Type.STRING } },
-          bestPractices: { type: Type.ARRAY, items: { type: Type.STRING } }
-        },
-        required: ['github', 'articles']
-      }
-    });
-
-    const queries = (queryResult as any) || {};
-    const githubQueries: string[] = Array.isArray(queries.github) ? queries.github : [];
-    logHere(runId, 'agent_thought', `🔍 GitHub 搜索：${githubQueries.slice(0, 2).join(' | ')}`);
-
-    // Step 2: Search GitHub API
     const allProjects: ResearchProject[] = [];
 
-    for (const query of githubQueries.slice(0, 3)) {
-      try {
-        const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=10`;
-        const response = await fetch(url, {
-          headers: { 'User-Agent': 'Agent-Research/1.0', 'Accept': 'application/vnd.github.v3+json' },
-          signal: AbortSignal.timeout(10_000)
-        });
+    // Step 1: Extract keywords from target goal (no LLM needed)
+    const keywords = run.targetGoal
+      .replace(/[^\w\s]/g, ' ')
+      .split(/\s+/)
+      .filter(w => w.length > 2)
+      .slice(0, 4)
+      .join('+');
 
-        if (!response.ok) {
-          logHere(runId, 'agent_thought', `⚠️ GitHub API 返回 ${response.status}，使用 LLM 知识库补充`);
-          break;
-        }
+    // Step 2: Search GitHub API
+    try {
+      const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(keywords)}&sort=stars&order=desc&per_page=15`;
+      const response = await fetch(url, {
+        headers: { 'User-Agent': 'Agent-Research/1.0', 'Accept': 'application/vnd.github.v3+json' },
+        signal: AbortSignal.timeout(10_000)
+      });
 
+      if (response.ok) {
         const data = await response.json();
         const items = data.items || [];
 
-        for (const repo of items.slice(0, 5)) {
+        for (const repo of items.slice(0, 10)) {
           if (!allProjects.find(p => p.url === repo.html_url)) {
             allProjects.push({
               name: repo.full_name,
@@ -145,233 +119,127 @@ async function conductOnlineResearch(runId: string, run: AgentRun): Promise<Rese
               stars: `${Math.round(repo.stargazers_count / 100) * 100}+`,
               summary: repo.description || 'No description',
               keyFeatures: (repo.topics || []).slice(0, 5),
-              whyRelevant: '' // will be filled by LLM analysis
+              whyRelevant: ''
             });
           }
         }
-      } catch (e: any) {
-        logHere(runId, 'agent_thought', `⚠️ 搜索 "${query}" 失败：${e?.message?.slice(0, 100) || e}`);
+        logHere(runId, 'agent_thought', `🔍 GitHub 搜索 "${keywords}" 返回 ${items.length} 个结果`);
       }
+    } catch (e: any) {
+      logHere(runId, 'agent_thought', `⚠️ GitHub 搜索失败：${e?.message?.slice(0, 100) || e}`);
     }
 
-    // Step 3: Use LLM to analyze relevance and fill whyRelevant
-    if (allProjects.length > 0) {
+    // Step 3: Single LLM call — analyze relevance AND supplement projects
+    try {
+      const analysisPrompt = allProjects.length > 0
+        ? `用户需求：${run.targetGoal}
+
+GitHub 搜索结果（请评估每个项目的关联度，并补充你知道的其他相关项目）：
+${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.summary}`).join('\n')}
+
+请输出 JSON：
+{
+  "evaluations": [{"index": 1, "whyRelevant": "为什么相关，可借鉴什么"}],
+  "additionalProjects": [{"name": "owner/repo", "url": "https://github.com/...", "stars": "star 数", "summary": "简介", "keyFeatures": ["功能"], "whyRelevant": "为什么相关"}]
+}
+注意：只列出真实存在的项目，不要编造。`
+        : `用户需求：${run.targetGoal}
+
+请从你的知识库中找出 5-6 个与用户需求相关的真实存在的开源项目。只列出你知道的项目，不要编造。
+
+请输出 JSON：
+{
+  "evaluations": [],
+  "additionalProjects": [{"name": "owner/repo", "url": "https://github.com/...", "stars": "star 数", "summary": "简介", "keyFeatures": ["功能"], "whyRelevant": "为什么相关"}]
+}`;
+
       const analysisResult = await callUnifiedLlm({
-        systemInstruction: `你是一个「技术评估专家」。以下是一组 GitHub 上搜索到的项目，请评估它们与用户需求的关联度。`,
-        prompt: `用户需求：${run.targetGoal}
-
-搜索结果：
-${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.summary}
-   标签: ${p.keyFeatures.join(', ')}`).join('\n')}
-
-请为每个项目输出 JSON 数组：
-[
-  { "index": 1, "whyRelevant": "为什么与需求相关，可借鉴什么" },
-  ...
-]`,
+        systemInstruction: `你是一个「技术调研专家」。请评估开源项目与用户需求的关联度，并补充你知道的其他相关项目。输出必须符合 JSON Schema。`,
+        prompt: analysisPrompt,
         model: getSetting('selectedModel', 'agnes-2.0-flash'),
         schema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              index: { type: Type.NUMBER },
-              whyRelevant: { type: Type.STRING }
-            },
-            required: ['index', 'whyRelevant']
-          }
+          type: Type.OBJECT,
+          properties: {
+            evaluations: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { index: { type: Type.NUMBER }, whyRelevant: { type: Type.STRING } }, required: ['index', 'whyRelevant'] } },
+            additionalProjects: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { name: { type: Type.STRING }, url: { type: Type.STRING }, stars: { type: Type.STRING }, summary: { type: Type.STRING }, keyFeatures: { type: Type.ARRAY, items: { type: Type.STRING } }, whyRelevant: { type: Type.STRING } }, required: ['name', 'url', 'summary'] } }
+          },
+          required: ['additionalProjects']
         }
       });
 
-      if (Array.isArray(analysisResult)) {
-        for (const item of analysisResult) {
+      // Apply evaluations
+      if (Array.isArray((analysisResult as any)?.evaluations)) {
+        for (const item of (analysisResult as any).evaluations) {
           const idx = (item.index as number) - 1;
           if (idx >= 0 && idx < allProjects.length) {
             allProjects[idx].whyRelevant = item.whyRelevant || '';
           }
         }
       }
-    }
 
-    // Step 4: If GitHub API returned few results, supplement with LLM knowledge
-    if (allProjects.length < 3) {
-      logHere(runId, 'agent_thought', `📚 GitHub API 结果不足，使用 LLM 知识库补充...`);
-      try {
-        const llmProjects = await callUnifiedLlm({
-          systemInstruction: `你是一个「技术调研专家」。请从你的知识库中找出与用户需求相关的真实存在的开源项目。只列出你知道的项目，不要编造。`,
-          prompt: `需求：${run.targetGoal}
-
-已找到的项目（避免重复）：
-${allProjects.map(p => `- ${p.name}`).join('\n') || '（无）'}
-
-请输出 3-5 个 JSON 对象，每项包含：
-{ "name": "owner/repo", "url": "https://github.com/owner/repo", "stars": "star 数", "summary": "简介", "keyFeatures": ["功能"], "whyRelevant": "为什么相关" }`,
-          model: getSetting('selectedModel', 'agnes-2.0-flash'),
-          schema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                url: { type: Type.STRING },
-                stars: { type: Type.STRING },
-                summary: { type: Type.STRING },
-                keyFeatures: { type: Type.ARRAY, items: { type: Type.STRING } },
-                whyRelevant: { type: Type.STRING }
-              },
-              required: ['name', 'url', 'summary']
-            }
+      // Add supplementary projects
+      if (Array.isArray((analysisResult as any)?.additionalProjects)) {
+        for (const p of (analysisResult as any).additionalProjects) {
+          if (p.name && p.url && !allProjects.find(ep => ep.url === p.url)) {
+            allProjects.push(p as ResearchProject);
           }
-        });
-
-        logHere(runId, 'agent_thought', `📚 LLM 返回类型: ${typeof llmProjects}，是否为数组: ${Array.isArray(llmProjects)}`);
-
-        if (Array.isArray(llmProjects)) {
-          for (const p of llmProjects) {
-            if (p.name && p.url && !allProjects.find(ep => ep.url === p.url)) {
-              allProjects.push(p as ResearchProject);
-            }
-          }
-          logHere(runId, 'agent_thought', `📚 LLM 补充了 ${llmProjects.length} 个项目`);
         }
-      } catch (e: any) {
-        logHere(runId, 'agent_thought', `⚠️ LLM 知识库补充失败：${e?.message?.slice(0, 150) || e}`);
+        logHere(runId, 'agent_thought', `📚 LLM 补充了 ${((analysisResult as any).additionalProjects as any[]).length} 个项目`);
       }
+    } catch (e: any) {
+      logHere(runId, 'agent_thought', `⚠️ LLM 分析失败：${e?.message?.slice(0, 150) || e}`);
     }
 
-    // Step 5: Search technical articles from Dev.to / Hacker News
-    const articleQueries: string[] = Array.isArray((queries as any)?.articles) ? (queries as any).articles : [];
-    if (articleQueries.length > 0) {
-      logHere(runId, 'agent_thought', `📰 正在搜索技术文章：${articleQueries.slice(0, 2).join(' | ')}`);
-      try {
-        const articleResult = await executeMcpCall('fetch_webpage', {
-          category: articleQueries[0],
-          count: 5
-        });
-
-        if (articleResult && articleResult.success && articleResult.items?.length > 0) {
-          logHere(runId, 'agent_thought', `📰 找到 ${articleResult.items.length} 篇相关文章，已保存到调研报告`);
-          (allProjects as any)._articles = articleResult.items.slice(0, 5);
-        }
-      } catch (e: any) {
-        logHere(runId, 'agent_thought', `⚠️ 技术文章搜索失败：${e?.message?.slice(0, 100) || e}`);
-      }
-    }
-
-    // Step 6: Generate research summary
-    const articles = (allProjects as any)._articles || [];
-    const summaryPrompt = allProjects.length > 0
-      ? `以下是找到的相关开源项目：\n${allProjects.filter(p => typeof p === 'object' && p.name).map(p => `- ${p.name}: ${p.summary} — ${p.whyRelevant}`).join('\n')}\n${articles.length > 0 ? `\n相关文章：\n${articles.map((a: any) => `- [${a.title}](${a.url}) — ${a.description || ''}`).join('\n')}` : ''}\n\n请总结：1) 哪些项目最值得参考 2) 我们可以借鉴哪些设计思路 3) 哪些核心代码块可以参考`
-      : `未找到合适的开源项目。请基于需求，给出架构设计建议。`;
-
-    const summary = await callUnifiedLlm({
-      prompt: summaryPrompt,
-      model: getSetting('selectedModel', 'agnes-2.0-flash'),
-      schema: {
-        type: Type.OBJECT,
-        properties: {
-          summary: { type: Type.STRING }
-        },
-        required: ['summary']
-      }
-    });
-
-    // Step 4: Download key files from top projects for Claude to reference
+    // Step 4: Download key files from top projects
     const referenceDir = path.join(run.workingDir, '.agent', 'research', 'references');
     if (allProjects.length > 0) {
-      logHere(runId, 'agent_thought', `📥 正在下载参考项目关键文件...`);
-      if (!fs.existsSync(referenceDir)) {
-        fs.mkdirSync(referenceDir, { recursive: true });
-      }
+      if (!fs.existsSync(referenceDir)) fs.mkdirSync(referenceDir, { recursive: true });
 
-      // Only download from top 2-3 projects
       for (const project of allProjects.slice(0, 3)) {
         try {
           const repoPath = project.url.replace('https://github.com/', '');
           const [owner, repo] = repoPath.split('/');
           if (!owner || !repo) continue;
 
-          // Download key files: README, package.json/requirements.txt, main entry points
-          const keyFiles = ['README.md', 'README', 'package.json', 'requirements.txt', 'Cargo.toml', 'go.mod', 'ARCHITECTURE.md'];
-          let downloadedCount = 0;
-
+          const keyFiles = ['README.md', 'package.json', 'requirements.txt', 'go.mod'];
           for (const file of keyFiles) {
             try {
               const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/main/${file}`;
               const response = await fetch(rawUrl, { signal: AbortSignal.timeout(5000) });
               if (response.ok) {
-                const content = await response.text();
                 const safeName = `${owner}_${repo}_${file.replace(/\//g, '_')}`;
-                const filePath = path.join(referenceDir, safeName);
-                fs.writeFileSync(filePath, content, 'utf8');
-                downloadedCount++;
+                fs.writeFileSync(path.join(referenceDir, safeName), await response.text(), 'utf8');
               }
-            } catch {
-              // Try 'master' branch
-              try {
-                const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/master/${file}`;
-                const response = await fetch(rawUrl, { signal: AbortSignal.timeout(5000) });
-                if (response.ok) {
-                  const content = await response.text();
-                  const safeName = `${owner}_${repo}_${file.replace(/\//g, '_')}`;
-                  const filePath = path.join(referenceDir, safeName);
-                  fs.writeFileSync(filePath, content, 'utf8');
-                  downloadedCount++;
-                }
-              } catch { /* skip */ }
-            }
+            } catch { /* skip */ }
           }
-
-          if (downloadedCount > 0) {
-            logHere(runId, 'agent_thought', `📥 已下载 ${project.name} 的 ${downloadedCount} 个关键文件`);
-          }
-        } catch (e: any) {
-          logHere(runId, 'agent_thought', `⚠️ 下载 ${project.name} 参考文件失败：${e?.message?.slice(0, 100) || e}`);
-        }
+        } catch { /* skip */ }
       }
     }
 
-    // Save research to .agent/research/
+    // Save research report
     const researchDir = path.join(run.workingDir, '.agent', 'research');
-    if (!fs.existsSync(researchDir)) {
-      fs.mkdirSync(researchDir, { recursive: true });
-    }
+    if (!fs.existsSync(researchDir)) fs.mkdirSync(researchDir, { recursive: true });
 
     const researchMd = `# 在线调研报告
 
-## 搜索关键词
-GitHub: ${githubQueries.map((q, i) => `${i + 1}. \`${q}\``).join('\nGitHub: ')}
-${Array.isArray(queries.articles) ? `技术文章: ${queries.articles.join(' | ')}` : ''}
-
 ## 相关开源方案
-${allProjects.filter((p: any) => typeof p === 'object' && p.name).length > 0 ? allProjects.filter((p: any) => typeof p === 'object' && p.name).map((p: any) => `### [${p.name}](${p.url})
+${allProjects.length > 0 ? allProjects.map(p => `### [${p.name}](${p.url})
 - **Stars**: ${p.stars}
 - **简介**: ${p.summary}
 - **核心功能**: ${p.keyFeatures?.join('、') || 'N/A'}
 - **参考价值**: ${p.whyRelevant}
-`).join('\n') : '（暂无直接匹配的开源项目）'}
-
-${articles.length > 0 ? `## 相关文章
-${articles.map((a: any) => `### [${a.title}](${a.url})
-- **来源**: ${a.source || 'N/A'}
-- **简介**: ${a.description || a.content?.slice(0, 150) || ''}
-`).join('\n')}` : ''}
+`).join('\n') : '（暂无匹配的开源项目）'}
 
 ## 总结与建议
-${(summary as any)?.summary || '无'}
+（Claude 将在架构设计时参考上述项目）
 `;
 
-    const researchPath = path.join(researchDir, 'open-source-research.md');
-    fs.writeFileSync(researchPath, researchMd, 'utf8');
-    logHere(runId, 'agent_thought', `📚 调研报告已保存: ${researchPath}（${allProjects.filter((p: any) => typeof p === 'object' && p.name).length} 个项目，${articles.length} 篇文章）`);
+    fs.writeFileSync(path.join(researchDir, 'open-source-research.md'), researchMd, 'utf8');
+    logHere(runId, 'agent_thought', `📚 调研报告已保存: ${allProjects.length} 个项目`);
 
     updateTodoItem(runId, 'research', 'done');
 
-    return {
-      query: githubQueries.join(', '),
-      projects: allProjects,
-      summary: (summary as any)?.summary || ''
-    };
+    return { query: keywords, projects: allProjects, summary: '' };
 
   } catch (e: any) {
     logHere(runId, 'agent_thought', `⚠️ 在线调研失败：${e?.message || e}`);
@@ -379,6 +247,7 @@ ${(summary as any)?.summary || '无'}
     return null;
   }
 }
+
 import { evaluateToolSafety } from './safetyRules';
 
 function getGenAi(): GoogleGenAI {
@@ -3481,9 +3350,9 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
       }
 
       // Inject historical lessons to avoid repeating past mistakes
-      const historicalLessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
-      if (historicalLessons) {
-        const lessonsBlock = `【历史教训 — 以下是之前犯过的错误，这次务必避免】\n${historicalLessons}`;
+      const lessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
+      if (lessons) {
+        const lessonsBlock = `【历史教训 — 以下是之前犯过的错误，这次务必避免】\n${lessons}`;
         promptForClaude = `${lessonsBlock}\n\n---\n\n${promptForClaude}`;
       }
 
