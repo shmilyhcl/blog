@@ -145,6 +145,7 @@ export default function Console({ status, onRefreshStatus }: ConsoleProps) {
   const [selectedRunId, setSelectedRunId] = useState('');
   const [subTasks, setSubTasks] = useState<any[]>([]);
   const [subTaskProgress, setSubTaskProgress] = useState<{ total: number; completed: number; pending: number; failed: number }>({ total: 0, completed: 0, pending: 0, failed: 0 });
+  const [todoList, setTodoList] = useState<any[]>([]);
   const [designDoc, setDesignDoc] = useState<{ content: string; path: string } | null>(null);
   const [acceptanceReport, setAcceptanceReport] = useState<{ content: string; path: string } | null>(null);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
@@ -326,15 +327,20 @@ export default function Console({ status, onRefreshStatus }: ConsoleProps) {
   // Fetch sub-task progress for a given run
   const fetchSubTasks = async (runId: string) => {
     try {
-      const [tasksRes, designRes, reportRes] = await Promise.all([
+      const [tasksRes, designRes, reportRes, todoRes] = await Promise.all([
         fetch(`/api/runs/${runId}/subtasks`),
         fetch(`/api/runs/${runId}/design`),
-        fetch(`/api/runs/${runId}/acceptance-report`)
+        fetch(`/api/runs/${runId}/acceptance-report`),
+        fetch(`/api/agent/runs/${runId}/todo`)
       ]);
       if (tasksRes.ok) {
         const data = await tasksRes.json();
         setSubTasks(data.tasks || []);
         setSubTaskProgress(data.progress || { total: 0, completed: 0, pending: 0, failed: 0 });
+      }
+      if (todoRes.ok) {
+        const todoData = await todoRes.json();
+        setTodoList(todoData.items || []);
       }
       if (designRes.ok) {
         const designData = await designRes.json();
@@ -2032,6 +2038,33 @@ export default function Console({ status, onRefreshStatus }: ConsoleProps) {
                       <div className="text-[10px] text-rose-600 font-bold uppercase mt-1">已失败</div>
                     </div>
                   </div>
+
+                  {/* To-Do List — Agent execution phases */}
+                  {todoList.length > 0 && (
+                    <div className="bg-slate-50 border-2 border-slate-900 rounded-none p-5">
+                      <h4 className="text-xs font-display font-black uppercase text-slate-900 mb-3">📋 Agent 执行阶段</h4>
+                      <div className="space-y-2">
+                        {todoList.map((item: any) => {
+                          const statusColors: Record<string, string> = {
+                            done: 'bg-emerald-100 border-emerald-500 text-emerald-700',
+                            in_progress: 'bg-blue-100 border-blue-500 text-blue-700',
+                            pending: 'bg-slate-100 border-slate-300 text-slate-500',
+                            skipped: 'bg-amber-100 border-amber-500 text-amber-700',
+                          };
+                          const statusEmoji: Record<string, string> = {
+                            done: '✅', in_progress: '🔄', pending: '⏳', skipped: '⏭️',
+                          };
+                          return (
+                            <div key={item.id} className={`flex items-center gap-3 px-3 py-2 border-l-4 rounded-none ${statusColors[item.status] || statusColors.pending}`}>
+                              <span className="text-sm">{statusEmoji[item.status] || '⏳'}</span>
+                              <span className="text-xs font-mono flex-1">{item.title}</span>
+                              <span className="text-[10px] font-bold uppercase">{item.status.replace('_', ' ')}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Progress bar */}
                   <div className="bg-white border-2 border-slate-900 rounded-none p-4">
