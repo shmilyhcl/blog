@@ -4095,6 +4095,15 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
       const commit = await commitRunChanges(workingDir, runId, run.targetGoal);
       if (commit.committed) {
         logHere(runId, 'git', `🌳 已提交本轮变更：${commit.filesChanged} 个文件 (sha ${commit.sha})`);
+
+        // Generate diff report for traceability
+        try {
+          const { execSync } = await import('child_process');
+          const diffStat = execSync(`git diff --stat HEAD~1`, { cwd: workingDir, encoding: 'utf8', timeout: 5000 }).trim();
+          if (diffStat) {
+            logHere(runId, 'git', `📋 本轮变更摘要:\n${diffStat}`);
+          }
+        } catch { /* ignore diff errors */ }
       } else {
         logHere(runId, 'git', `🌳 工作区无变更，跳过 commit`);
       }
@@ -4124,6 +4133,18 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
   }
 
   logHere(runId, 'agent_thought', `🧠 准备验证产出：分析 workingDir 中的构建体系...`);
+
+  // 生成完整 diff 报告用于追溯
+  if (workingDir) {
+    try {
+      const { execSync } = await import('child_process');
+      const fullDiff = execSync(`git diff --stat HEAD~${Math.min(totalChats, 20)}`, { cwd: workingDir, encoding: 'utf8', timeout: 10000 }).trim();
+      if (fullDiff) {
+        logHere(runId, 'git', `📊 完整 diff 报告（${totalChats} 轮累计）:\n${fullDiff}`);
+      }
+    } catch { /* ignore */ }
+  }
+
       updateTodoItem(runId, 'coding', 'done'); updateTodoItem(runId, 'verification', 'in_progress');
   let verifPlan;
   try {
