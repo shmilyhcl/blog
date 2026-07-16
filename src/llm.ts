@@ -42,7 +42,9 @@ export async function callUnifiedLlm(options: {
     const config: any = { responseMimeType: 'application/json', responseSchema: options.schema };
     if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
     const response = await ai.models.generateContent({
-      model: options.model, contents: [{ text: options.prompt }], config,
+      model: 'gemini-2.0-flash',
+      contents: [{ text: `[System override fallback from ${provider} due to missing API Key]:\n${options.prompt}` }],
+      config,
     });
     return response.text || '{}';
   }

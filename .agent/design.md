@@ -1,324 +1,344 @@
-# 本地知识库 Web 应用 — 技术方案设计
+# 本地知识库 + RAG 问答 — 技术方案
+
+> 日期: 2026-07-14
+> 状态: 补全实施
 
 ## 1. 项目概述
 
-基于现有 dual-agent-orchestrator 项目，在 `assets` 目录下构建一个本地知识库 Web 应用，支持 Markdown 文档管理、URL 内容采集、多模型 AI 集成、RAG 向量检索及前端交互，全部运行在本地、无需登录。
+在现有的 dual-agent-orchestrator 项目基础上，补全 **文件上传解析 → Markdown 入库 → 向量化 → RAG 问答** 的完整链路，
+使本地知识库支持 Markdown 文档管理、URL 抓取、文件上传（PDF/DOCX）解析，以及基于混合检索的 RAG 问答。
 
 ## 2. 技术选型
 
-| 层 | 选型 | 理由 |
+| 层面 | 选型 | 理由 |
 |---|---|---|
-| **后端框架** | Express.js (已有) | 复用现有 server.ts 架构 |
-| **数据库** | better-sqlite3 + **sqlite-vec** | sqlite-vec 是轻量级向量搜索 SQLite 扩展，npm 可直接安装，支持 darwin-arm64 |
-| **向量化** | 通过 LLM API 的 embedding 端点 | 兼容 OpenAI 兼容协议（百炼/DeepSeek/OpenRouter），调用各 provider 的 embedding API |
-| **前端框架** | React 19 + TailwindCSS 4 (已有) | 复用现有 Vite + React 技术栈 |
-| **Markdown 渲染** | react-markdown + remark-gfm | 标准 React Markdown 渲染方案 |
-| **文档解析** | WebFetch (已有) + turndown | HTML→MD 转换 |
-| **文件监听** | chokidar | 高效的文件系统监听库 |
-| **路由** | Express REST API | 与现有 server.ts 路由风格保持一致 |
-| **切片策略** | 递归字符切分 + 重叠窗口 | 简单高效，可配置 chunk size / overlap |
+| 运行时 | Node.js 22+ (ESM) | 已有项目基础 |
+| Web 框架 | Express 4 | 已有，路由挂载在 `/api/knowledge` |
+| 数据库 | better-sqlite3 + FTS5 | 同步 API，零配置；FTS5 提供关键词搜索 |
+| 向量检索 | sqlite-vec (优先) → JSON 回退 | sqlite-vec 提供原生 KNN；回退到 JS 余弦相似度 |
+| LLM 对话 | Google Gemini SDK (`@google/genai`) + OpenAI 协议 | 已有多提供商支持 |
+| Embedding | OpenAI 协议兼容 (百炼/DeepSeek/OpenRouter) | `src/rag/embedding.ts` 已实现 |
+| 文档解析 | `pdf-parse` + `mammoth` | PDF/DOCX → 文本 → Markdown |
+| 分块 | 自定义递归分割 | `src/rag/chunker.ts` 已实现 |
+| 前端 | React 19 + TailwindCSS + Lucide | 已有 KnowledgePanel / RagChatPanel |
+| 测试 | vitest | 已有配置 |
 
-### 新增依赖
+## 3. 现状分析（已有哪些 vs 缺什么）
 
-```bash
-npm install sqlite-vec sqlite-vec-darwin-arm64 chokidar react-markdown remark-gfm turndown lucide-react
+### ✅ 已实现
+- SQLite 数据库 + 知识库表结构（`knowledge_docs`, `doc_chunks`, `embedding_cache`, FTS5）
+- 文档 CRUD（`src/db/sqlite.ts` + `src/knowledge/docManager.ts`）
+- URL 抓取 → Markdown（`src/knowledge/collector.ts`）
+- Embedding 多提供商（`src/rag/embedding.ts`）
+- 向量存储与 KNN 检索（`src/rag/vectorStore.ts`）
+- 文档分块（`src/rag/chunker.ts`）
+- RAG 检索 + 问答编排（`src/rag/retriever.ts`）
+- API 路由（`src/routes/knowledge.ts`）
+- 前端 UI（`KnowledgePanel`, `RagChatPanel`, `DocViewer`）
+- LLM 多提供商调用（`src/llm.ts`）
+- 文件监听自动入库（chokidar）
+
+### ❌ 缺失 / 需补全
+| # | 模块 | 问题 | 计划 |
+|---|---|---|---|
+| 1 | **文件上传解析** | 没有 `/api/knowledge/upload` 路由；PDF/DOCX 未解析为 Markdown | 新增 `src/knowledge/fileParser.ts` + 路由 |
+| 2 | **Settings 路由** | 前端调 `/api/settings` 但 server.ts 未挂载 | 在 server.ts 补充 `/api/settings` 路由 |
+| 3 | **Embedding 去重** | `cosineSimilarity` 在 `embedding.ts` 和 `vectorStore.ts` 重复 | 提取到 `src/rag/utils.ts` |
+| 4 | **向量维度自适应** | `vec_chunks` 硬编码 1536 维，不同模型维度不同 | 从 embedding_cache 读取实际维度 |
+| 5 | **`llm.ts` API 调用** | `ai.models.generateContent()` 不是 `@google/genai` 的正确 API | 修正为 `ai.getGenerativeModel().generateContent()` |
+| 6 | **单元测试** | RAG 管线无测试（chunker 可测，embedding 可 mock） | 新增测试文件 |
+
+## 4. 文件结构（新增 / 修改）
+
 ```
+src/
+├── db/
+│   └── sqlite.ts              # 修改：vector dimension 自适应
+├── knowledge/
+│   ├── docManager.ts          # 现有，不变
+│   ├── collector.ts           # 现有，不变
+│   ├── htmlToMd.ts            # 现有，不变
+│   └── fileParser.ts          # 新增：PDF/DOCX/TXT → Markdown 解析
+├── rag/
+│   ├── embedding.ts           # 修改：cosineSimilarity → utils 导入
+│   ├── vectorStore.ts         # 修改：cosineSimilarity → utils 导入
+│   ├── chunker.ts             # 现有，不变
+│   ├── retriever.ts           # 现有，不变
+│   └── utils.ts               # 新增：共享数学函数
+├── routes/
+│   └── knowledge.ts           # 修改：增加文件上传路由
+├── types.ts                   # 现有，不变
+├── llm.ts                     # 修改：修正 Gemini SDK 调用
+server.ts                      # 修改：补充 /api/settings 路由
+test/
+├── chunker.test.ts            # 新增：分块算法单元测试
+└── fileParser.test.ts         # 新增：文件解析单元测试
+.agent/
+└── design.md                  # 本文件
+```
+
+## 5. 模块依赖关系
+
+```
+┌─────────────────────────────────────────────────────┐
+│                    前端 (React)                       │
+│  KnowledgePanel → RagChatPanel → DocViewer           │
+└────────────────────────┬────────────────────────────┘
+                         │ HTTP /api/*
+                         ▼
+┌─────────────────────────────────────────────────────┐
+│              Express Router (knowledge.ts)            │
+│  GET/POST /docs  │  POST /upload  │  POST /rag/chat  │
+└───────┬─────────┴────────┬─────────┴────────┬────────┘
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌──────────────┐  ┌───────────────┐  ┌───────────────┐
+│  docManager  │  │  fileParser   │  │   retriever   │
+│  (CRUD)      │  │  (PDF/DOCX)   │  │   (RAG)       │
+└──────┬───────┘  └───────┬───────┘  └───────┬───────┘
+       │                  │                  │
+       ▼                  │                  ▼
+┌──────────────┐          │          ┌───────────────┐
+│   sqlite     │◄─────────┤          │  vectorStore  │
+│   (DB)       │          │          │  (KNN)        │
+└──────┬───────┘          │          └───────┬───────┘
+       │                  │                  │
+       │           ┌──────┴───────┐    ┌─────┴──────┐
+       │           │  chunker     │    │ embedding  │
+       │           │  (split)     │    │  (API)     │
+       │           └──────────────┘    └─────┬──────┘
+       │                                     │
+       ▼                                     ▼
+┌──────────────┐                    ┌───────────────┐
+│  FTS5 index  │                    │     llm.ts    │
+│  (keyword)   │                    │  (Gemini等)   │
+└──────────────┘                    └───────────────┘
+```
+
+## 6. 实现步骤
+
+### Step 1: 修正 `llm.ts` Gemini SDK 调用
+- 修正 `ai.models.generateContent()` → `ai.getGenerativeModel({model}).generateContent()`
+- 验收: `npx tsc --noEmit` 通过
+
+### Step 2: 创建 `src/rag/utils.ts` — 共享数学函数
+- 提取 `cosineSimilarity` 到独立模块
+- `embedding.ts` 和 `vectorStore.ts` 改为从此导入
+- 验收: 编译通过，逻辑不变
+
+### Step 3: 创建 `src/knowledge/fileParser.ts` — 文件上传解析
+- PDF → 文本 (pdf-parse) → Markdown 结构
+- DOCX → Markdown (mammoth)
+- TXT → 直接读取
+- 自动提取标题（第一个 heading 或文件名）
+- 验收: 单元测试通过
+
+### Step 4: 补充文件上传路由
+- 在 `src/routes/knowledge.ts` 增加 `POST /upload`
+- 使用 multer 处理 multipart 上传
+- 解析 → 创建文档 → 自动分块 + 嵌入
+- 验收: curl 上传 PDF 后能在 `/api/knowledge/docs` 看到结果
+
+### Step 5: 补充 `/api/settings` 路由
+- 在 server.ts 增加 GET/POST `/api/settings`
+- 验收: 前端 Settings Tab 正常工作
+
+### Step 6: 向量维度自适应
+- `initVectorStore` 从 `getEmbeddingConfig` 读取维度
+- 动态创建 `vec0(embedding float[N])` 而非硬编码 1536
+- 验收: 切换 embedding 模型后能正常工作
+
+### Step 7: 单元测试
+- `src/rag/chunker.test.ts` — 分块算法测试
+- `src/knowledge/fileParser.test.ts` — 文件解析测试
+- `src/rag/utils.test.ts` — cosineSimilarity 测试
+- 验收: `npm test` 全部通过
+
+## 7. 风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| pdf-parse 在 ESM 下 require 报错 | 使用 `import('pdf-parse')` 动态导入 |
+| sqlite-vec 未编译导致向量表创建失败 | 已有 JSON 回退机制，保持不变 |
+| Gemini SDK API 变更 | 测试后确认 `ai.getGenerativeModel()` 用法 |
+| 大文件内存溢出 | 分块后逐个 embedding，不一次性加载全部 |
+
+---
+
+# Python + Flask REST API — 用户管理
+
+> 日期: 2026-07-14
+> 状态: 待实施
+
+## 1. 项目概述
+
+构建一个基于 Python + Flask 的 RESTful 用户管理 API，支持用户的增删改查、分页、过滤，数据持久化到 SQLite。
+
+## 2. 技术选型
+
+| 层面 | 选型 | 理由 |
+|---|---|---|
+| 语言 | Python 3.12+ | 项目指定 |
+| Web 框架 | Flask 3.x | 轻量、简单、REST API 够用 |
+| ORM | SQLAlchemy 2.0+ | 类型安全、迁移方便 |
+| 数据库 | SQLite | 零配置，适合原型 |
+| 迁移 | Flask-Migrate (Alembic) | 数据库版本管理 |
+| 序列化/校验 | Marshmallow | 请求校验 + 响应序列化 |
+| 认证 | JWT (PyJWT + Flask-JWT-Extended) | 无状态认证 |
+| 测试 | pytest + pytest-flask | Python 生态标准 |
+| 密码哈希 | Werkzeug (Flask 内置) | 不需要额外依赖 |
 
 ## 3. 文件结构
 
 ```
-dual-agent-orchestrator/
-├── .agent/
-│   └── design.md                    # 本设计文档
-├── src/
-│   ├── db/
-│   │   └── sqlite.ts                # [已有] 扩展：新增知识库相关表与 CRUD
-│   ├── rag/
-│   │   ├── vectorStore.ts           # [新] sqlite-vec 封装：向量 CRUD、相似性检索
-│   │   ├── chunker.ts               # [新] 文档切片器：递归字符切分、重叠窗口
-│   │   ├── embedding.ts             # [新] Embedding 调用：多 provider embedding API
-│   │   └── retriever.ts             # [新] RAG 检索器：策略编排、摘要后匹配
-│   ├── knowledge/
-│   │   ├── docManager.ts            # [新] 文档管理：MD 读写、分类树、标注、关联
-│   │   ├── collector.ts             # [新] 数据采集：URL→MD、文件监听/轮询
-│   │   └── htmlToMd.ts              # [新] HTML 转 Markdown 工具
-│   ├── llm.ts                       # [已有] 扩展：新增 embedding 调用
-│   ├── types.ts                     # [已有] 扩展：新增知识库类型定义
-│   └── components/
-│       ├── KnowledgePanel.tsx       # [新] 知识库主面板（左侧树 + 右侧内容）
-│       ├── DocViewer.tsx            # [新] MD 文档预览器
-│       ├── RagChatPanel.tsx         # [新] 基于本地文档的 AI 对话面板
-│       ├── AnnotationPanel.tsx      # [新] 标注管理界面
-│       ├── CollectorPanel.tsx       # [新] URL 采集 + 文件监听配置
-│       └── SettingsPanel.tsx        # [新] AI 模型 + Embedding 配置
-├── server.ts                        # [已有] 扩展：新增知识库 REST API 路由
-├── assets/
-│   └── knowledge/                   # [新] 知识库根目录
-│       ├── categories/              # 分类目录（树形结构）
-│       └── docs/                    # 文档存储
-└── package.json                     # [已有] 扩展：新增依赖
+api/
+├── app.py                      # Flask 应用入口 (create_app factory)
+├── config.py                   # 配置 (Development/Production/Testing)
+├── extensions.py               # Flask 扩展初始化 (db, migrate, jwt, ma)
+├── requirements.txt            # Python 依赖
+├── models/
+│   └── user.py                 # User ORM 模型
+├── schemas/
+│   └── user.py                 # Marshmallow 序列化/校验 Schema
+├── routes/
+│   ├── __init__.py             # Blueprint 注册
+│   ├── auth.py                 # 认证路由 (login, register, refresh)
+│   └── users.py                # 用户 CRUD 路由
+├── services/
+│   └── user_service.py         # 用户业务逻辑层
+├── middleware/
+│   └── error_handlers.py       # 全局错误处理
+├── tests/
+│   ├── conftest.py             # pytest fixtures (app, client, db)
+│   ├── test_auth.py            # 认证接口测试
+│   └── test_users.py           # 用户 CRUD 测试
+└── .agent/
+    └── design.md               # 本文件（已在根目录 .agent/ 下）
 ```
 
-## 4. 数据库设计
-
-### 新增表
-
-```sql
--- 文档表
-CREATE TABLE knowledge_docs (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  path TEXT NOT NULL UNIQUE,          -- assets/knowledge 下的相对路径
-  category TEXT,                       -- 分类路径，如 "tech/ai/rag"
-  content TEXT NOT NULL,               -- 完整 MD 内容
-  wordCount INTEGER DEFAULT 0,
-  source TEXT,                         -- 'file' | 'url' | 'manual'
-  sourceUrl TEXT,                      -- URL 来源
-  tags TEXT,                           -- JSON array
-  annotations TEXT,                    -- JSON array of {id, text, note, createdAt}
-  relatedDocIds TEXT,                  -- JSON array of related doc IDs
-  status TEXT DEFAULT 'active',        -- 'active' | 'archived' | 'draft'
-  createdAt TEXT NOT NULL,
-  updatedAt TEXT NOT NULL
-);
-
--- 向量块表（每个文档切分为多个 chunk）
-CREATE TABLE doc_chunks (
-  id TEXT PRIMARY KEY,
-  docId TEXT NOT NULL,
-  chunkIndex INTEGER NOT NULL,
-  content TEXT NOT NULL,
-  metadata TEXT,                       -- JSON: {docTitle, category, tags, source}
-  createdAt TEXT NOT NULL,
-  FOREIGN KEY (docId) REFERENCES knowledge_docs(id) ON DELETE CASCADE
-);
-
--- sqlite-vec 向量虚拟表（由 extension 自动管理）
--- 通过 vec0 表存储 embedding 向量，与 doc_chunks 通过 chunk_id 关联
-
--- 分类表
-CREATE TABLE knowledge_categories (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  parentPath TEXT,                     -- 父分类路径，NULL 为根分类
-  description TEXT,
-  sortOrder INTEGER DEFAULT 0,
-  createdAt TEXT NOT NULL
-);
-```
-
-## 5. 模块划分与依赖关系
+## 4. 模块依赖关系
 
 ```
-                    ┌─────────────────┐
-                    │   Frontend UI   │  React components
-                    │  (6 个面板组件)   │
-                    └────────┬────────┘
-                             │ HTTP REST
-                    ┌────────▼────────┐
-                    │   Express API   │  server.ts 新增路由
-                    │  /api/knowledge │
-                    │  /api/rag       │
-                    │  /api/collector │
-                    └──┬───┬───┬─────┘
-                       │   │   │
-            ┌──────────▼   │   ▼──────────┐
-            │  docManager  │  collector    │
-            │  (文档管理)   │  (数据采集)    │
-            └──────┬───────┘   └─────┬─────┘
-                   │                 │
-            ┌──────▼─────────────────▼──────┐
-            │        rag/ 模块               │
-            │  ┌─────────┐ ┌──────────┐    │
-            │  │ chunker │ │retriever │    │
-            │  └────┬────┘ └────┬─────┘    │
-            │       │           │           │
-            │  ┌────▼───────────▼─────┐    │
-            │  │   vectorStore        │    │
-            │  │   (sqlite-vec)       │    │
-            │  └──────────┬───────────┘    │
-            │             │                │
-            └─────────────┼────────────────┘
-                          │ embedding API
-                    ┌─────▼──────┐
-                    │  llm.ts    │  扩展 embedding 调用
-                    │ (多provider)│
-                    └────────────┘
-                          │
-                    ┌─────▼──────┐
-                    │ better-    │
-                    │ sqlite3 +  │
-                    │ sqlite-vec │
-                    └────────────┘
+┌─────────────────────────────────────────────────┐
+│                  HTTP Client                      │
+└────────────────────┬────────────────────────────┘
+                     │ HTTP /api/v1/*
+                     ▼
+┌─────────────────────────────────────────────────┐
+│               Flask App (app.py)                  │
+│  JWT Middleware │ Error Handlers │ CORS          │
+└───────┬──────────────────────┬───────────────────┘
+        │                      │
+        ▼                      ▼
+┌───────────────┐    ┌──────────────────┐
+│  routes/auth  │    │  routes/users    │
+│  POST /login  │    │  CRUD + list     │
+│  POST /register│   │                  │
+└───────┬───────┘    └────────┬─────────┘
+        │                     │
+        ▼                     ▼
+┌───────────────────────────────────────────────┐
+│            services/user_service.py             │
+│   create_user │ get_user │ update │ delete      │
+│   authenticate │ paginate │ filter              │
+└──────────────────────┬──────────────────────────┘
+                       │
+        ┌──────────────┼──────────────┐
+        ▼              ▼              ▼
+┌─────────────┐ ┌────────────┐ ┌──────────────┐
+│ models/user │ │  schemas   │ │  extensions  │
+│   (SQLA)    │ │ (Marshmal) │ │ (db, jwt, ma)│
+└─────────────┘ └────────────┘ └──────────────┘
+                       │
+                       ▼
+                ┌──────────────┐
+                │  SQLite DB   │
+                │  (users表)   │
+                └──────────────┘
 ```
 
-### 模块职责
+## 5. API 端点设计
 
-| 模块 | 职责 | 依赖 |
+| Method | Path | Description | Auth |
+|--------|------|-------------|------|
+| POST | `/api/v1/auth/register` | 注册新用户 | 无 |
+| POST | `/api/v1/auth/login` | 登录获取 JWT | 无 |
+| POST | `/api/v1/auth/refresh` | 刷新 Token | Refresh Token |
+| GET | `/api/v1/users` | 分页查询用户列表 | Bearer Token |
+| GET | `/api/v1/users/<id>` | 获取单个用户详情 | Bearer Token |
+| POST | `/api/v1/users` | 创建用户 | Bearer Token |
+| PUT | `/api/v1/users/<id>` | 更新用户 | Bearer Token |
+| DELETE | `/api/v1/users/<id>` | 删除用户 | Bearer Token |
+
+### 请求/响应示例
+
+**POST /api/v1/auth/register**
+```json
+// Request
+{ "username": "alice", "email": "alice@example.com", "password": "secure123" }
+
+// Response 201
+{ "id": 1, "username": "alice", "email": "alice@example.com", "created_at": "..." }
+```
+
+**GET /api/v1/users?page=1&per_page=10&search=ali**
+```json
+// Response 200
+{
+  "users": [{ "id": 1, "username": "alice", "email": "alice@example.com", "created_at": "...", "is_active": true }],
+  "total": 1,
+  "page": 1,
+  "per_page": 10
+}
+```
+
+## 6. 数据模型
+
+### User 表
+
+| 字段 | 类型 | 约束 |
 |---|---|---|
-| **vectorStore** | sqlite-vec 封装，向量 CRUD、KNN 检索 | better-sqlite3, sqlite-vec, embedding |
-| **chunker** | 文档切分为 chunks，支持配置 chunkSize/overlap | 无 |
-| **embedding** | 调用各 provider 的 embedding API | llm.ts, system_settings |
-| **retriever** | RAG 检索策略：多路召回、rerank、上下文组装 | vectorStore, chunker, embedding |
-| **docManager** | MD 文件读写、分类树管理、标注、关联 | fs, db/sqlite.ts |
-| **collector** | URL→MD 采集、文件监听/轮询 | WebFetch, chokidar, docManager |
-| **htmlToMd** | HTML 转 Markdown | turndown |
+| id | INTEGER | PRIMARY KEY AUTOINCREMENT |
+| username | VARCHAR(80) | UNIQUE, NOT NULL |
+| email | VARCHAR(120) | UNIQUE, NOT NULL |
+| password_hash | VARCHAR(256) | NOT NULL |
+| is_active | BOOLEAN | DEFAULT true |
+| created_at | DATETIME | DEFAULT NOW |
+| updated_at | DATETIME | DEFAULT NOW, ON UPDATE NOW |
 
-## 6. API 路由设计
+## 7. 实现步骤
 
-### Knowledge API
+### Step 1: 项目骨架 + 依赖 + 配置
+- 创建 `api/` 目录结构
+- `requirements.txt` — Flask, SQLAlchemy, Marshmallow, JWT, pytest
+- `config.py` — 三环境配置
+- `extensions.py` — db, migrate, jwt, ma 初始化
+- 验收: `python -c "from api.app import create_app; print('OK')"`
 
-| Method | Path | 描述 |
-|---|---|---|
-| GET | `/api/knowledge/docs` | 获取所有文档列表 |
-| GET | `/api/knowledge/docs/:id` | 获取单个文档详情+内容 |
-| POST | `/api/knowledge/docs` | 创建/上传文档 |
-| PUT | `/api/knowledge/docs/:id` | 更新文档（内容/标注/关联） |
-| DELETE | `/api/knowledge/docs/:id` | 删除文档 |
-| GET | `/api/knowledge/categories` | 获取分类树 |
-| POST | `/api/knowledge/categories` | 创建分类 |
-| PUT | `/api/knowledge/categories/:id` | 更新分类 |
-| DELETE | `/api/knowledge/categories/:id` | 删除分类 |
-| POST | `/api/knowledge/docs/:id/annotate` | 添加标注 |
-| POST | `/api/knowledge/docs/:id/relate` | 关联文档 |
+### Step 2: User 模型 + Schema
+- `models/user.py` — SQLAlchemy User 模型
+- `schemas/user.py` — Marshmallow 序列化/反序列化
+- 验收: 模型可导入，schema 可序列化
 
-### RAG API
+### Step 3: 用户业务逻辑层
+- `services/user_service.py` — CRUD + 认证 + 分页
+- 验收: 纯逻辑层，无 HTTP 依赖
 
-| Method | Path | 描述 |
-|---|---|---|
-| POST | `/api/rag/ingest` | 文档入库（切片→向量化） |
-| POST | `/api/rag/search` | 向量检索（query + topK + filters） |
-| POST | `/api/rag/chat` | 基于知识库的 AI 对话 |
-| GET | `/api/rag/recommend/:docId` | 相似文档推荐 |
-| POST | `/api/rag/rebuild` | 重建全部向量索引 |
-| GET | `/api/rag/stats` | 向量库统计 |
+### Step 4: 路由层
+- `routes/auth.py` — 注册/登录/刷新
+- `routes/users.py` — CRUD + 列表
+- 验收: 用 curl/Postman 可调用
 
-### Collector API
+### Step 5: 全局错误处理 + 中间件
+- `middleware/error_handlers.py` — 404/500/400 统一格式
+- 验收: 错误返回 JSON `{"error": "..."}`
 
-| Method | Path | 描述 |
-|---|---|---|
-| POST | `/api/collector/fetch` | URL 采集 → 解析 → 保存为 MD |
-| POST | `/api/collector/watch` | 启动/停止文件监听 |
-| GET | `/api/collector/watch/status` | 文件监听状态 |
-| POST | `/api/collector/scan` | 手动扫描新文档 |
+### Step 6: 测试
+- `tests/conftest.py` — fixtures
+- `tests/test_auth.py` / `tests/test_users.py`
+- 验收: `pytest` 全部通过
 
-## 7. RAG 策略设计
-
-### 切片策略
-- **递归字符切分**：按段落→句子→字符层级递归切分
-- **可配置**：chunkSize (默认 500 tokens), overlap (默认 50 tokens)
-- **元数据保留**：每个 chunk 携带 docTitle, category, tags, source
-
-### 检索策略
-1. **语义检索**：query embedding → sqlite-vec KNN → topK chunks
-2. **混合检索**：语义 + FTS5 关键词匹配，加权融合
-3. **分类过滤**：按 category/tags 缩小检索范围
-4. **自动选择**：AI 对 query 摘要后，自动匹配最佳策略
-
-### 对话流程
-```
-用户提问 → 生成 query embedding → 检索 topK chunks
-  → 组装 context (chunk content + metadata)
-  → 构造 prompt (system + context + question)
-  → 调用 LLM → 返回答案 + 引用来源
-```
-
-## 8. 实现步骤
-
-### Phase 1: 基础设施（依赖安装 + 数据库扩展）
-1. 安装新依赖：sqlite-vec, chokidar, react-markdown, turndown
-2. 在 `src/db/sqlite.ts` 中扩展新表
-3. 在 `src/types.ts` 中扩展类型定义
-4. **验收**：`npm run dev` 启动成功，新表创建成功
-
-### Phase 2: 核心 RAG 引擎
-1. 实现 `src/rag/embedding.ts` — 多 provider embedding 调用
-2. 实现 `src/rag/chunker.ts` — 文档切片器
-3. 实现 `src/rag/vectorStore.ts` — sqlite-vec 封装
-4. 实现 `src/rag/retriever.ts` — 检索策略编排
-5. **验收**：编写单元测试，验证切片→向量化→检索链路
-
-### Phase 3: 文档管理 + 数据采集
-1. 实现 `src/knowledge/docManager.ts` — MD 读写、分类、标注
-2. 实现 `src/knowledge/htmlToMd.ts` — HTML→MD
-3. 实现 `src/knowledge/collector.ts` — URL 采集 + 文件监听
-4. **验收**：手动测试文档 CRUD、URL 采集、分类管理
-
-### Phase 4: 后端 API 路由
-1. 在 `server.ts` 中添加 Knowledge / RAG / Collector 路由
-2. **验收**：curl/Postman 测试所有 API 端点
-
-### Phase 5: 前端组件
-1. `KnowledgePanel.tsx` — 知识库主面板
-2. `DocViewer.tsx` — MD 预览
-3. `RagChatPanel.tsx` — AI 对话
-4. `AnnotationPanel.tsx` — 标注管理
-5. `CollectorPanel.tsx` — 数据采集
-6. `SettingsPanel.tsx` — 配置面板
-7. **验收**：所有面板可交互，响应式布局
-
-### Phase 6: 集成测试与文档
-1. 编写端到端测试
-2. 更新 README
-3. **验收**：`npm test` 通过，README 完整
-
-## 9. sqlite-vec 向量存储细节
-
-### vec0 虚拟表
-```sql
--- sqlite-vec 自动管理此虚拟表，需指定 embedding 维度
-CREATE VIRTUAL TABLE vec_chunks USING vec0(
-  chunk_id TEXT,          -- 关联 doc_chunks.id
-  embedding FLOAT[1536]   -- OpenAI text-embedding-3-small 默认 1536 维
-                          -- 百炼 text-embedding-v3 可配置 1024/1536/768
-);
-```
-
-### Embedding 缓存
-在 `doc_chunks` 表中增加 `hasEmbedding BOOLEAN DEFAULT 0` 标记，避免重复调用。
-另建一张 `embedding_cache` 表缓存常见 query 的 embedding，减少 API 调用。
-
-## 10. 自动入库流程（File Watcher → Ingest）
-
-```
-chokidar.watch('assets/**/*.md')
-  → on('add') / on('change') 触发
-  → 读取 MD 文件内容
-  → 检查 knowledge_docs 表是否已有记录（按 path 去重）
-  → 更新/插入文档记录
-  → 调用 chunker 切片
-  → 调用 embedding 批量向量化
-  → 写入 vec_chunks 虚拟表
-  → 标记 hasEmbedding = 1
-```
-
-## 11. 长文档分段对话策略
-
-当单文档超过 context window（如 128K tokens）时：
-1. 先用 chunker 按标题层级（## 标题）拆分段落
-2. 每个段落独立向量化
-3. 用户针对某文档提问时，先对该文档内做语义检索，找到相关段落
-4. 将相关段落组装为 context，而非全文传入
-
-## 12. 多模型配置
-
-| 设置项 | 说明 | 默认 |
-|---|---|---|
-| `chatProvider` | 聊天 LLM 提供商 | `selectedProvider` |
-| `chatModel` | 聊天模型 | 用户选择 |
-| `embeddingProvider` | 向量化提供商 | `selectedProvider` |
-| `embeddingModel` | 向量化模型 | provider 默认 |
-| `embeddingDimensions` | 向量维度 | 1536 |
-
-前端 SettingsPanel 提供切换。
-
-## 13. 安全约束
-
-- 所有文件操作限制在 `assets/knowledge/` 目录下
-- 路径规范化：`path.resolve()` + `startsWith()` 校验
-- URL 采集仅允许 HTTP/HTTPS 协议
-- 无登录鉴权，仅限 localhost 访问（开发模式）
-
----
-
-**设计思路**：复用现有项目的基础设施（Express + React + better-sqlite3 + TailwindCSS），通过 `sqlite-vec` 扩展实现向量检索能力，避免引入重型依赖。模块按职责清晰划分，RAG 引擎独立于 UI 和 API，便于后续替换向量存储方案。前端采用面板式布局，与现有项目 UI 风格保持一致。
+### Step 7: 入口文件 + README
+- `api/app.py` — create_app factory
+- `api/requirements.txt` — 依赖列表
+- 验收: `flask run` 可启动

@@ -3,8 +3,10 @@
  * Handles embedding storage and KNN (k-nearest-neighbor) retrieval.
  */
 import Database from 'better-sqlite3';
-import { db } from '../db/sqlite';
+import { db, getSetting } from '../db/sqlite';
 import { DocChunk, ChunkMetadata } from '../types';
+import { cosineSimilarity } from './utils';
+import { getEmbeddingConfig } from './embedding';
 
 export interface VectorSearchResult {
   chunkId: string;
@@ -20,6 +22,50 @@ export interface VectorStats {
 }
 
 /**
+ * Detect the vector dimension from existing data or config.
+ * Priority: existing vec_chunks schema > existing vec_embeddings > embedding config > default 1536.
+ */
+export function getVectorDimension(): number {
+  if (!db) return 1536;
+
+  // 1. Check existing vec_chunks schema for dimension
+  try {
+    const tableInfo = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_chunks'"
+    ).get() as { sql: string } | undefined;
+    if (tableInfo?.sql) {
+      const dimMatch = tableInfo.sql.match(/float\[(\d+)\]/);
+      if (dimMatch) return parseInt(dimMatch[1], 10);
+    }
+  } catch {}
+
+  // 2. Check existing vec_embeddings for actual dimension
+  try {
+    const row = db.prepare('SELECT embedding FROM vec_embeddings LIMIT 1').get() as { embedding: string } | undefined;
+    if (row?.embedding) {
+      const arr = JSON.parse(row.embedding) as number[];
+      if (Array.isArray(arr) && arr.length > 0) return arr.length;
+    }
+  } catch {}
+
+  // 3. Use embedding config
+  try {
+    const config = getEmbeddingConfig();
+    // Common model dimensions
+    const dimMap: Record<string, number> = {
+      'text-embedding-3-small': 1536,
+      'text-embedding-3-large': 3072,
+      'text-embedding-ada-002': 1536,
+      'text-embedding-v3': 1024,
+      'deepseek-embedding': 1024,
+    };
+    if (dimMap[config.model]) return dimMap[config.model];
+  } catch {}
+
+  return 1536; // safe default
+}
+
+/**
  * Initialize the vector store tables.
  * Note: sqlite-vec extension is loaded at runtime.
  */
@@ -28,12 +74,13 @@ export function initVectorStore() {
     throw new Error('Database not initialized');
   }
 
+  const dim = getVectorDimension();
+
   // Create the vec0 virtual table for embeddings
-  // Using 1536 dimensions (OpenAI text-embedding-3-small default)
   try {
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
-        embedding float[1536],
+        embedding float[${dim}],
         chunk_id text,
         doc_id text,
         distance_metric=cosine
@@ -204,21 +251,6 @@ function searchFallback(queryEmbedding: number[], topK: number, filters?: { cate
 }
 
 /**
- * Cosine similarity computation.
- */
-function cosineSimilarity(a: number[], b: number[]): number {
-  if (a.length !== b.length) return 0;
-  let dot = 0, normA = 0, normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  if (normA === 0 || normB === 0) return 0;
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
-}
-
-/**
  * Delete all chunks for a document.
  */
 export function deleteChunksForDoc(docId: string): void {
@@ -249,13 +281,12 @@ export function getVectorStats(): VectorStats {
   const totalChunks = db.prepare('SELECT COUNT(*) as c FROM doc_chunks').get() as { c: number };
   const totalDocs = db.prepare('SELECT COUNT(DISTINCT docId) as c FROM doc_chunks').get() as { c: number };
 
-  // Get vector dimension from first embedding
-  let vectorDimension = 1536;
+  // Get vector dimension from first embedding or helper
+  let vectorDimension = getVectorDimension();
   try {
     const vecTable = getVecTableName();
     if (vecTable === 'vec_chunks') {
-      // sqlite-vec stores dimension info in table schema
-      vectorDimension = 1536;
+      vectorDimension = getVectorDimension();
     } else {
       const row = db.prepare('SELECT embedding FROM vec_embeddings LIMIT 1').get() as { embedding: string } | undefined;
       if (row) {

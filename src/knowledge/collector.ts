@@ -43,6 +43,16 @@ export async function fetchUrl(url: string): Promise<{ title: string; content: s
 
     const html = await response.text();
 
+    // Detect anti-bot probe pages (Cloudflare, Tencent, etc.)
+    const isProbePage = /probe\.js|cloudflare|challenge-platform|__cf_chl/i.test(html)
+      && !html.includes('read-content')
+      && html.replace(/<[^>]+>/g, '').trim().length < 200;
+
+    if (isProbePage) {
+      // Fallback: use jina.ai reader which handles JS anti-bot
+      return await fetchWithJinaFallback(url);
+    }
+
     // Extract title
     const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
     const title = titleMatch ? titleMatch[1].trim() : parsed.hostname + parsed.pathname;
@@ -85,7 +95,9 @@ export async function fetchUrl(url: string): Promise<{ title: string; content: s
 
     return { title, content: markdown };
   } catch (err: any) {
-    return { title: '', content: '', error: err.message || 'Failed to fetch URL' };
+    // Direct fetch failed — try Jina reader as fallback
+    console.log(`[collector] Direct fetch failed for ${url}, trying Jina reader fallback`);
+    return await fetchWithJinaFallback(url);
   }
 }
 
@@ -374,6 +386,35 @@ export async function generateSummary(docId: string): Promise<{ summary: string;
 }
 
 // ─── Internal Helpers ───────────────────────────────────────────────────────
+
+/**
+ * Fetch URL via jina.ai reader — handles JS-rendered and anti-bot pages.
+ */
+async function fetchWithJinaFallback(url: string): Promise<{ title: string; content: string; error?: string }> {
+  try {
+    const jinaRes = await fetch(`https://r.jina.ai/${url}`, {
+      headers: { 'Accept': 'text/plain', 'X-Timeout': '15' },
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!jinaRes.ok) {
+      return { title: '', content: '', error: `Jina reader failed: ${jinaRes.status}` };
+    }
+    let rawContent = await jinaRes.text();
+    // Strip jina's metadata headers (Title/URL/Published/Markdown Content:)
+    let cleanContent = rawContent.replace(/^(?:Title|URL Source|Published Time|Markdown Content|Content):[^\n]*\n?/gm, '').trim();
+    // Remove trailing numeric artifacts (common from Chinese novel sites)
+    cleanContent = cleanContent.replace(/\s*\d+\n/g, '\n').trim();
+    // Extract title from jina's Title header
+    const titleMatch = rawContent.match(/^Title:\s*(.+)$/m);
+    const title = titleMatch ? titleMatch[1].trim() : new URL(url).hostname;
+    if (cleanContent.length < 50) {
+      return { title, content: '', error: 'Extracted content too short via Jina reader' };
+    }
+    return { title, content: cleanContent.slice(0, 100000) };
+  } catch (err: any) {
+    return { title: '', content: '', error: `Jina reader error: ${err.message}` };
+  }
+}
 
 async function handleFileChange(event: string, filePath: string): Promise<void> {
   if (!filePath.endsWith('.md')) return;

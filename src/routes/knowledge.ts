@@ -3,11 +3,32 @@
  * Mounted at /api/knowledge, /api/rag, /api/collector from server.ts.
  */
 import express from 'express';
+import multer from 'multer';
+import path from 'path';
+import fs from 'fs';
 
 const router = express.Router();
 
+// File upload config
+const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads', 'knowledge');
+if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+const upload = multer({
+  dest: UPLOADS_DIR,
+  limits: { fileSize: 50 * 1024 * 1024 }, // 50MB max
+  fileFilter: (_req, file, cb) => {
+    const allowed = ['.pdf', '.docx', '.txt', '.md'];
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (allowed.includes(ext)) {
+      cb(null, true);
+    } else {
+      cb(new Error(`不支持的文件类型: ${ext}。支持: ${allowed.join(', ')}`));
+    }
+  },
+});
+
 // Dynamically loaded dependencies (ESM-safe)
-let kb: any, docManager: any, collector: any, retriever: any;
+let kb: any, docManager: any, collector: any, retriever: any, fileParser: any;
 
 async function ensureLoaded() {
   if (!kb) {
@@ -15,6 +36,7 @@ async function ensureLoaded() {
     docManager = await import('../knowledge/docManager');
     collector = await import('../knowledge/collector');
     retriever = await import('../rag/retriever');
+    fileParser = await import('../knowledge/fileParser');
   }
 }
 
@@ -203,6 +225,107 @@ router.post('/knowledge/ingest/:id', async (req, res) => {
   const result = await collector.ingestDocument(req.params.id);
   if (result.error) return res.status(400).json({ error: result.error });
   res.json({ chunks: result.chunks });
+});
+
+// ─── File Upload API ──────────────────────────────────────────────────────
+
+router.post('/upload', upload.single('file'), async (req, res) => {
+  await ensureLoaded();
+  try {
+    const file = req.file;
+    if (!file) return res.status(400).json({ error: '没有上传文件' });
+
+    const { category, tags: tagsStr } = req.body;
+    const tags = tagsStr ? tagsStr.split(',').map((t: string) => t.trim()).filter(Boolean) : [];
+
+    // Parse file to Markdown
+    const { title, content } = await fileParser.parseFile(file.path);
+
+    // Generate unique path
+    const slug = title
+      .toLowerCase()
+      .replace(/[^\w\s一-鿿-]/g, '')
+      .replace(/\s+/g, '-')
+      .substring(0, 80);
+    const timestamp = Date.now();
+    const docPath = `docs/${slug}_${timestamp}.md`;
+
+    // Check if doc already exists
+    const existing = kb.getKnowledgeDocByPath(docPath);
+    let docId: string;
+
+    if (existing) {
+      docId = existing.id;
+      kb.updateKnowledgeDoc(docId, { content, title, source: 'file', sourceUrl: null });
+    } else {
+      docId = `doc_${timestamp}_${Math.random().toString(36).substring(2, 9)}`;
+      kb.createKnowledgeDoc({
+        id: docId,
+        title,
+        path: docPath,
+        category: category || null,
+        content,
+        source: 'file',
+        sourceUrl: null,
+        tags,
+        status: 'active',
+      });
+    }
+
+    // Ingest: chunk + embed
+    const ingestResult = await collector.ingestDocument(docId);
+
+    // Clean up uploaded file
+    try { fs.unlinkSync(file.path); } catch {}
+
+    res.json({
+      docId,
+      title,
+      path: docPath,
+      chunks: ingestResult.chunks,
+      ingestError: ingestResult.error,
+    });
+  } catch (e: any) {
+    // Clean up on error
+    if (req.file?.path) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+    }
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Batch upload
+router.post('/upload/batch', upload.array('files', 10), async (req, res) => {
+  await ensureLoaded();
+  const files = req.files as Express.Multer.File[] | undefined;
+  if (!files || files.length === 0) return res.status(400).json({ error: '没有上传文件' });
+
+  const { category, tags: tagsStr } = req.body;
+  const tags = tagsStr ? tagsStr.split(',').map((t: string) => t.trim()).filter(Boolean) : [];
+  const results: Array<{ docId: string; title: string; error?: string }> = [];
+
+  for (const file of files) {
+    try {
+      const { title, content } = await fileParser.parseFile(file.path);
+      const slug = title.toLowerCase().replace(/[^\w\s一-鿿-]/g, '').replace(/\s+/g, '-').substring(0, 80);
+      const docPath = `docs/${slug}_${Date.now()}_${Math.random().toString(36).substring(2, 5)}.md`;
+      const docId = `doc_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
+      kb.createKnowledgeDoc({
+        id: docId, title, path: docPath, category: category || null,
+        content, source: 'file', tags, status: 'active',
+      });
+
+      const ingestResult = await collector.ingestDocument(docId);
+      try { fs.unlinkSync(file.path); } catch {}
+
+      results.push({ docId, title, error: ingestResult.error });
+    } catch (e: any) {
+      results.push({ docId: '', title: file.originalname, error: e.message });
+    }
+  }
+
+  res.json({ uploaded: results.length, results });
 });
 
 export default router;

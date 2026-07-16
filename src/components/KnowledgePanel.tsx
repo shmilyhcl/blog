@@ -537,12 +537,12 @@ function SettingsTab() {
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
-    fetch('/api/settings').then(r => r.json()).then(d => setSettings(d.settings || {})).catch(() => {});
+    fetch('/api/settings/kv').then(r => r.json()).then(d => setSettings(d.settings || {})).catch(() => {});
   }, []);
 
   const handleSave = async (key: string, value: string) => {
     try {
-      await fetch('/api/settings', {
+      await fetch('/api/settings/kv', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ key, value }),
