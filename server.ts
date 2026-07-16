@@ -155,6 +155,49 @@ app.get('/api/agent/runs/:id/todo', (req, res) => {
   res.json(todo);
 });
 
+// API Route 1d: Agent Real-time Status (combined view)
+app.get('/api/agent/runs/:id/status', (req, res) => {
+  const run = getRun(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Run not found' });
+  const logs = getLogs(req.params.id);
+  const todo = getTodoList(req.params.id);
+  const subTasks = getSubTasks(req.params.id);
+  const metrics = getMetrics();
+
+  // Find current active phase from todo
+  const activePhase = todo?.items.find(i => i.status === 'in_progress')?.title || '未知';
+  const completedPhases = todo?.items.filter(i => i.status === 'done').length || 0;
+
+  // Get latest log entries
+  const recentLogs = logs.slice(-10).map(l => ({
+    sender: l.sender,
+    message: l.message.slice(0, 200),
+    timestamp: l.timestamp
+  }));
+
+  res.json({
+    run: {
+      id: run.id, status: run.status, targetGoal: run.targetGoal.slice(0, 100),
+      currentChats: run.currentChats, currentTokens: run.currentTokens,
+      maxTime: run.maxTime, maxChats: run.maxChats,
+      createdAt: run.createdAt, updatedAt: run.updatedAt,
+      workingDir: run.workingDir
+    },
+    todo: todo?.items || [],
+    activePhase,
+    completedPhases,
+    totalPhases: todo?.items.length || 0,
+    subTasks: subTasks.map(t => ({ id: t.id, title: t.title, status: t.status })),
+    recentLogs,
+    metrics: {
+      totalApiCalls: metrics.totalApiCalls,
+      totalTokens: metrics.totalTokensConsumed,
+      totalCostUsd: metrics.totalCostUsd,
+      avgRoundDurationMs: (metrics as any).avgRoundDurationMs
+    }
+  });
+});
+
 // API Route 2: MCP tools
 app.get('/api/mcp/tools', (req, res) => {
   res.json({ tools: mcpToolsList });
@@ -202,6 +245,28 @@ app.get('/api/agent/runs/:id', (req, res) => {
   }
 
   res.json({ run, logs: filteredLogs, total: logs.length, filtered: filteredLogs.length });
+});
+
+// API Route 3b: Log Search — full-text search with pagination
+app.get('/api/agent/runs/:id/logs', (req, res) => {
+  const logs = getLogs(req.params.id);
+  const { q, sender, limit = 50, offset = 0 } = req.query;
+
+  let filtered = logs;
+  if (sender) filtered = filtered.filter(l => l.sender === sender);
+  if (q) {
+    const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
+    filtered = filtered.filter(l => terms.some(t => l.message.toLowerCase().includes(t)));
+  }
+
+  const total = filtered.length;
+  const pagedLogs = filtered.slice(Number(offset), Number(offset) + Number(limit));
+
+  res.json({
+    logs: pagedLogs, total, limit: Number(limit), offset: Number(offset),
+    // Sender breakdown for filtering UI
+    senders: [...new Set(logs.map(l => l.sender))].sort()
+  });
 });
 
 app.post('/api/agent/runs', (req, res) => {
@@ -815,12 +880,21 @@ app.get('/api/settings', (req, res) => {
     hasOpenrouterKey: !!getSetting('openrouter_api_key', '') || !!process.env.OPENROUTER_API_KEY,
     hasDashscopeKey: !!getSetting('dashscope_api_key', '') || !!process.env.DASHSCOPE_API_KEY,
     hasFeishuWebhook: !!getSetting('feishu_webhook_url', ''),
-    apiKeyState: process.env.GEMINI_API_KEY ? 'CONFIGURED' : 'UNCONFIGURED'
+    apiKeyState: process.env.GEMINI_API_KEY ? 'CONFIGURED' : 'UNCONFIGURED',
+    // Agent advanced config
+    codingModel: getSetting('codingModel', ''),
+    reviewModel: getSetting('reviewModel', ''),
+    researchModel: getSetting('researchModel', ''),
+    maxRetries: getSetting('maxRetries', '2'),
+    fallbackProvider: getSetting('fallbackProvider', 'openai-api'),
   });
 });
 
 app.post('/api/settings', (req, res) => {
-  const { provider, model, googleKey, deepseekKey, deepseekUrl, openaiKey, openaiUrl, openrouterKey, openrouterUrl, dashscopeKey, dashscopeUrl, feishuWebhook } = req.body;
+  const { provider, model, googleKey, deepseekKey, deepseekUrl, openaiKey, openaiUrl, openrouterKey, openrouterUrl, dashscopeKey, dashscopeUrl, feishuWebhook,
+    // Agent advanced config
+    codingModel, reviewModel, researchModel, maxRetries, fallbackProvider
+  } = req.body;
   if (provider) setSetting('selectedProvider', provider);
   if (model) setSetting('selectedModel', model);
   // Only overwrite stored keys when a non-empty value is provided
@@ -829,6 +903,12 @@ app.post('/api/settings', (req, res) => {
   if (deepseekUrl !== undefined) setSetting('deepseek_api_url', deepseekUrl);
   if (openaiKey) setSetting('openai_api_key', openaiKey);
   if (openaiUrl !== undefined) setSetting('openai_api_url', openaiUrl);
+  // Agent config
+  if (codingModel) setSetting('codingModel', codingModel);
+  if (reviewModel) setSetting('reviewModel', reviewModel);
+  if (researchModel) setSetting('researchModel', researchModel);
+  if (maxRetries) setSetting('maxRetries', maxRetries);
+  if (fallbackProvider) setSetting('fallbackProvider', fallbackProvider);
   if (openrouterKey) setSetting('openrouter_api_key', openrouterKey);
   if (openrouterUrl !== undefined) setSetting('openrouter_api_url', openrouterUrl);
   if (dashscopeKey) setSetting('dashscope_api_key', dashscopeKey);

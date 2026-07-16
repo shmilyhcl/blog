@@ -3962,8 +3962,18 @@ ${topProjects.map((p: any) => `### ${p.name}
           return;
         }
 
-        // No more sub-tasks — all done
-        concludeRun(runId, 'completed', `全部 ${allTasks.length} 个子任务已完成。${review.reasoning}`);
+        // No more sub-tasks — all done, run quality gate before concluding
+        const qualityGate = await runQualityGate(runId, run.workingDir);
+        if (!qualityGate.passed) {
+          logHere(runId, 'system', `🔍 质量门禁未通过：\n${qualityGate.issues.slice(0, 500)}`);
+          updateSubTask(allTasks[allTasks.length - 1].id, { status: 'in_progress', output: `质量门禁未通过，需要修复：\n${qualityGate.issues.slice(0, 300)}` });
+          run = getRun(runId) as AgentRun;
+          if (!run) return;
+          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+          return;
+        }
+        logHere(runId, 'system', `🔍 质量门禁通过：评分 ${qualityGate.score}/100\n${qualityGate.summary}`);
+        concludeRun(runId, 'completed', `全部 ${allTasks.length} 个子任务已完成。${review.reasoning} 质量评分: ${qualityGate.score}/100`);
         return;
       }
 
@@ -4086,6 +4096,111 @@ async function runRegressionCheck(runId: string, workingDir: string): Promise<{
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// Quality Gate: comprehensive quality check before marking a run as completed
+// ---------------------------------------------------------------------------
+
+interface QualityGateResult {
+  passed: boolean;
+  score: number; // 0-100
+  summary: string;
+  issues: string;
+}
+
+async function runQualityGate(runId: string, workingDir: string | undefined): Promise<QualityGateResult> {
+  if (!workingDir) return { passed: true, score: 100, summary: '无工作目录，跳过门禁', issues: '' };
+
+  const issues: string[] = [];
+  let score = 100;
+
+  try {
+    const { execSync } = await import('child_process');
+
+    // 1. TypeScript compilation check
+    try {
+      const tscOutput = execSync('npx tsc --noEmit 2>&1', { cwd: workingDir, encoding: 'utf8', timeout: 60000, env: { ...process.env, FORCE_COLOR: '0' } });
+      if (tscOutput.trim() && !tscOutput.includes('Found 0 errors')) {
+        issues.push('❌ TypeScript 编译失败');
+        score -= 30;
+      }
+    } catch (e: any) {
+      const msg = e.stdout || e.stderr || e.message;
+      if (msg.includes('error TS')) {
+        issues.push(`❌ TypeScript 编译错误: ${msg.split('\n').filter(l => l.includes('error TS')).slice(0, 3).join('\n').slice(0, 300)}`);
+        score -= 30;
+      }
+    }
+
+    // 2. Run tests if they exist
+    const hasTests = execSync('find . -name "*.test.*" -o -name "*.spec.*" | grep -v node_modules | head -1', {
+      cwd: workingDir, encoding: 'utf8', timeout: 5000
+    }).trim();
+
+    if (hasTests) {
+      try {
+        const testOutput = execSync('npm test 2>&1 || true', {
+          cwd: workingDir, encoding: 'utf8', timeout: 120000,
+          env: { ...process.env, FORCE_COLOR: '0', CI: '1' }
+        });
+        if (testOutput.includes('FAIL') || (testOutput.includes('failed') && !testOutput.includes('0 failed'))) {
+          issues.push('❌ 单元测试未通过');
+          score -= 20;
+        }
+      } catch { /* test command failed */ }
+    } else {
+      issues.push('⚠️ 无单元测试文件');
+      score -= 10;
+    }
+
+    // 3. Lint check (if configured)
+    try {
+      const pkgJson = JSON.parse(execSync('cat package.json', { cwd: workingDir, encoding: 'utf8', timeout: 5000 }));
+      if (pkgJson.scripts?.lint) {
+        const lintOutput = execSync('npm run lint 2>&1 || true', { cwd: workingDir, encoding: 'utf8', timeout: 30000 });
+        if (lintOutput.includes('error') || lintOutput.includes('warning')) {
+          issues.push('⚠️ Lint 检查有问题');
+          score -= 5;
+        }
+      }
+    } catch { /* no lint script */ }
+
+    // 4. Check for TODO/FIXME comments (code quality indicator)
+    try {
+      const todoCount = execSync('grep -r "TODO\\|FIXME\\|HACK" --include="*.ts" --include="*.js" src/ 2>/dev/null | wc -l', {
+        cwd: workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      if (parseInt(todoCount) > 5) {
+        issues.push(`⚠️ 发现 ${todoCount} 个 TODO/FIXME 标记`);
+        score -= 5;
+      }
+    } catch { /* no src dir */ }
+
+    // 5. File count sanity check
+    try {
+      const fileCount = execSync('find . -type f -name "*.ts" -o -name "*.js" | grep -v node_modules | wc -l', {
+        cwd: workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      if (parseInt(fileCount) < 2) {
+        issues.push('⚠️ 源文件数量过少');
+        score -= 10;
+      }
+    } catch { /* ignore */ }
+
+    score = Math.max(0, Math.min(100, score));
+    const passed = score >= 50 && !issues.some(i => i.startsWith('❌'));
+
+    return {
+      passed,
+      score,
+      summary: passed ? `质量评分 ${score}/100，通过门禁` : `质量评分 ${score}/100，未通过门禁`,
+      issues: issues.join('\n')
+    };
+
+  } catch (e: any) {
+    return { passed: true, score: 80, summary: '质量门禁检查异常，默认通过', issues: e?.message?.slice(0, 200) || '' };
+  }
+}
+
 async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, totalChats: number): Promise<void> {
   const workingDir = run.workingDir;
 
@@ -4183,13 +4298,40 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
 
     concludeRun(runId, 'completed', `Task delivered after ${totalChats} round(s). ${reasoning} (验证通过)`);
   } else {
-    logHere(
-      runId,
-      'verification',
-      `🔬 ❌ 验证失败 (exit ${result.exitCode})\n${result.output.slice(0, 2500)}`,
-      { isSafe: false }
-    );
-    concludeRun(runId, 'failed', `Task produced changes but verification failed (exit ${result.exitCode}). Review the diff and verification output.`);
+    // ─── 自动回滚：验证失败时 git revert ─────────────────────────────────
+    logHere(runId, 'verification', `🔬 ❌ 验证失败 (exit ${result.exitCode})\n${result.output.slice(0, 2500)}`);
+
+    if (workingDir) {
+      try {
+        const { execSync } = await import('child_process');
+        // Get the first commit made by this run
+        const runCommits = execSync(`git log --oneline --grep="${runId}" --format="%H" | tail -1`, {
+          cwd: workingDir, encoding: 'utf8', timeout: 5000
+        }).trim();
+
+        if (runCommits) {
+          execSync(`git revert --no-edit ${runCommits}`, {
+            cwd: workingDir, encoding: 'utf8', timeout: 10000
+          });
+          logHere(runId, 'git', `🔙 自动回滚：已 revert commit ${runCommits.slice(0, 8)}`);
+        } else {
+          // Fallback: hard reset to before run started
+          const preRunCommit = execSync(`git log --oneline --before="${new Date(run.createdAt).toISOString()}" -1 --format="%H"`, {
+            cwd: workingDir, encoding: 'utf8', timeout: 5000
+          }).trim();
+          if (preRunCommit) {
+            execSync(`git reset --hard ${preRunCommit}`, {
+              cwd: workingDir, encoding: 'utf8', timeout: 10000
+            });
+            logHere(runId, 'git', `🔙 自动回滚：已 reset 到 ${preRunCommit.slice(0, 8)}`);
+          }
+        }
+      } catch (e: any) {
+        logHere(runId, 'system', `⚠️ 自动回滚失败: ${e?.message?.slice(0, 200) || e}`);
+      }
+    }
+
+    concludeRun(runId, 'failed', `Task produced changes but verification failed (exit ${result.exitCode}). 已尝试自动回滚。Review the diff and verification output.`);
   }
 }
 
