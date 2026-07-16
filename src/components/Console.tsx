@@ -2043,6 +2043,47 @@ export default function Console({ status, onRefreshStatus }: ConsoleProps) {
                   {todoList.length > 0 && (
                     <div className="bg-slate-50 border-2 border-slate-900 rounded-none p-5">
                       <h4 className="text-xs font-display font-black uppercase text-slate-900 mb-3">📋 Agent 执行阶段</h4>
+
+                      {/* 图形化进度条 */}
+                      {(() => {
+                        const total = todoList.length;
+                        const done = todoList.filter(i => i.status === 'done').length;
+                        const inProgress = todoList.findIndex(i => i.status === 'in_progress');
+                        const pct = Math.round((done / total) * 100);
+                        return (
+                          <div className="mb-4">
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="text-[10px] font-bold uppercase text-slate-600">总体进度</span>
+                              <span className="text-xs font-mono font-black text-slate-900">{done}/{total} 完成 ({pct}%)</span>
+                            </div>
+                            <div className="flex gap-1 h-4">
+                              {todoList.map((item: any, idx: number) => {
+                                const colors: Record<string, string> = {
+                                  done: 'bg-emerald-500',
+                                  in_progress: 'bg-blue-500 animate-pulse',
+                                  pending: 'bg-slate-200',
+                                  skipped: 'bg-amber-400',
+                                };
+                                const isActive = item.status === 'in_progress';
+                                return (
+                                  <div
+                                    key={item.id}
+                                    className={`flex-1 rounded-none transition-all ${colors[item.status] || colors.pending} ${isActive ? 'ring-2 ring-blue-300' : ''}`}
+                                    title={`${item.title} — ${item.status}`}
+                                  />
+                                );
+                              })}
+                            </div>
+                            {inProgress >= 0 && (
+                              <div className="mt-1 text-[10px] font-mono text-blue-600 font-bold">
+                                ▶ 当前: {todoList[inProgress].title}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      {/* 阶段列表 */}
                       <div className="space-y-2">
                         {todoList.map((item: any) => {
                           const statusColors: Record<string, string> = {
