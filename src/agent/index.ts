@@ -1,13 +1,12 @@
-// Unified exports — new modular agent modules
-export * from './metrics';
-export { initTodoList, updateTodoItem, getTodoList } from './todo';
-export type { TodoItem, TodoList } from './todo';
-
-// Re-export everything from legacy agentRunner.ts for backward compatibility
+/**
+ * Agent module — re-exports from agentRunner.ts for organized access.
+ */
 export {
   runDeveloperAgentStep, runTaskAgentStep, resumeDeveloperAgentAfterApproval,
-  runClaudeRealAgentStep, recoverAfterRestart, getMetrics as getAgentMetrics,
+  runClaudeRealAgentStep, recoverAfterRestart,
   getConnectionPoolStatus, compactHistoryForRun, callUnifiedLlm,
   shutdownPool, registerMonitoredRun, unregisterMonitoredRun,
-  checkAndConcludeLimits, scheduleNextStep
+  checkAndConcludeLimits, scheduleNextStep, getMetrics, getTodoList
 } from '../agentRunner';
+
+export type { TodoItem, TodoList } from '../agentRunner';
