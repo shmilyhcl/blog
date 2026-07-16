@@ -9,6 +9,22 @@ import * as path from 'path';
 import * as os from 'os';
 import { ensureGitRepo, commitRunChanges, generateVerificationCommand, runVerification } from './projectTooling';
 
+/**
+ * Select the appropriate LLM model based on task type.
+ * - coding: expensive model for code generation
+ * - review/research: cheap model for analysis tasks
+ */
+function selectModelForTask(taskType: 'coding' | 'review' | 'research'): string {
+  const overrides: Record<string, string> = {
+    coding: getSetting('codingModel', '') || '',
+    review: getSetting('reviewModel', '') || '',
+    research: getSetting('researchModel', '') || '',
+  };
+  if (overrides[taskType]) return overrides[taskType];
+  const mainModel = getSetting('selectedModel', 'agnes-2.0-flash');
+  return taskType === 'coding' ? mainModel : 'agnes-2.0-flash';
+}
+
 // ---------------------------------------------------------------------------
 // To-Do List: tracks Agent execution progress per run
 // ---------------------------------------------------------------------------
@@ -156,7 +172,7 @@ ${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.sum
       const analysisResult = await callUnifiedLlm({
         systemInstruction: `你是一个「技术调研专家」。请评估开源项目与用户需求的关联度，并补充你知道的其他相关项目。输出必须符合 JSON Schema。`,
         prompt: analysisPrompt,
-        model: getSetting('selectedModel', 'agnes-2.0-flash'),
+        model: selectModelForTask('review'),
         schema: {
           type: Type.OBJECT,
           properties: {
@@ -702,7 +718,7 @@ Respond with a concise paragraph (max 300 chars). Do NOT include timestamps or l
   try {
     const raw = await callUnifiedLlm({
       prompt: summaryPrompt,
-      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      model: selectModelForTask('review'),
       schema: {
         type: Type.OBJECT,
         properties: {
@@ -1995,7 +2011,7 @@ async function analyzeFailureAndSuggest(runId: string, errorType: string, errorM
 重试次数: ${retryCount}
 
 请用一句话说明应该如何修复。如果重试超过 1 次，请给出替代策略。`,
-      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      model: selectModelForTask('review'),
       schema: {
         type: Type.OBJECT,
         properties: {
@@ -2193,7 +2209,7 @@ ${fileContents.slice(0, 6000)}
   "issues": "如果有问题，列出需要修复的具体问题（每行一个）。没有则空字符串。",
   "summary": "一句话总结代码质量"
 }`,
-      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      model: selectModelForTask('review'),
       schema: {
         type: Type.OBJECT,
         properties: {
@@ -2266,7 +2282,7 @@ ${designContent.slice(0, 10000)}
   "summary": "一句话总结设计质量",
   "issues": "如果有严重问题，列出需要修改的点。如果没有严重问题，留空字符串。"
 }`,
-      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      model: selectModelForTask('review'),
       schema: {
         type: Type.OBJECT,
         properties: {
@@ -4369,7 +4385,7 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 3000)}` : '（暂�
     try {
       const raw = await callUnifiedLlm({
         prompt: decomposePrompt,
-        model: getSetting('selectedModel', 'agnes-2.0-flash'),
+        model: selectModelForTask('review'),
         schema: {
           type: Type.ARRAY,
           items: {
@@ -4556,7 +4572,7 @@ ${logs.filter(l => l.sender === 'result' || l.sender === 'verification').map(l =
 
     const raw = await callUnifiedLlm({
       prompt: reportPrompt,
-      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      model: selectModelForTask('review'),
       schema: {
         type: Type.OBJECT,
         properties: {
