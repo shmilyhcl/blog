@@ -403,7 +403,18 @@ app.post('/api/agent/runs/:id/resume', (req, res) => {
   }
 
   // Handle supplement requirement if provided
-  const { supplement, resetMetrics = true } = req.body; // ✅ 默认重置计量
+  const { supplement, resetMetrics = true, maxTokens, maxTime, maxChats, maxBudgetUsd } = req.body; // ✅ 默认重置计量，支持覆盖配置
+
+  // Allow config override on resume (UI changed settings, apply to existing run)
+  if (maxTokens || maxTime || maxChats || maxBudgetUsd !== undefined) {
+    updateRun({
+      id: runId,
+      ...(maxTokens && { maxTokens: Number(maxTokens) }),
+      ...(maxTime && { maxTime: Number(maxTime) }),
+      ...(maxChats && { maxChats: Number(maxChats) }),
+      ...(maxBudgetUsd !== undefined && { maxBudgetUsd: Number(maxBudgetUsd) }),
+    });
+  }
 
   // Determine if this is a "fresh" resume (awaiting_* states) vs a "continue" resume (interrupted/failed)
   const isFreshResume = ['awaiting_requirements_confirm', 'awaiting_approval', 'awaiting_design_review'].includes(run.status);
