@@ -3055,14 +3055,24 @@ function _spawnOneShotRound(
 1. 先设计，再编码 — 复杂项目必须先输出架构设计
 2. 创建文件后确认 import/export 与已有代码一致，不要引入不存在的导出
 3. 不要写 TODO 占位符 — 要写完整实现，特别是 embedding 和文件上传等核心功能
-4. 使用正确的 SDK API（如 @google/generative-ai 的正确用法：ai.getGenerativeModel().generateContent()）
-5. async 函数中才能使用 await，不要在同步函数中用 await import()
+4. 使用正确的 SDK API
+5. async 函数中才能使用 await
 6. 重复的工具函数提取到共享 utils 模块
 
+【生产质量要求 — 必须遵守】
+7. 构建配置：Vite 项目必须配置 minify: 'esbuild'，关闭 sourcemap
+8. 安全上下文：crypto.randomUUID() 必须有回退方案 (\`Date.now()-Math.random()\`)
+9. 错误处理：localStorage/sessionStorage 操作必须 try-catch，不能静默吞掉
+10. 状态同步：useState(initialValue) 不能用于需要响应外部更新的数据
+11. 可访问性：表单必须有 label（不仅是 placeholder），按钮有 aria-pressed
+12. 性能：频繁计算的值使用 useMemo/useCallback
+13. 死代码：不要创建不使用的文件/函数/变量
+14. 命名：函数名必须准确反映其功能（不要 loadTodos 却加载任意 JSON）
+
 【测试要求】
-7. 为核心业务逻辑编写单元测试（至少覆盖主流程和关键边界）
-8. 测试文件放在 test/ 或 __tests__/ 目录，文件命名为 *.test.ts
-9. 确保 npm test 能通过
+15. 为核心业务逻辑编写单元测试（至少覆盖主流程和关键边界）
+16. 测试文件放在 test/ 或 __tests__/ 目录，文件命名为 *.test.ts
+17. 确保 npm test 能通过
 
 【每轮必做的自检 — 必须执行】
 每轮写完代码后，你必须运行：npx tsc --noEmit
@@ -4152,37 +4162,61 @@ async function runQualityGate(runId: string, workingDir: string | undefined): Pr
       score -= 10;
     }
 
-    // 3. Lint check (if configured)
+    // 3. Build check — verify bundle is minified
     try {
       const pkgJson = JSON.parse(execSync('cat package.json', { cwd: workingDir, encoding: 'utf8', timeout: 5000 }));
-      if (pkgJson.scripts?.lint) {
-        const lintOutput = execSync('npm run lint 2>&1 || true', { cwd: workingDir, encoding: 'utf8', timeout: 30000 });
-        if (lintOutput.includes('error') || lintOutput.includes('warning')) {
-          issues.push('⚠️ Lint 检查有问题');
-          score -= 5;
+      if (pkgJson.devDependencies?.vite || pkgJson.dependencies?.vite) {
+        const viteConfig = execSync('cat vite.config.ts 2>/dev/null || cat vite.config.js 2>/dev/null || echo ""', {
+          cwd: workingDir, encoding: 'utf8', timeout: 5000
+        });
+        if (!viteConfig.includes('minify')) {
+          issues.push('⚠️ Vite 构建未配置 minify — 包体积过大');
+          score -= 15;
         }
       }
-    } catch { /* no lint script */ }
+    } catch { /* no vite or no package.json */ }
 
-    // 4. Check for TODO/FIXME comments (code quality indicator)
+    // 4. Dead code detection — find files not imported anywhere
     try {
-      const todoCount = execSync('grep -r "TODO\\|FIXME\\|HACK" --include="*.ts" --include="*.js" src/ 2>/dev/null | wc -l', {
+      const unusedFiles = execSync(`find src/ -name "*.ts" -o -name "*.tsx" | while read f; do grep -rql "import.*\$(basename \$f | sed 's/.tsx*//')" src/ 2>/dev/null || echo \$f; done | grep -v "index.ts" | head -5`, {
+        cwd: workingDir, encoding: 'utf8', timeout: 10000
+      }).trim();
+      if (unusedFiles) {
+        issues.push(`⚠️ 发现未使用的文件（死代码）:\n${unusedFiles.slice(0, 200)}`);
+        score -= 10;
+      }
+    } catch { /* ignore */ }
+
+    // 5. crypto.randomUUID without fallback check
+    try {
+      const riskyCrypto = execSync('grep -rn "crypto.randomUUID()" src/ 2>/dev/null | head -3', {
+        cwd: workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      if (riskyCrypto) {
+        issues.push('⚠️ crypto.randomUUID() 无回退方案 — 非 HTTPS 环境会崩溃');
+        score -= 10;
+      }
+    } catch { /* ignore */ }
+
+    // 6. Silent error swallowing check
+    try {
+      const silentCatch = execSync('grep -rn "catch.*{.*}" src/ --include="*.ts" --include="*.tsx" 2>/dev/null | grep -v "// " | head -3', {
+        cwd: workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      if (silentCatch) {
+        issues.push('⚠️ 发现空的 catch 块 — 错误被静默吞掉');
+        score -= 5;
+      }
+    } catch { /* ignore */ }
+
+    // 7. TODO/FIXME count
+    try {
+      const todoCount = execSync('grep -r "TODO\\|FIXME\\|HACK" --include="*.ts" --include="*.tsx" src/ 2>/dev/null | wc -l', {
         cwd: workingDir, encoding: 'utf8', timeout: 5000
       }).trim();
       if (parseInt(todoCount) > 5) {
         issues.push(`⚠️ 发现 ${todoCount} 个 TODO/FIXME 标记`);
         score -= 5;
-      }
-    } catch { /* no src dir */ }
-
-    // 5. File count sanity check
-    try {
-      const fileCount = execSync('find . -type f -name "*.ts" -o -name "*.js" | grep -v node_modules | wc -l', {
-        cwd: workingDir, encoding: 'utf8', timeout: 5000
-      }).trim();
-      if (parseInt(fileCount) < 2) {
-        issues.push('⚠️ 源文件数量过少');
-        score -= 10;
       }
     } catch { /* ignore */ }
 
