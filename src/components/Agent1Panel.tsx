@@ -818,9 +818,6 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
               )}
             </div>
           )}
-              <span className="animate-soft-pulse">● 轮询中</span>
-            </div>
-          )}
 
           {/* Delivery: "本次变更" collapsible panel */}
           {activeRun && runCommit && runCommit.sha && (
