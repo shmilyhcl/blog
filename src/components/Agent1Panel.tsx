@@ -797,6 +797,27 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
                 <Loader2 className="w-3 h-3 animate-spin" />
                 <span>智能体运行中...</span>
               </span>
+              {activeRun?.status === 'awaiting_approval' && (
+                <button
+                  onClick={async () => {
+                    try {
+                      await fetch(`/api/agent/runs/${activeRun.id}/action`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ isApproved: true })
+                      });
+                      onRefreshStatus();
+                      fetchHistoryAndActive();
+                    } catch (e) { console.error(e); }
+                  }}
+                  className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-medium px-3 py-1 rounded-md transition-all cursor-pointer"
+                >
+                  <ShieldAlert className="w-3 h-3" />
+                  放行并继续
+                </button>
+              )}
+            </div>
+          )}
               <span className="animate-soft-pulse">● 轮询中</span>
             </div>
           )}
