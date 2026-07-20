@@ -1006,6 +1006,14 @@ function checkLimits(run: AgentRun): LimitsResult {
     return { shouldStop: true, status: 'failed', reason: `MAX execution time limit of ${run.maxTime}s exceeded.` };
   }
   if (run.currentChats >= run.maxChats) {
+    // 动态轮次：如果还有子任务待完成，自动增加 maxChats
+    const subTasks = getSubTasks(run.id);
+    const pendingCount = subTasks.filter(t => t.status === 'pending' || t.status === 'in_progress').length;
+    if (pendingCount > 0) {
+      const newMax = run.maxChats + Math.max(pendingCount + 2, 5);
+      updateRun({ id: run.id, maxChats: newMax });
+      return { shouldStop: false }; // 不终止，继续执行
+    }
     return { shouldStop: true, status: 'completed', reason: `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).` };
   }
   if (run.currentTokens >= run.maxTokens) {
@@ -2849,8 +2857,82 @@ async function reviewRoundOutcome(run: AgentRun, claudeFinalText: string, curren
   const tscErrors = getSetting(`tsc_errors_${run.id}`, null);
   const hasTscErrors = tscErrors && tscErrors !== 'null';
 
+  // ─── 严格化完成判断：实际验证 ─────────────────────────────────────────
+  // 不只是看 Claude 说完成了，还要实际验证
+  let verificationResult = '';
+  if (run.workingDir) {
+    try {
+      const { execSync } = await import('child_process');
+
+      // 1. 检查关键文件是否存在
+      const fileCount = execSync(`find . -type f \\( -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.py" \\) | grep -v node_modules | grep -v ".test." | wc -l`, {
+        cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+
+      // 2. 检查是否有测试且通过
+      let testStatus = '无测试';
+      const hasTests = execSync(`find . -name "*.test.*" -o -name "*.spec.*" | grep -v node_modules | head -1`, {
+        cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      if (hasTests) {
+        try {
+          const testOut = execSync('npm test 2>&1 || true', {
+            cwd: run.workingDir, encoding: 'utf8', timeout: 60000,
+            env: { ...process.env, FORCE_COLOR: '0', CI: '1' }
+          });
+          if (testOut.includes('FAIL') || (testOut.includes('failed') && !testOut.includes('0 failed'))) {
+            testStatus = '❌ 测试未通过';
+          } else {
+            testStatus = '✅ 测试通过';
+          }
+        } catch { testStatus = '⚠️ 测试运行失败'; }
+      }
+
+      // 3. 检查构建
+      let buildStatus = '无构建配置';
+      const pkgJson = execSync('cat package.json 2>/dev/null || echo ""', {
+        cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      if (pkgJson) {
+        try {
+          const pkg = JSON.parse(pkgJson);
+          if (pkg.scripts?.build) {
+            const buildOut = execSync('npm run build 2>&1 || true', {
+              cwd: run.workingDir, encoding: 'utf8', timeout: 120000
+            });
+            if (buildOut.includes('error') || buildOut.includes('Error') || buildOut.includes('failed')) {
+              buildStatus = '❌ 构建失败';
+            } else {
+              buildStatus = '✅ 构建成功';
+            }
+          } else {
+            buildStatus = '无 build 脚本';
+          }
+        } catch { buildStatus = 'package.json 解析失败'; }
+      }
+
+      verificationResult = `
+【实际验证结果】
+- 源文件数: ${fileCount}
+- 测试状态: ${testStatus}
+- 构建状态: ${buildStatus}
+
+⚠️ 只有当 测试通过/无测试但有足够源文件 且 构建成功/无构建 时，才能标记 isTaskFinished=true。
+如果测试失败或构建失败，必须标记 isTaskFinished=false 并要求 Claude 修复。`;
+    } catch { /* ignore verification errors */ }
+  }
+
   let sys = `你是 AGENT 的「轮次评估员」。一个 Claude Code 子进程刚完成了一轮工作，输出了最终文本。
-请判断目标是否已经达成。如未达成，起草下一轮要发给 Claude 的下一条 user 消息（基于已完成进度，告诉它还差什么、怎么继续）。`;
+请判断目标是否已经达成。如未达成，起草下一轮要发给 Claude 的下一条 user 消息（基于已完成进度，告诉它还差什么、怎么继续）。
+
+【严格完成标准 — 必须全部满足才能标记 isTaskFinished=true】
+1. 所有源文件已创建（不是空文件）
+2. TypeScript 编译零错误（如果有 tsc）
+3. 所有测试通过（如果有测试）
+4. 构建成功（如果有 build 脚本）
+5. 核心功能可运行（不是只有脚手架）
+
+Claude 声称完成了不代表真的完成了。你必须基于上述验证结果独立判断。`;
 
   if (hasTscErrors) {
     sys += `\n\n⚠️ **重要：TypeScript 编译检查失败**。Claude 的代码存在类型错误。下一轮 prompt 必须要求 Claude 优先修复这些编译错误，然后再继续新功能。`;
@@ -2865,10 +2947,10 @@ ${currentSubTask ? `当前正在执行子任务「${currentSubTask.title}」，�
 
   const userPrompt = `目标：${run.targetGoal}
 工作目录：${run.workingDir || '(server cwd)'}
-${currentSubTask ? `当前子任务：${currentSubTask.title} — ${currentSubTask.description}\n` : ''}${subTasks.length > 0 ? `子任务进度：${subTasks.map(t => `${t.orderIndex + 1}.${t.title}[${t.status}]`).join(', ')}\n` : ''}${hasTscErrors ? `\n❌ TypeScript 编译错误（必须优先修复）：\n${tscErrors}\n` : ''}Claude 本轮最终输出：
+${currentSubTask ? `当前子任务：${currentSubTask.title} — ${currentSubTask.description}\n` : ''}${subTasks.length > 0 ? `子任务进度：${subTasks.map(t => `${t.orderIndex + 1}.${t.title}[${t.status}]`).join(', ')}\n` : ''}${hasTscErrors ? `\n❌ TypeScript 编译错误（必须优先修复）：\n${tscErrors}\n` : ''}${verificationResult ? `\n${verificationResult}\n` : ''}Claude 本轮最终输出：
 ${(claudeFinalText || '').slice(0, 4000)}
 
-请输出 JSON：{isTaskFinished, reasoning, nextPromptForClaude}。若 isTaskFinished=true，nextPromptForClaude 可为空字符串。${hasTscErrors ? '注意：nextPromptForClaude 必须包含要求修复上述 TypeScript 编译错误的指令。' : ''}`;
+请输出 JSON：{isTaskFinished, reasoning, nextPromptForClaude}。若 isTaskFinished=true，nextPromptForClaude 可为空字符串。${hasTscErrors ? '注意：nextPromptForClaude 必须包含要求修复上述 TypeScript 编译错误的指令。' : ''}${verificationResult.includes('❌') ? '\n⚠️ 验证发现失败项（测试/构建），必须标记 isTaskFinished=false 并要求 Claude 修复。' : ''}`;
 
   // Retry up to 2 times for transient network failures
   const maxRetries = 2;
@@ -3803,10 +3885,14 @@ ${topProjects.map((p: any) => `### ${p.name}
         logHere(runId, 'agent_thought', `🔍 设计评审通过：${designReview.summary || '设计合理'}`);
         setSetting(`design_review_${runId}`, '');
 
-        // For project tasks (maxChats > 2), pause for human review
+        // 自动通过设计审核，不再等人审
         if (run.maxChats > 2) {
-          updateRun({ id: runId, status: 'awaiting_design_review' });
-          logHere(runId, 'system', `📐 设计文档已生成并通过自动评审，暂停等待人工审核。请在控制台确认后继续编码。`);
+          logHere(runId, 'system', `📐 设计文档已生成并通过自动评审，直接进入任务分解阶段。`);
+          await decomposePlan(runId, run.workingDir);
+          // Continue to next round
+          run = getRun(runId) as AgentRun;
+          if (!run) return;
+          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
           return;
         }
         await decomposePlan(runId, run.workingDir);
