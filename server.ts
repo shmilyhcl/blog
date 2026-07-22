@@ -163,6 +163,49 @@ app.get('/api/agent/runs/:id/diagnosis', (req, res) => {
   res.json({ ...diagnosis, hasDiagnosis: true });
 });
 
+// API Route 1f: Run Diff — file changes summary
+app.get('/api/agent/runs/:id/diff', async (req, res) => {
+  const run = getRun(req.params.id);
+  if (!run || !run.workingDir) return res.json({ runId: req.params.id, hasDiff: false });
+
+  try {
+    const { getRunCommitSha, getRecentCommits } = await import('./src/projectTooling');
+    const commits = await getRecentCommits(run.workingDir, 20);
+    const runCommits = commits.filter(c => c.subject.includes(req.params.id));
+
+    // Get file changes from git
+    const { execSync } = await import('child_process');
+    const diffStat = execSync(`git diff --stat HEAD~${Math.min(commits.length, 10)} 2>/dev/null || echo ""`, {
+      cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+    }).trim();
+
+    const fileSummary: Array<{ file: string; additions: number; deletions: number }> = [];
+    if (diffStat) {
+      for (const line of diffStat.split('\n')) {
+        const match = line.match(/(.+?)\s+\|\s+(\d+)\s*([+-]*)/);
+        if (match) {
+          fileSummary.push({
+            file: match[1].trim(),
+            additions: (match[3] || '').split('+').length - 1,
+            deletions: (match[3] || '').split('-').length - 1
+          });
+        }
+      }
+    }
+
+    res.json({
+      runId: req.params.id,
+      hasDiff: true,
+      commits: runCommits.slice(0, 10),
+      fileSummary: fileSummary.slice(0, 50),
+      totalFiles: fileSummary.length,
+      diffStat: diffStat.slice(0, 5000)
+    });
+  } catch (e: any) {
+    res.json({ runId: req.params.id, hasDiff: false, error: e?.message });
+  }
+});
+
 // API Route 1d: Agent Real-time Status (combined view)
 app.get('/api/agent/runs/:id/status', (req, res) => {
   const run = getRun(req.params.id);

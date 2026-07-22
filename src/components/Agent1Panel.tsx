@@ -38,6 +38,7 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   const [requirements, setRequirements] = useState<any>(null);
   const [diagnosis, setDiagnosis] = useState<any>(null);
   const [showDiagnosis, setShowDiagnosis] = useState(false);
+  const [runDiff, setRunDiff] = useState<any>(null);
   // Editable parameter snapshot used by the settings modal + supplement launch
   const [contCfg, setContCfg] = useState<{
     maxChats: number;
@@ -95,6 +96,16 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
             } catch { /* ignore */ }
           } else {
             setDiagnosis(null);
+          }
+          // Fetch diff if completed
+          if (finalData.run?.status === 'completed' && finalData.run.workingDir) {
+            try {
+              const diffRes = await fetch(`/api/agent/runs/${activeRun.id}/diff`);
+              const diffData = await diffRes.json();
+              if (diffData?.hasDiff) setRunDiff(diffData);
+            } catch { /* ignore */ }
+          } else {
+            setRunDiff(null);
           }
         }
         onRefreshStatus();
@@ -642,6 +653,35 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
                   {diagnosis.errors.map((e: string, i: number) => (
                     <div key={i} className="text-[9px] text-rose-300/70 font-mono p-1.5 bg-rose-950/50 rounded">
                       {e.slice(0, 200)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 代码变更预览 */}
+          {activeRun?.status === 'completed' && runDiff && (
+            <div className="bg-emerald-950/30 border-b border-emerald-800/30 px-4 py-3">
+              <div className="flex items-start justify-between">
+                <div className="flex items-start gap-2">
+                  <span className="text-lg">📦</span>
+                  <div>
+                    <h4 className="text-xs font-semibold text-emerald-300">代码变更摘要</h4>
+                    <p className="text-[10px] text-emerald-400/80 mt-0.5">
+                      {runDiff.totalFiles} 个文件变更
+                      {runDiff.commits?.length > 0 && ` · ${runDiff.commits.length} 次提交`}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              {runDiff.fileSummary?.length > 0 && (
+                <div className="mt-2 max-h-32 overflow-y-auto space-y-0.5">
+                  {runDiff.fileSummary.slice(0, 20).map((f: any, i: number) => (
+                    <div key={i} className="text-[9px] font-mono flex items-center gap-2 text-slate-400">
+                      <span className="text-emerald-500/60">+{f.additions}</span>
+                      <span className="text-rose-500/60">-{f.deletions}</span>
+                      <span className="truncate">{f.file}</span>
                     </div>
                   ))}
                 </div>
