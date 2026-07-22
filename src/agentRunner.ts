@@ -1725,6 +1725,80 @@ function concludeRun(runId: string, status: 'completed' | 'failed', terminalMess
   if (run) {
     sendFeishuNotification(runId, status, run.targetGoal, run.workingDir);
   }
+
+  // Save diagnosis for UI display
+  generateRunDiagnosis(runId, status, terminalMessage);
+}
+
+/**
+ * Generate a human-readable diagnosis of why a run failed.
+ * Stored in system_settings for the UI to retrieve.
+ */
+function generateRunDiagnosis(runId: string, status: string, terminalMessage: string): void {
+  if (status !== 'failed') return;
+
+  const logs = getLogs(runId);
+  const errors = logs.filter(l =>
+    l.sender === 'system' && (l.message.includes('❌') || l.message.includes('失败') || l.message.includes('error'))
+  ).map(l => l.message.slice(0, 200));
+
+  const lastActions = logs.filter(l => l.sender === 'claude_tool_use' || l.sender === 'claude_text')
+    .slice(-3)
+    .map(l => `${l.sender}: ${l.message.slice(0, 100)}`);
+
+  // Determine failure category
+  let category = 'unknown';
+  let suggestion = '检查日志了解详细信息';
+
+  if (terminalMessage.includes('MAX execution time')) {
+    category = 'timeout';
+    suggestion = '增加 maxTime 限制或减少任务复杂度';
+  } else if (terminalMessage.includes('MAX token') || terminalMessage.includes('token')) {
+    category = 'token_exhausted';
+    suggestion = '增加 maxTokens 限制';
+  } else if (terminalMessage.includes('MAX chat')) {
+    category = 'chat_limit';
+    suggestion = '增加 maxChats 限制，或确保任务被正确拆分';
+  } else if (terminalMessage.includes('budget') || terminalMessage.includes('$')) {
+    category = 'budget_exhausted';
+    suggestion = '增加 maxBudgetUsd 限制';
+  } else if (terminalMessage.includes('预授权') || terminalMessage.includes('安全')) {
+    category = 'safety_block';
+    suggestion = '检查哪些工具调用被安全规则拦截';
+  } else if (terminalMessage.includes('编译') || terminalMessage.includes('tsc')) {
+    category = 'compilation';
+    suggestion = '修复 TypeScript 编译错误后重试';
+  } else if (terminalMessage.includes('测试') || terminalMessage.includes('test')) {
+    category = 'test_failure';
+    suggestion = '修复失败的测试后重试';
+  } else if (terminalMessage.includes('429') || terminalMessage.includes('quota')) {
+    category = 'api_quota';
+    suggestion = '等待 API 配额重置或更换 provider';
+  } else if (terminalMessage.includes('503') || terminalMessage.includes('overloaded')) {
+    category = 'api_error';
+    suggestion = 'API 服务暂时不可用，稍后重试';
+  }
+
+  const diagnosis = {
+    status,
+    category,
+    terminalMessage: terminalMessage.slice(0, 500),
+    errors: errors.slice(0, 5),
+    lastActions: lastActions.slice(0, 3),
+    suggestion,
+    timestamp: new Date().toISOString()
+  };
+
+  setSetting(`diagnosis_${runId}`, JSON.stringify(diagnosis));
+}
+
+/**
+ * Get the diagnosis for a run.
+ */
+export function getRunDiagnosis(runId: string): Record<string, any> | null {
+  const raw = getSetting(`diagnosis_${runId}`, null);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
 }
 
 /**

@@ -36,6 +36,8 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [requirements, setRequirements] = useState<any>(null);
+  const [diagnosis, setDiagnosis] = useState<any>(null);
+  const [showDiagnosis, setShowDiagnosis] = useState(false);
   // Editable parameter snapshot used by the settings modal + supplement launch
   const [contCfg, setContCfg] = useState<{
     maxChats: number;
@@ -76,6 +78,7 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
       if (running) {
         setActiveRun(running);
         fetchLogs(running.id);
+        setDiagnosis(null);
       } else if (activeRun) {
         // If it was running but stopped now, pull final details
         const finalRes = await fetch(`/api/agent/runs/${activeRun.id}`);
@@ -83,6 +86,16 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
         if (finalData) {
           setActiveRun(finalData.run || null);
           setLogs(finalData.logs || []);
+          // Fetch diagnosis if failed
+          if (finalData.run?.status === 'failed') {
+            try {
+              const diagRes = await fetch(`/api/agent/runs/${activeRun.id}/diagnosis`);
+              const diagData = await diagRes.json();
+              if (diagData?.hasDiagnosis) setDiagnosis(diagData);
+            } catch { /* ignore */ }
+          } else {
+            setDiagnosis(null);
+          }
         }
         onRefreshStatus();
       }
@@ -600,6 +613,42 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
 
         {/* Live Terminal outputs */}
         <div className="bg-slate-950 rounded-xl border border-slate-800 overflow-hidden shadow-lg flex flex-col h-[calc(100vh-320px)] min-h-[400px] terminal-glow">
+          {/* 失败诊断面板 */}
+          {activeRun?.status === 'failed' && diagnosis && (
+            <div className="bg-rose-950/50 border-b border-rose-800/50 px-4 py-3">
+              <div className="flex items-start justify-between">
+                <div className="flex items-start gap-2">
+                  <span className="text-lg">🔍</span>
+                  <div>
+                    <h4 className="text-xs font-semibold text-rose-300">失败诊断</h4>
+                    <p className="text-[10px] text-rose-400/80 mt-0.5">
+                      类型: <span className="font-mono text-rose-300">{diagnosis.category}</span>
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setShowDiagnosis(!showDiagnosis)}
+                  className="text-[9px] text-rose-400 hover:text-rose-300 transition-colors"
+                >
+                  {showDiagnosis ? '收起' : '详情'}
+                </button>
+              </div>
+              <div className="mt-2 p-2 bg-rose-950/80 rounded-md border border-rose-800/30">
+                <p className="text-[10px] text-rose-200 font-mono">{diagnosis.terminalMessage.slice(0, 150)}</p>
+                <p className="text-[10px] text-rose-400 mt-1">💡 建议: {diagnosis.suggestion}</p>
+              </div>
+              {showDiagnosis && diagnosis.errors?.length > 0 && (
+                <div className="mt-2 space-y-1">
+                  {diagnosis.errors.map((e: string, i: number) => (
+                    <div key={i} className="text-[9px] text-rose-300/70 font-mono p-1.5 bg-rose-950/50 rounded">
+                      {e.slice(0, 200)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="bg-slate-900/80 backdrop-blur border-b border-slate-800 px-4 py-2.5 flex items-center justify-between">
             <div className="flex items-center gap-2.5">
               <div className="flex gap-1.5">

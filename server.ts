@@ -45,7 +45,8 @@ import {
   getMetrics,
   getConnectionPoolStatus,
   compactHistoryForRun,
-  getTodoList
+  getTodoList,
+  getRunDiagnosis
 } from './src/agentRunner';
 
 import { executeMcpCall, mcpToolsList } from './src/mcpserver';
@@ -153,6 +154,13 @@ app.get('/api/agent/runs/:id/todo', (req, res) => {
   const todo = getTodoList(req.params.id);
   if (!todo) return res.json({ runId: req.params.id, items: [] });
   res.json(todo);
+});
+
+// API Route 1e: Run Diagnosis — human-readable failure analysis
+app.get('/api/agent/runs/:id/diagnosis', (req, res) => {
+  const diagnosis = getRunDiagnosis(req.params.id);
+  if (!diagnosis) return res.json({ runId: req.params.id, hasDiagnosis: false });
+  res.json({ ...diagnosis, hasDiagnosis: true });
 });
 
 // API Route 1d: Agent Real-time Status (combined view)
@@ -408,7 +416,7 @@ app.post('/api/agent/runs/:id/resume', (req, res) => {
   // Allow config override on resume (UI changed settings, apply to existing run)
   if (maxTokens || maxTime || maxChats || maxBudgetUsd !== undefined) {
     updateRun({
-      id: runId,
+      id: run.id,
       ...(maxTokens && { maxTokens: Number(maxTokens) }),
       ...(maxTime && { maxTime: Number(maxTime) }),
       ...(maxChats && { maxChats: Number(maxChats) }),
