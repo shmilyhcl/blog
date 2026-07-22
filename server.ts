@@ -321,7 +321,7 @@ app.get('/api/agent/runs/:id/logs', (req, res) => {
 });
 
 app.post('/api/agent/runs', (req, res) => {
-  const { agentType, targetGoal, maxTime, maxTokens, maxChats, workingDir, agentMode, resumeFromSessionId, maxBudgetUsd, planDoc, techTemplate } = req.body;
+  const { agentType, targetGoal, maxTime, maxTokens, maxChats, workingDir, agentMode, resumeFromSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject } = req.body;
 
   if (!targetGoal) {
     return res.status(400).json({ error: 'targetGoal parameter is required' });
@@ -344,16 +344,18 @@ app.post('/api/agent/runs', (req, res) => {
     updatedAt: new Date().toISOString(),
     workingDir: workingDir || undefined,
     agentMode: resolvedMode,
-    // Seed claudeSessionId when continuing an existing project so the first round
-    // resumes the prior Claude session (--resume <id>) instead of starting fresh.
     claudeSessionId: (resolvedMode === 'claude-real' && typeof resumeFromSessionId === 'string' && resumeFromSessionId)
       ? resumeFromSessionId
       : null,
     maxBudgetUsd: typeof maxBudgetUsd === 'number' && maxBudgetUsd > 0 ? maxBudgetUsd : 5,
     planDoc: planDoc || undefined,
-    // Store selected tech template ID (resolved to full prompt via TECH_TEMPLATES)
     techTemplate: techTemplate || undefined
   };
+
+  // Store existingProject flag for the agent to know if it should analyze existing code
+  if (existingProject) {
+    (newRun as any).existingProject = true;
+  }
 
   createRun(newRun);
 

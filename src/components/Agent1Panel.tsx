@@ -21,6 +21,7 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   const [maxBudgetUsd, setMaxBudgetUsd] = useState(5);
   const [workingDir, setWorkingDir] = useState('assets');
   const [agentMode, setAgentMode] = useState<'simulated' | 'claude-real'>('claude-real');
+  const [existingProject, setExistingProject] = useState(false);
   const [techTemplate, setTechTemplate] = useState('web-fullstack-react');
   const [techTemplates, setTechTemplates] = useState<Array<{ id: string; name: string; templateKey: string }>>([]);
   const [steeringFeedback, setSteeringFeedback] = useState('');
@@ -231,7 +232,8 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
           workingDir,
           agentMode,
           maxBudgetUsd,
-          techTemplate
+          techTemplate,
+          existingProject
         })
       });
 
@@ -451,6 +453,20 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
             </div>
 
             <WorkingDirInput value={workingDir} onChange={setWorkingDir} accent="indigo" />
+
+            {/* 增量开发模式 */}
+            <label className="flex items-center gap-2 p-2 bg-amber-50 border border-amber-200 rounded-lg cursor-pointer hover:bg-amber-100 transition-colors">
+              <input
+                type="checkbox"
+                checked={existingProject}
+                onChange={(e) => setExistingProject(e.target.checked)}
+                className="w-4 h-4 text-amber-600 rounded border-amber-300 focus:ring-amber-500"
+              />
+              <div>
+                <span className="text-xs font-semibold text-amber-800">📁 在现有项目上添加功能</span>
+                <p className="text-[10px] text-amber-600/70">Agent 会分析已有代码结构，避免覆盖现有文件</p>
+              </div>
+            </label>
 
             {/* Tech Stack Template Selector */}
             <div className="space-y-1.5">

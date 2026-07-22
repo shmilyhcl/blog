@@ -3592,6 +3592,30 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
         logHere(runId, 'agent_thought', `📖 发现历史教训：${historicalLessons.length > 100 ? historicalLessons.slice(0, 100) + '...' : historicalLessons}`);
       }
 
+      // ─── 增量开发模式：分析现有项目结构 ──────────────────────────────
+      let existingProjectContext = '';
+      if ((run as any).existingProject && run.workingDir) {
+        try {
+          const { execSync } = await import('child_process');
+          const fileList = execSync(`find . -type f -not -path './node_modules/*' -not -path './.git/*' -not -path './.agent/*' -not -name 'package-lock.json' -not -name '*.db' | head -50`, {
+            cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+          }).trim();
+          const pkgJson = execSync('cat package.json 2>/dev/null || echo ""', {
+            cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+          }).trim();
+
+          existingProjectContext = `
+【现有项目分析 — 你将在已有项目基础上添加功能】
+已有文件结构:
+${fileList}
+
+${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
+
+请在设计时考虑现有代码结构，不要覆盖已有文件。新功能应该与现有代码集成。`;
+          logHere(runId, 'agent_thought', `📁 检测到现有项目，将基于现有结构添加功能`);
+        } catch { /* ignore */ }
+      }
+
       logHere(runId, 'agent_thought', `🧠 启动前预授权评审中：评估目标安全性并起草初始 prompt...`);
       let decision: PreauthDecision;
       try {
@@ -3701,6 +3725,11 @@ ${topProjects.map(p => `### ${p.name}
 完整调研报告（含所有 ${researchResult.projects.length} 个项目）见: .agent/research/open-source-research.md`;
         promptForClaude = `${promptForClaude}\n\n${researchBlock}`;
         logHere(runId, 'agent_thought', `📚 已将调研结果精选为 ${topProjects.length} 个参考方案注入 Claude prompt（共调研 ${researchResult.projects.length} 个项目）`);
+      }
+
+      // Inject existing project context for incremental development
+      if (existingProjectContext) {
+        promptForClaude = `${promptForClaude}\n\n---\n\n${existingProjectContext}`;
       }
 
       // ----- Tech Stack Template Injection -----
