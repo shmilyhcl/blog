@@ -4306,6 +4306,51 @@ async function runQualityGate(runId: string, workingDir: string | undefined): Pr
       }
     } catch { /* ignore */ }
 
+    // 8. 端到端功能验证 — 启动应用 + HTTP 测试
+    try {
+      const pkgJson = JSON.parse(execSync('cat package.json', { cwd: workingDir, encoding: 'utf8', timeout: 5000 }));
+      if (pkgJson.scripts?.dev || pkgJson.scripts?.start) {
+        // 检测是否是 Web 应用
+        const hasServer = pkgJson.dependencies?.express || pkgJson.devDependencies?.vite;
+        if (hasServer) {
+          logHere(runId, 'system', `🔌 端到端验证：启动应用并测试 HTTP 端点...`);
+
+          // 启动应用（后台）
+          const script = pkgJson.scripts.dev || pkgJson.scripts.start;
+          const cmd = script.startsWith('npx') ? script : `npx ${script}`;
+          try {
+            execSync(`${cmd} &`, { cwd: workingDir, encoding: 'utf8', timeout: 5000, env: { ...process.env, PORT: '9999' } });
+          } catch { /* app may have started already */ }
+
+          // 等待启动
+          await new Promise(r => setTimeout(r, 3000));
+
+          // 测试常见端点
+          const endpoints = ['/', '/api', '/api/health', '/api/docs'];
+          let endpointResults: string[] = [];
+          for (const ep of endpoints) {
+            try {
+              const resp = execSync(`curl -s -o /dev/null -w "%{http_code}" http://localhost:9999${ep}`, {
+                encoding: 'utf8', timeout: 5000
+              }).trim();
+              endpointResults.push(`${ep} → ${resp}`);
+            } catch { /* endpoint doesn't exist */ }
+          }
+
+          // 杀死应用进程
+          execSync('lsof -ti:9999 | xargs kill -9 2>/dev/null || true', { encoding: 'utf8', timeout: 5000 });
+
+          const successEndpoints = endpointResults.filter(r => r.includes('200'));
+          if (successEndpoints.length > 0) {
+            issues.push(`✅ 端到端验证通过: ${successEndpoints.join(', ')}`);
+          } else if (endpointResults.length > 0) {
+            issues.push(`⚠️ 应用可访问但无 200 端点: ${endpointResults.join(', ')}`);
+            score -= 10;
+          }
+        }
+      }
+    } catch (e: any) { /* ignore E2E errors */ }
+
     score = Math.max(0, Math.min(100, score));
     const passed = score >= 50 && !issues.some(i => i.startsWith('❌'));
 
@@ -4631,26 +4676,27 @@ export async function decomposePlan(runId: string, workingDir?: string): Promise
   logHere(runId, 'agent_thought', `🧠 正在将项目分解为可执行的子任务...`);
       updateTodoItem(runId, 'decompose', 'done'); updateTodoItem(runId, 'coding', 'in_progress');
 
-  const decomposePrompt = `你是一个「项目拆解专家」。请根据以下项目目标和设计文档，将任务拆解为 3-8 个可独立执行的子任务。
+  const decomposePrompt = `你是一个「项目拆解专家」。请根据以下项目目标和设计文档，将任务拆解为尽可能多的独立子任务。
 
 目标：${run.targetGoal}
-${designContent ? `设计文档：\n${designContent.slice(0, 3000)}` : '（暂无设计文档，请根据目标自行规划）'}
+${designContent ? `设计文档：\n${designContent.slice(0, 4000)}` : '（暂无设计文档，请根据目标自行规划）'}
 
-每个子任务应该：
-- 有明确的标题和简短描述
-- 有清晰的验收标准（如何判断这个子任务已完成）
-- 如果依赖其他子任务，请标明依赖关系
+【拆解规则 — 越细越好】
+1. **每个小功能都要拆分** — 不要一个子任务做多个功能
+2. **先写测试，再写实现** — 每个功能模块拆为两个子任务
+3. **基础设施先做** — 项目脚手架、配置、类型定义先完成
+4. **明确依赖关系** — 如果 B 依赖 A，标明 dependsOn
 
-【TDD 要求 — 测试驱动开发】
-每个功能模块子任务应该拆解为两个步骤：
-1. **编写单测** — 先写测试文件，定义预期行为
-2. **实现功能** — 写代码让测试通过
+【建议拆解维度】
+- 项目脚手架 + 配置（vite/tsconfig/package.json）
+- 类型定义（interfaces/types）
+- 工具函数（utils/helpers）
+- 每个组件/路由（一个组件一个子任务）
+- 每个 Hook/Service（一个 hook 一个子任务）
+- 测试文件（每个组件/功能的测试）
+- 集成测试 + 最终验收
 
-例如：「实现用户 CRUD」应该拆为：
-- 「编写用户 CRUD 单测（先定义接口和预期行为）」
-- 「实现用户 CRUD 让测试通过」
-
-注意：最后一个子任务应该是「集成测试与验收」，包含运行 npm test、npx tsc --noEmit 验证整个项目。
+请输出 8-15 个子任务（复杂项目可以更多）。
 
 请输出 JSON 数组，每个元素包含：
 {
