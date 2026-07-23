@@ -1,74 +1,82 @@
-# 模块化拆分 agentRunner.ts
+# Agent 能力补全计划
 
 ## Context
 
-`src/agentRunner.ts` 当前 4853 行、75 个函数，全部塞在一个文件里。可维护性差，搜索/导航困难。
+Agent 已有 24+ 项能力，但 22 个维度中仍有 4 个明显缺失：
+1. **质量门槛量化** — 评分 >= 50 太宽松，需要可配置阈值
+2. **上下文增强** — 项目约定、编码规范需要自动注入
+3. **安全隔离** — 文件系统沙箱、网络访问限制
+4. **版本兼容** — 破坏性变更检测
 
-目标：拆分为 5-6 个逻辑模块，每个 500-1000 行，保持向后兼容。
+## Phase 1: 质量门槛量化
 
----
+### 问题
+- 当前质量门禁评分 >= 50 就通过，太宽松
+- 没有可配置的覆盖率阈值
+- 没有性能基线
 
-## 拆分方案
+### 方案
+1. `src/db/sqlite.ts` — 新增 `quality_thresholds` 表
+2. `server.ts` — 新增 GET/POST `/api/settings/quality` 接口
+3. `src/agentRunner.ts` — `runQualityGate` 使用可配置阈值
+4. `src/components/Agent1Panel.tsx` — UI 增加质量阈值配置
 
-### 目标目录结构
+### 阈值项
+| 阈值 | 默认 | 说明 |
+|------|------|------|
+| minQualityScore | 70 | 最低质量评分（当前 50） |
+| requireTests | false | 是否必须有测试 |
+| minTestCoverage | 0 | 最低测试覆盖率 % |
+| requireBuild | true | 是否必须构建成功 |
+| maxTodoCount | 5 | 最多允许几个 TODO |
+| blockOnCryptoFallback | true | 是否阻止无回退的 crypto |
 
-```
-src/agentRunner/
-├── index.ts              # 统一导出，保持原有 import 兼容
-├── todo.ts               # To-Do list (~80 行)
-├── research.ts           # 在线调研 (~200 行)
-├── verification.ts       # 验证相关（tsc、测试、渐进式验证）(~200 行)
-├── failureRecovery.ts    # 错误恢复 + 增量学习 (~200 行)
-├── codeReview.ts         # 代码审查 + 设计评审 (~200 行)
-├── claudeRunner.ts       # Claude 进程管理、连接池 (~300 行)
-├── mainLoop.ts           # 主循环 runClaudeRealAgentStep (~600 行)
-├── taskAgent.ts          # Task Agent 流程 (~400 行)
-├── utils.ts              # 工具函数（compressHistory、safePath 等）(~300 行)
-├── metrics.ts            # 指标追踪 (~50 行)
-└── llm.ts                # callUnifiedLlm、provider 配置 (~250 行)
-```
+## Phase 2: 上下文增强
 
-### 依赖关系
+### 问题
+- Agent 不知道项目的编码规范
+- 每次从零理解项目结构
 
-```
-index.ts → mainLoop.ts, taskAgent.ts
-mainLoop.ts → claudeRunner.ts, verification.ts, codeReview.ts, research.ts, todo.ts, utils.ts
-claudeRunner.ts → utils.ts, metrics.ts
-verification.ts → utils.ts
-codeReview.ts → verification.ts, utils.ts, llm.ts
-research.ts → llm.ts, utils.ts, todo.ts
-failureRecovery.ts → utils.ts, llm.ts
-taskAgent.ts → llm.ts, utils.ts, mcpserver.ts
-```
+### 方案
+1. 启动时自动扫描项目，提取：
+   - 技术栈（package.json / requirements.txt）
+   - 编码规范（.editorconfig / eslint / prettier）
+   - 已有 CLAUDE.md / README.md
+2. 注入到首轮 prompt 中
 
-### 拆分步骤
+### 新增函数
+- `extractProjectContext(workingDir)` — 扫描项目上下文
+- 注入到 `reviewPreauthorization` 之后的 prompt 中
 
-1. 创建 `src/agentRunner/` 目录
-2. 按功能边界逐步提取函数（从最独立的开始）
-3. 最后创建 `index.ts` 统一导出
-4. 更新 `server.ts` 中的 import 路径
-5. `tsc --noEmit` 验证编译
+## Phase 3: 安全隔离增强
 
-### 每个模块内容
+### 问题
+- Claude 可以读写任意路径的文件
+- 可以访问任意网络地址
 
-| 模块 | 包含函数/类型 | 行数 |
-|------|--------------|------|
-| **todo.ts** | TodoItem, TodoList, initTodoList, updateTodoItem, getTodoList | ~80 |
-| **research.ts** | ResearchProject, ResearchResult, conductOnlineResearch | ~200 |
-| **verification.ts** | runTypeScriptCheck, verifySubTaskCompletion | ~200 |
-| **failureRecovery.ts** | FailureRecord, recordFailure, analyzeFailureAndSuggest, shouldRetry, getFailureContext, clearFailureRecord, loadHistoricalLessons | ~200 |
-| **codeReview.ts** | CodeReviewResult, reviewCodeQuality, DesignReviewResult, reviewDesignQuality | ~250 |
-| **claudeRunner.ts** | PersistentClaudeConn, claudeConnectionPool, _spawnOneShotRound, _sendToPersistentConnection, _destroyConnection, shutdownPool, getConnectionPoolStatus, getSessionIdForRun | ~350 |
-| **mainLoop.ts** | runClaudeRealAgentStep, runDeveloperAgentStep, decomposePlan | ~700 |
-| **taskAgent.ts** | runTaskAgentStep, resumeDeveloperAgentAfterApproval | ~400 |
-| **utils.ts** | safePath, safeCopy, compressOldLogs, truncate, safeJsonParse, extractJsonFromLlm, compressHistoryForRun, buildMemoryContextBlock, tryCaptureDesignDoc, getReadySubTasks, concludeRun | ~350 |
-| **metrics.ts** | AgentMetrics, metrics, trackApiCall, trackTokens, trackCost, trackRunOutcome, trackPoolHit, trackPoolMiss, trackRoundDuration, getMetrics | ~60 |
-| **llm.ts** | selectModelForTask, callUnifiedLlm, PROVIDER_CONFIG, getGenAi, getFallbackProvider | ~250 |
+### 方案
+1. `src/safetyRules.ts` — 增强路径限制
+   - 禁止访问工作目录外的敏感路径
+   - 禁止 curl/wget 访问内网地址
+2. `src/agentRunner.ts` — spawn Claude 时加网络限制
+   - `--permission-mode=bypassPermissions` 已有
+   - 增加 `--allowed-tools` 白名单
 
----
+## Phase 4: 版本兼容检测
 
-## 验证方案
+### 问题
+- Agent 可能破坏已有 API
+- 不知道哪些变更是破坏性的
 
-1. 拆分后 `npx tsc --noEmit` 应无错误
-2. 启动服务 `npm run dev` 应正常
-3. 创建测试 run 应能正常执行完整流程
+### 方案
+1. `runDeliveryGate` 中增加 API 兼容性检查
+   - 比对变更前后 API 端点
+   - 检测破坏性变更（删除端点、修改参数）
+2. 检测到破坏性变更时标记 warning
+
+## 实施顺序
+
+1. **质量门槛量化**（最快，直接改阈值）
+2. **上下文增强**（扫描 + 注入）
+3. **安全隔离**（规则增强）
+4. **版本兼容**（diff 分析）
