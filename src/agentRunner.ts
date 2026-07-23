@@ -10,6 +10,70 @@ import * as os from 'os';
 import { ensureGitRepo, commitRunChanges, generateVerificationCommand, runVerification } from './projectTooling';
 
 /**
+ * Extract project context for incremental development.
+ * Scans existing project structure, tech stack, and conventions.
+ */
+function extractProjectContext(workingDir: string): string {
+  try {
+    const { execSync } = require('child_process');
+    const parts: string[] = [];
+
+    // 1. Tech stack
+    try {
+      const pkgJson = JSON.parse(execSync('cat package.json 2>/dev/null || echo "{}"', {
+        cwd: workingDir, encoding: 'utf8', timeout: 5000
+      }));
+      const deps = { ...pkgJson.dependencies, ...pkgJson.devDependencies };
+      const techStack = Object.keys(deps).filter(d =>
+        ['react', 'vue', 'angular', 'express', 'fastify', 'flask', 'django', 'next', 'nuxt', 'tailwind', 'typescript'].some(t => d.includes(t))
+      );
+      if (techStack.length > 0) parts.push(`技术栈: ${techStack.join(', ')}`);
+    } catch { /* no package.json */ }
+
+    // 2. Coding conventions
+    const conventions: string[] = [];
+    try {
+      const hasEditorconfig = execSync('test -f .editorconfig && echo yes || echo no', { cwd: workingDir, encoding: 'utf8' }).trim() === 'yes';
+      if (hasEditorconfig) conventions.push('.editorconfig');
+    } catch { /* ignore */ }
+    try {
+      const hasEslint = execSync('ls .eslintrc* 2>/dev/null | head -1', { cwd: workingDir, encoding: 'utf8' }).trim();
+      if (hasEslint) conventions.push('ESLint');
+    } catch { /* ignore */ }
+    try {
+      const hasPrettier = execSync('ls .prettierrc* 2>/dev/null | head -1', { cwd: workingDir, encoding: 'utf8' }).trim();
+      if (hasPrettier) conventions.push('Prettier');
+    } catch { /* ignore */ }
+    if (conventions.length > 0) parts.push(`编码规范: ${conventions.join(', ')}`);
+
+    // 3. Project docs
+    try {
+      const readme = execSync('head -20 README.md 2>/dev/null || echo ""', {
+        cwd: workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      if (readme) parts.push(`README 摘要:\n${readme.slice(0, 300)}`);
+    } catch { /* no README */ }
+
+    // 4. File structure summary
+    try {
+      const fileTree = execSync('find . -maxdepth 3 -type f -not -path "./node_modules/*" -not -path "./.git/*" -not -path "./.agent/*" -not -name "package-lock.json" -not -name "*.db" | head -30', {
+        cwd: workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      if (fileTree) parts.push(`文件结构:\n${fileTree}`);
+    } catch { /* ignore */ }
+
+    if (parts.length === 0) return '';
+    return `
+【现有项目上下文】
+${parts.join('\n\n')}
+
+请在设计和编码时遵循上述技术栈、规范和结构。`;
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Select the appropriate LLM model based on task type.
  * - coding: expensive model for code generation
  * - review/research: cheap model for analysis tasks
@@ -3616,6 +3680,15 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
         } catch { /* ignore */ }
       }
 
+      // ─── 上下文增强：自动提取项目约定 ────────────────────────────────
+      let projectContext = '';
+      if (run.workingDir) {
+        projectContext = extractProjectContext(run.workingDir);
+        if (projectContext) {
+          logHere(runId, 'agent_thought', `📋 已提取项目上下文（技术栈、规范、文件结构）`);
+        }
+      }
+
       logHere(runId, 'agent_thought', `🧠 启动前预授权评审中：评估目标安全性并起草初始 prompt...`);
       let decision: PreauthDecision;
       try {
@@ -3730,6 +3803,11 @@ ${topProjects.map(p => `### ${p.name}
       // Inject existing project context for incremental development
       if (existingProjectContext) {
         promptForClaude = `${promptForClaude}\n\n---\n\n${existingProjectContext}`;
+      }
+
+      // Inject extracted project context (tech stack, conventions)
+      if (projectContext) {
+        promptForClaude = `${promptForClaude}\n\n---\n\n${projectContext}`;
       }
 
       // ----- Tech Stack Template Injection -----
@@ -4309,6 +4387,16 @@ interface QualityGateResult {
 async function runQualityGate(runId: string, workingDir: string | undefined): Promise<QualityGateResult> {
   if (!workingDir) return { passed: true, score: 100, summary: '无工作目录，跳过门禁', issues: '' };
 
+  // Load configurable thresholds
+  const thresholds = {
+    minQualityScore: parseInt(getSetting('quality_minScore', '70')) || 70,
+    requireTests: getSetting('quality_requireTests', 'false') === 'true',
+    minTestCoverage: parseInt(getSetting('quality_minCoverage', '0')) || 0,
+    requireBuild: getSetting('quality_requireBuild', 'true') !== 'false',
+    maxTodoCount: parseInt(getSetting('quality_maxTodos', '5')) || 5,
+    blockOnCryptoFallback: getSetting('quality_blockCrypto', 'true') !== 'false',
+  };
+
   const issues: string[] = [];
   let score = 100;
 
@@ -4347,8 +4435,13 @@ async function runQualityGate(runId: string, workingDir: string | undefined): Pr
         }
       } catch { /* test command failed */ }
     } else {
-      issues.push('⚠️ 无单元测试文件');
-      score -= 10;
+      if (thresholds.requireTests) {
+        issues.push('❌ 无单元测试文件（质量要求必须有测试）');
+        score -= 20;
+      } else {
+        issues.push('⚠️ 无单元测试文件');
+        score -= 5;
+      }
     }
 
     // 3. Build check — verify bundle is minified
@@ -4403,8 +4496,8 @@ async function runQualityGate(runId: string, workingDir: string | undefined): Pr
       const todoCount = execSync('grep -r "TODO\\|FIXME\\|HACK" --include="*.ts" --include="*.tsx" src/ 2>/dev/null | wc -l', {
         cwd: workingDir, encoding: 'utf8', timeout: 5000
       }).trim();
-      if (parseInt(todoCount) > 5) {
-        issues.push(`⚠️ 发现 ${todoCount} 个 TODO/FIXME 标记`);
+      if (parseInt(todoCount) > thresholds.maxTodoCount) {
+        issues.push(`⚠️ 发现 ${todoCount} 个 TODO/FIXME 标记（最多允许 ${thresholds.maxTodoCount} 个）`);
         score -= 5;
       }
     } catch { /* ignore */ }
@@ -4455,12 +4548,12 @@ async function runQualityGate(runId: string, workingDir: string | undefined): Pr
     } catch (e: any) { /* ignore E2E errors */ }
 
     score = Math.max(0, Math.min(100, score));
-    const passed = score >= 50 && !issues.some(i => i.startsWith('❌'));
+    const passed = score >= thresholds.minQualityScore && !issues.some(i => i.startsWith('❌'));
 
     return {
       passed,
       score,
-      summary: passed ? `质量评分 ${score}/100，通过门禁` : `质量评分 ${score}/100，未通过门禁`,
+      summary: passed ? `质量评分 ${score}/100，通过门禁（阈值 ${thresholds.minQualityScore}）` : `质量评分 ${score}/100，未通过门禁（阈值 ${thresholds.minQualityScore}）`,
       issues: issues.join('\n')
     };
 

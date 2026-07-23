@@ -951,6 +951,15 @@ app.get('/api/settings', (req, res) => {
     researchModel: getSetting('researchModel', ''),
     maxRetries: getSetting('maxRetries', '2'),
     fallbackProvider: getSetting('fallbackProvider', 'openai-api'),
+    // Quality thresholds
+    quality: {
+      minScore: getSetting('quality_minScore', '70'),
+      requireTests: getSetting('quality_requireTests', 'false'),
+      minCoverage: getSetting('quality_minCoverage', '0'),
+      requireBuild: getSetting('quality_requireBuild', 'true'),
+      maxTodos: getSetting('quality_maxTodos', '5'),
+      blockCrypto: getSetting('quality_blockCrypto', 'true'),
+    }
   });
 });
 
@@ -973,6 +982,16 @@ app.post('/api/settings', (req, res) => {
   if (researchModel) setSetting('researchModel', researchModel);
   if (maxRetries) setSetting('maxRetries', maxRetries);
   if (fallbackProvider) setSetting('fallbackProvider', fallbackProvider);
+  // Quality thresholds
+  const { quality } = req.body;
+  if (quality) {
+    if (quality.minScore !== undefined) setSetting('quality_minScore', String(quality.minScore));
+    if (quality.requireTests !== undefined) setSetting('quality_requireTests', String(quality.requireTests));
+    if (quality.minCoverage !== undefined) setSetting('quality_minCoverage', String(quality.minCoverage));
+    if (quality.requireBuild !== undefined) setSetting('quality_requireBuild', String(quality.requireBuild));
+    if (quality.maxTodos !== undefined) setSetting('quality_maxTodos', String(quality.maxTodos));
+    if (quality.blockCrypto !== undefined) setSetting('quality_blockCrypto', String(quality.blockCrypto));
+  }
   if (openrouterKey) setSetting('openrouter_api_key', openrouterKey);
   if (openrouterUrl !== undefined) setSetting('openrouter_api_url', openrouterUrl);
   if (dashscopeKey) setSetting('dashscope_api_key', dashscopeKey);
