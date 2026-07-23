@@ -330,6 +330,11 @@ app.post('/api/agent/runs', (req, res) => {
   const resolvedMode: 'simulated' | 'claude-real' =
     agentMode === 'claude-real' ? 'claude-real' : 'simulated';
 
+  // Resolve workingDir to absolute path relative to project root
+  const resolvedWorkingDir = workingDir
+    ? (workingDir.startsWith('/') ? workingDir : path.resolve(process.cwd(), workingDir))
+    : undefined;
+
   const newRun: AgentRun = {
     id: Math.random().toString(36).substring(2, 9),
     agentType: agentType || 'claude-developer',
@@ -342,7 +347,7 @@ app.post('/api/agent/runs', (req, res) => {
     currentChats: 0,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
-    workingDir: workingDir || undefined,
+    workingDir: resolvedWorkingDir,
     agentMode: resolvedMode,
     claudeSessionId: (resolvedMode === 'claude-real' && typeof resumeFromSessionId === 'string' && resumeFromSessionId)
       ? resumeFromSessionId
