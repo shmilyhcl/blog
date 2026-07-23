@@ -137,6 +137,14 @@ function isSafeFastPath(toolName: string, args: any, workingDir?: string): { saf
       if (/(~|\$HOME)\/\.|\.ssh\/|\.aws\/|\.env(\.|$)/i.test(target)) {
         return { safe: false, reason: '目标文件指向敏感路径' };
       }
+      // Block access to system directories
+      if (/^\/(etc|System|usr|bin|sbin|boot|root|Library|Applications)\//i.test(target)) {
+        return { safe: false, reason: '目标文件位于系统目录' };
+      }
+      // Block access to other user home dirs
+      if (/^\/Users\/[^/]+\/\./.test(target) && !target.includes(process.env.USER || '')) {
+        return { safe: false, reason: '目标文件位于其他用户目录' };
+      }
       // If workingDir given, require target inside it — handle both relative and absolute target paths
       if (workingDir && target.startsWith('/')) {
         // Check if target contains workingDir as a path segment (absolute target + relative workingDir)
@@ -171,8 +179,27 @@ function isSafeFastPath(toolName: string, args: any, workingDir?: string): { saf
   // WebFetch — read-only HTTP GET, allow by default unless URL is local sensitive
   if (toolName === 'WebFetch') {
     const url = (args && args.url) || '';
-    if (typeof url === 'string' && /^https?:\/\//.test(url) && !/^https?:\/\/(localhost|127\.|0\.0\.0\.0|169\.254\.)/.test(url)) {
+    if (typeof url === 'string' && /^https?:\/\//.test(url)) {
+      // Block internal network access
+      if (/https?:\/\/(localhost|127\.|0\.0\.0\.0|169\.254\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(url)) {
+        return { safe: false, reason: 'WebFetch 禁止访问内网地址' };
+      }
       return { safe: true, reason: 'WebFetch 外网 HTTP GET（只读）' };
+    }
+  }
+
+  // Bash: block internal network access
+  if (toolName === 'Bash' || toolName === 'execute_bash_command') {
+    const cmd = (args && (args.command || args.cmd)) || '';
+    if (typeof cmd === 'string' && cmd) {
+      // Block curl/wget to internal addresses
+      if (/(curl|wget)\s+.*https?:\/\/(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|localhost|127\.)/.test(cmd)) {
+        return { safe: false, reason: 'Bash 禁止访问内网地址' };
+      }
+      // Block ssh to arbitrary hosts
+      if (/\bssh\s+[^-]/.test(cmd) && !cmd.includes('localhost')) {
+        return { safe: false, reason: 'Bash 禁止 SSH 到非本地主机' };
+      }
     }
   }
 
