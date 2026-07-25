@@ -24,6 +24,24 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   const [existingProject, setExistingProject] = useState(false);
   const [techTemplate, setTechTemplate] = useState('web-fullstack-react');
   const [techTemplates, setTechTemplates] = useState<Array<{ id: string; name: string; templateKey: string }>>([]);
+
+  // 技术栈 → 推荐 UI 风格映射
+  const RECOMMENDED_STYLES: Record<string, { style: string; name: string; emoji: string; desc: string }> = {
+    'web-fullstack-react': { style: 'glassmorphism', name: '毛玻璃', emoji: '🔮', desc: '渐变背景、半透明卡片、现代感' },
+    'web-frontend-react': { style: 'playful', name: '活泼', emoji: '🎈', desc: '大圆角、动画、emoji 图标' },
+    'web-fullstack-vue': { style: 'minimal', name: '极简', emoji: '⚪', desc: '白底黑字、大量留白' },
+    'web-frontend-vue': { style: 'neomorphism', name: '新拟态', emoji: '🟤', desc: '柔和阴影、内凹外凸' },
+    'api-service-python': { style: 'enterprise', name: '企业', emoji: '🏢', desc: '标准布局、数据表格' },
+    'api-service-java': { style: 'enterprise', name: '企业', emoji: '🏢', desc: '标准布局、保守配色' },
+  };
+  const getRecommendedStyle = () => RECOMMENDED_STYLES[techTemplate] || { style: 'glassmorphism', name: '毛玻璃', emoji: '🔮', desc: '默认推荐' };
+  const [uiStyle, setUiStyle] = useState('glassmorphism');
+
+  // 技术栈变化时自动更新推荐风格
+  React.useEffect(() => {
+    const rec = getRecommendedStyle();
+    setUiStyle(rec.style);
+  }, [techTemplate]);
   const [steeringFeedback, setSteeringFeedback] = useState('');
 
   const [activeRun, setActiveRun] = useState<AgentRun | null>(null);
@@ -233,6 +251,7 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
           agentMode,
           maxBudgetUsd,
           techTemplate,
+          uiStyle,
           existingProject
         })
       });
@@ -484,6 +503,31 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
                 <option value="custom">自定义</option>
               </select>
             </div>
+
+            {/* UI Style — auto-recommended based on tech stack */}
+            {(() => {
+              const rec = getRecommendedStyle();
+              return (
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-600 flex items-center gap-1.5">
+                  🎨 UI 风格
+                  <span className="text-[9px] text-emerald-600 font-bold bg-emerald-50 px-1.5 py-0.5 rounded">推荐: {rec.emoji} {rec.name}</span>
+                </label>
+                <select
+                  value={uiStyle}
+                  onChange={(e) => setUiStyle(e.target.value)}
+                  className="w-full bg-white border border-slate-200 text-sm text-slate-700 px-3 py-2 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400 focus:outline-none font-sans transition-all"
+                >
+                  <option value="glassmorphism">🔮 毛玻璃 — 渐变背景、半透明卡片</option>
+                  <option value="minimal">⚪ 极简 — 白底黑字、细边框、大量留白</option>
+                  <option value="neomorphism">🟤 新拟态 — 柔和阴影、内凹外凸</option>
+                  <option value="brutalism">🟥 粗野 — 粗边框、高对比、大胆色彩</option>
+                  <option value="enterprise">🏢 企业 — 标准布局、数据表格</option>
+                  <option value="playful">🎈 活泼 — 大圆角、emoji、动画</option>
+                </select>
+              </div>
+              );
+            })()}
           </div>
         </div>
 

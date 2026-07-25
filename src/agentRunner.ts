@@ -3832,6 +3832,22 @@ ${topProjects.map(p => `### ${p.name}
         }
       }
 
+      // ----- UI Style Injection -----
+      const uiStyle = (run as any).uiStyle;
+      if (uiStyle) {
+        const styleDescriptions: Record<string, string> = {
+          glassmorphism: '【UI 风格 — 毛玻璃】使用 backdrop-filter: blur() 创建模糊背景效果，配合渐变背景和半透明卡片。卡片使用柔和阴影和圆角。整体现代感强。',
+          minimal: '【UI 风格 — 极简】白底黑字，细边框（1px solid #e5e7eb），大量留白（padding 24px+），无装饰性元素，字体使用 sans-serif，克制使用色彩。',
+          neomorphism: '【UI 风格 — 新拟态】使用柔和阴影创建内凹/外凸效果。背景为浅灰色（#e0e5ec），阴影使用 box-shadow: 8px 8px 16px #b8b9be, -8px -8px 16px #ffffff。圆角较大（16px+）。',
+          brutalism: '【UI 风格 — 粗野主义】粗边框（3px solid black），无圆角，高对比度，大胆使用纯黑和亮色，字体使用 monospace 或粗体 sans-serif。',
+          enterprise: '【UI 风格 — 企业级】标准后台布局：左侧导航栏 + 顶部面包屑 + 内容区。数据使用表格展示，配色保守（蓝/灰为主），强调可读性和信息密度。',
+          playful: '【UI 风格 — 活泼】大圆角（12px+），emoji 作为图标，渐变色背景，丰富的 CSS 动画（bounce、pulse、spin），色彩鲜艳。',
+        };
+        const styleDesc = styleDescriptions[uiStyle] || styleDescriptions.glassmorphism;
+        promptForClaude = `${promptForClaude}\n\n---\n\n${styleDesc}`;
+        logHere(runId, 'agent_thought', `🎨 已注入 UI 风格: ${uiStyle}`);
+      }
+
       allowedTools = decision.allowedTools;
       disallowedTools = decision.disallowedTools;
     } else if (run.currentChats === 0 && hasPriorPreauth && !hasClaudeOutput) {
