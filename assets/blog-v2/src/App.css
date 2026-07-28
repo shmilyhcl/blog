@@ -1,0 +1,152 @@
+/* ========================================
+   CSS Variables — Light & Dark Themes
+   ======================================== */
+
+:root {
+  --bg-primary: #ffffff;
+  --bg-secondary: #f5f6f8;
+  --text-primary: #1a1a2e;
+  --text-secondary: #6c757d;
+  --accent: #4361ee;
+  --border: #e2e5ea;
+  --shadow: rgba(0, 0, 0, 0.08);
+  --code-bg: #f0f2f5;
+}
+
+[data-theme="dark"] {
+  --bg-primary: #1a1a2e;
+  --bg-secondary: #16213e;
+  --text-primary: #e8e8e8;
+  --text-secondary: #a0a0b0;
+  --accent: #7b8cff;
+  --border: #2a2a4a;
+  --shadow: rgba(0, 0, 0, 0.3);
+  --code-bg: #0f1629;
+}
+
+/* ========================================
+   Reset & Base
+   ======================================== */
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  line-height: 1.6;
+  transition: background 0.3s, color 0.3s;
+}
+
+/* ========================================
+   Layout
+   ======================================== */
+
+.app {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.app__main {
+  flex: 1;
+  max-width: 1200px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 2rem 1.5rem;
+}
+
+.app__layout {
+  display: grid;
+  grid-template-columns: 1fr 280px;
+  gap: 2rem;
+  align-items: start;
+}
+
+.app__content {
+  min-width: 0;
+}
+
+/* ========================================
+   Transitions
+   ======================================== */
+
+.fade-in {
+  animation: fadeIn 0.3s ease;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ========================================
+   Responsive
+   ======================================== */
+
+@media (max-width: 900px) {
+  .app__layout {
+    grid-template-columns: 1fr;
+  }
+
+  .app__main {
+    padding: 1.25rem 1rem;
+  }
+}
+
+@media (max-width: 640px) {
+  .app__main {
+    padding: 1rem 0.75rem;
+  }
+}
+
+/* ========================================
+   Highlight.js theme overrides
+   ======================================== */
+
+.post-detail__content pre code.hljs {
+  background: transparent;
+  padding: 0;
+}
+
+/* Light theme code colors */
+:root .hljs {
+  color: #24292e;
+}
+:root .hljs-keyword,
+:root .hljs-selector-tag { color: #d73a49; }
+:root .hljs-string,
+:root .hljs-attr { color: #032f62; }
+:root .hljs-comment { color: #6a737d; }
+:root .hljs-number,
+:root .hljs-literal { color: #005cc5; }
+:root .hljs-title,
+:root .hljs-function .hljs-title { color: #6f42c1; }
+:root .hljs-built_in { color: #e36209; }
+:root .hljs-type { color: #6f42c1; }
+
+/* Dark theme code colors */
+[data-theme="dark"] .hljs {
+  color: #e1e4e8;
+}
+[data-theme="dark"] .hljs-keyword,
+[data-theme="dark"] .hljs-selector-tag { color: #ff7b72; }
+[data-theme="dark"] .hljs-string,
+[data-theme="dark"] .hljs-attr { color: #a5d6ff; }
+[data-theme="dark"] .hljs-comment { color: #8b949e; }
+[data-theme="dark"] .hljs-number,
+[data-theme="dark"] .hljs-literal { color: #79c0ff; }
+[data-theme="dark"] .hljs-title,
+[data-theme="dark"] .hljs-function .hljs-title { color: #d2a8ff; }
+[data-theme="dark"] .hljs-built_in { color: #ffa657; }
+[data-theme="dark"] .hljs-type { color: #d2a8ff; }

@@ -194,13 +194,13 @@ async function conductOnlineResearch(runId: string, run: AgentRun): Promise<Rese
         const response = await fetch(url, {
           headers: { 'User-Agent': 'Agent-Research/1.0', 'Accept': 'application/vnd.github.v3+json' },
           signal: AbortSignal.timeout(10_000)
-      });
+        });
 
         if (response.ok) {
           const data = await response.json();
           const items = data.items || [];
 
-          for (const repo of items.slice(0, 10)) {
+          for (const repo of items.slice(0, 8)) {
             if (!allProjects.find(p => p.url === repo.html_url)) {
               allProjects.push({
                 name: repo.full_name,
@@ -210,9 +210,10 @@ async function conductOnlineResearch(runId: string, run: AgentRun): Promise<Rese
                 keyFeatures: (repo.topics || []).slice(0, 5),
                 whyRelevant: ''
               });
+            }
           }
-        }
           logHere(runId, 'agent_thought', `🔍 GitHub 搜索 "${query}" 返回 ${items.length} 个结果`);
+        }
       }
     } catch (e: any) {
       logHere(runId, 'agent_thought', `⚠️ GitHub 搜索失败：${e?.message?.slice(0, 100) || e}`);
@@ -349,7 +350,7 @@ ${allProjects.length > 0 ? allProjects.map(p => `### [${p.name}](${p.url})
 
     updateTodoItem(runId, 'research', 'done');
 
-    return { query: keywords, projects: allProjects, summary: '' };
+    return { query: baseKeywords, projects: allProjects, summary: '' };
 
   } catch (e: any) {
     logHere(runId, 'agent_thought', `⚠️ 在线调研失败：${e?.message || e}`);

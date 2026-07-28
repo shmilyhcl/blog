@@ -1,0 +1,78 @@
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px;
+  width: 100%;
+}
+
+@media (max-width: 600px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cardWrapper {
+  display: flex;
+  gap: 4px;
+  align-items: flex-start;
+  transition: transform 0.2s ease;
+}
+
+.dragging {
+  z-index: 100;
+}
+
+.dragHandle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  min-height: 40px;
+  border: none;
+  background: transparent;
+  cursor: grab;
+  color: var(--text-tertiary);
+  border-radius: 6px;
+  transition: all 0.2s;
+  flex-shrink: 0;
+  margin-top: 20px;
+}
+
+.dragHandle:hover {
+  background: var(--hover-bg);
+  color: var(--text-primary);
+}
+
+.dragHandle:active {
+  cursor: grabbing;
+}
+
+/* Empty State */
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 60px 20px;
+  text-align: center;
+  gap: 12px;
+}
+
+.emptyIcon {
+  font-size: 64px;
+  line-height: 1;
+}
+
+.empty h3 {
+  font-size: 20px;
+  color: var(--text-primary);
+  margin: 0;
+  font-weight: 600;
+}
+
+.empty p {
+  font-size: 14px;
+  color: var(--text-secondary);
+  margin: 0;
+  max-width: 300px;
+}
