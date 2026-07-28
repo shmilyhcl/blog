@@ -171,39 +171,48 @@ async function conductOnlineResearch(runId: string, run: AgentRun): Promise<Rese
   try {
     const allProjects: ResearchProject[] = [];
 
-    // Step 1: Extract keywords from target goal (no LLM needed)
-    const keywords = run.targetGoal
+    // Step 1: Extract keywords from target goal + add common project suffixes
+    const baseKeywords = run.targetGoal
       .replace(/[^\w\s]/g, ' ')
       .split(/\s+/)
       .filter(w => w.length > 2)
       .slice(0, 4)
       .join('+');
 
-    // Step 2: Search GitHub API
+    // Search with multiple query variations for better coverage
+    const searchQueries = [
+      baseKeywords,
+      `${baseKeywords.replace(/\+/g, '')}+app`,
+      `${baseKeywords.replace(/\+/g, '')}+dashboard`,
+      `${baseKeywords.replace(/\+/g, '')}+react`,
+    ];
+
+    // Step 2: Search GitHub API with multiple queries
     try {
-      const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(keywords)}&sort=stars&order=desc&per_page=15`;
-      const response = await fetch(url, {
-        headers: { 'User-Agent': 'Agent-Research/1.0', 'Accept': 'application/vnd.github.v3+json' },
-        signal: AbortSignal.timeout(10_000)
+      for (const query of searchQueries.slice(0, 3)) {
+        const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=10`;
+        const response = await fetch(url, {
+          headers: { 'User-Agent': 'Agent-Research/1.0', 'Accept': 'application/vnd.github.v3+json' },
+          signal: AbortSignal.timeout(10_000)
       });
 
-      if (response.ok) {
-        const data = await response.json();
-        const items = data.items || [];
+        if (response.ok) {
+          const data = await response.json();
+          const items = data.items || [];
 
-        for (const repo of items.slice(0, 10)) {
-          if (!allProjects.find(p => p.url === repo.html_url)) {
-            allProjects.push({
-              name: repo.full_name,
-              url: repo.html_url,
-              stars: `${Math.round(repo.stargazers_count / 100) * 100}+`,
-              summary: repo.description || 'No description',
-              keyFeatures: (repo.topics || []).slice(0, 5),
-              whyRelevant: ''
-            });
+          for (const repo of items.slice(0, 10)) {
+            if (!allProjects.find(p => p.url === repo.html_url)) {
+              allProjects.push({
+                name: repo.full_name,
+                url: repo.html_url,
+                stars: `${Math.round(repo.stargazers_count / 100) * 100}+`,
+                summary: repo.description || 'No description',
+                keyFeatures: (repo.topics || []).slice(0, 5),
+                whyRelevant: ''
+              });
           }
         }
-        logHere(runId, 'agent_thought', `🔍 GitHub 搜索 "${keywords}" 返回 ${items.length} 个结果`);
+          logHere(runId, 'agent_thought', `🔍 GitHub 搜索 "${query}" 返回 ${items.length} 个结果`);
       }
     } catch (e: any) {
       logHere(runId, 'agent_thought', `⚠️ GitHub 搜索失败：${e?.message?.slice(0, 100) || e}`);
@@ -266,11 +275,11 @@ ${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.sum
             const repoPath = p.url.replace('https://github.com/', '');
             if (!repoPath.includes('/')) continue;
             const apiResp = await fetch(`https://api.github.com/repos/${repoPath}`, {
-              headers: { 'User-Agent': 'Agent-Research/1.0' },
-              signal: AbortSignal.timeout(5000)
-            });
+                headers: { 'User-Agent': 'Agent-Research/1.0' },
+                signal: AbortSignal.timeout(5000)
+              });
             if (!apiResp.ok) {
-              logHere(runId, 'agent_thought', `⚠️ 项目 ${p.name} 在 GitHub 上不存在，跳过`);
+                logHere(runId, 'agent_thought', `⚠️ 项目 ${p.name} 在 GitHub 上不存在，跳过`);
               continue;
             }
             const repoInfo = await apiResp.json();
@@ -278,14 +287,14 @@ ${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.sum
             p.summary = repoInfo.description || p.summary;
             p.keyFeatures = (repoInfo.topics || []).slice(0, 5);
           } catch {
-            logHere(runId, 'agent_thought', `⚠️ 无法验证项目 ${p.name}，跳过`);
+              logHere(runId, 'agent_thought', `⚠️ 无法验证项目 ${p.name}，跳过`);
             continue;
           }
-          if (!allProjects.find(ep => ep.url === p.url)) {
-            allProjects.push(p as ResearchProject);
+            if (!allProjects.find(ep => ep.url === p.url)) {
+              allProjects.push(p as ResearchProject);
           }
         }
-        logHere(runId, 'agent_thought', `📚 LLM 补充了 ${((analysisResult as any).additionalProjects as any[]).length} 个项目（经 GitHub API 验证）`);
+          logHere(runId, 'agent_thought', `📚 LLM 补充了 ${((analysisResult as any).additionalProjects as any[]).length} 个项目（经 GitHub API 验证）`);
       }
     } catch (e: any) {
       logHere(runId, 'agent_thought', `⚠️ LLM 分析失败：${e?.message?.slice(0, 150) || e}`);
@@ -306,8 +315,8 @@ ${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.sum
           for (const file of keyFiles) {
             try {
               const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/main/${file}`;
-              const response = await fetch(rawUrl, { signal: AbortSignal.timeout(5000) });
-              if (response.ok) {
+                const response = await fetch(rawUrl, { signal: AbortSignal.timeout(5000) });
+                if (response.ok) {
                 const safeName = `${owner}_${repo}_${file.replace(/\//g, '_')}`;
                 fs.writeFileSync(path.join(referenceDir, safeName), await response.text(), 'utf8');
               }
@@ -1125,13 +1134,13 @@ const _subtaskTimeoutTimer = setInterval(() => {
             status: 'failed',
             output: `超时：子任务运行 ${Math.round(taskElapsed)}s 未完成（限制 ${Math.round(subTaskTimeout * 2)}s）`
           });
-          logHere(runId, 'agent_thought', `⏰ [独立监控] 子任务超时: 「${task.title}」运行 ${Math.round(taskElapsed)}s，标记为失败`);
+            logHere(runId, 'agent_thought', `⏰ [独立监控] 子任务超时: 「${task.title}」运行 ${Math.round(taskElapsed)}s，标记为失败`);
 
           // If in claude-real mode, kill the associated process
           const child = activeClaudeChildren.get(runId);
           if (child && !child.killed) {
             child.kill('SIGTERM');
-            logHere(runId, 'system', `🔪 [独立监控] 已终止 Claude 子进程 (run=${runId})`);
+              logHere(runId, 'system', `🔪 [独立监控] 已终止 Claude 子进程 (run=${runId})`);
           }
         }
       }
@@ -1252,7 +1261,7 @@ If the developer goal has been successfully fulfilled, mark "isTaskFinished" as 
     if (newChats % 10 === 0) {
       llmSummarizeContext(runId).then(summary => {
         if (summary) {
-          logHere(runId, 'system', `🧠 第 ${newChats} 轮自动上下文总结: ${truncate(summary, 200)}`);
+            logHere(runId, 'system', `🧠 第 ${newChats} 轮自动上下文总结: ${truncate(summary, 200)}`);
         }
       }).catch(() => {}); // Don't let summary failure break the run
     }
@@ -1426,10 +1435,10 @@ export async function runTaskAgentStep(runId: string): Promise<void> {
 
       const reqJson = JSON.stringify(requirements, null, 2);
       if (requirements.certaintyScore >= REQUIREMENTS_CERTAINTY_THRESHOLD) {
-        logHere(runId, 'system', `🟢 [Task Agent] 确定性 ${requirements.certaintyScore} 分，直接执行。`);
+          logHere(runId, 'system', `🟢 [Task Agent] 确定性 ${requirements.certaintyScore} 分，直接执行。`);
       } else {
         updateRun({ id: runId, status: 'awaiting_requirements_confirm', planDoc: reqJson });
-        logHere(runId, 'system', `🔴 [Task Agent] 确定性 ${requirements.certaintyScore} 分，暂停等待确认。`);
+          logHere(runId, 'system', `🔴 [Task Agent] 确定性 ${requirements.certaintyScore} 分，暂停等待确认。`);
         return;
       }
     }
@@ -1441,7 +1450,7 @@ export async function runTaskAgentStep(runId: string): Promise<void> {
       const req = JSON.parse(run.planDoc || '{}') as RequirementsAnalysis;
       if (req.summary) {
         const reqBlock = `\n\n【已确认的抓取需求】\n数据源：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n${req.ambiguities?.length > 0 ? '\n注意：' + req.ambiguities.join('、') : ''}`;
-        logHere(runId, 'system', `📋 [Task Agent] 需求已确认：${req.summary}`);
+          logHere(runId, 'system', `📋 [Task Agent] 需求已确认：${req.summary}`);
       }
     } catch {}
     updateRun({ id: runId, status: 'running', currentChats: run.currentChats + 1 });
@@ -2062,10 +2071,10 @@ async function verifySubTaskCompletion(runId: string, workingDir: string | undef
         const summary = testOutput.split('\n').filter(l =>
           l.includes('FAIL') || l.includes('Error') || l.includes('✕')
         ).slice(0, 10).join('\n');
-        logHere(runId, 'system', `❌ 子任务验证失败: 测试未通过\n${summary.slice(0, 1000)}`);
+          logHere(runId, 'system', `❌ 子任务验证失败: 测试未通过\n${summary.slice(0, 1000)}`);
         return false;
       } else {
-        logHere(runId, 'system', `✅ 子任务验证通过: 所有测试通过`);
+          logHere(runId, 'system', `✅ 子任务验证通过: 所有测试通过`);
       }
     }
   } catch (e: any) {
@@ -2292,7 +2301,7 @@ async function reviewCodeQuality(runId: string, workingDir: string | undefined, 
     // ─── 2. 运行测试（如果存在） ─────────────────────────────────────────
     if (testFiles) {
       try {
-        logHere(runId, 'system', `🧪 代码审查：运行测试...`);
+          logHere(runId, 'system', `🧪 代码审查：运行测试...`);
         const testOutput = execSync('npm test 2>&1 || true', {
           cwd: workingDir, encoding: 'utf8', timeout: 120_000,
           env: { ...process.env, FORCE_COLOR: '0', CI: '1' }
@@ -2308,7 +2317,7 @@ async function reviewCodeQuality(runId: string, workingDir: string | undefined, 
           issues.push(`❌ 测试未通过:\n${failedTests.slice(0, 300)}`);
           score -= 3;
         } else {
-          logHere(runId, 'system', `✅ 代码审查：所有测试通过`);
+            logHere(runId, 'system', `✅ 代码审查：所有测试通过`);
           score += 1;
         }
       } catch { /* test command failed, will be caught above */ }
@@ -3037,7 +3046,7 @@ async function reviewRoundOutcome(run: AgentRun, claudeFinalText: string, curren
           if (pkg.scripts?.build) {
             const buildOut = execSync('npm run build 2>&1 || true', {
               cwd: run.workingDir, encoding: 'utf8', timeout: 120000
-            });
+              });
             if (buildOut.includes('error') || buildOut.includes('Error') || buildOut.includes('failed')) {
               buildStatus = '❌ 构建失败';
             } else {
@@ -3425,7 +3434,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
         try {
           await routeStreamEvent(evt);
         } catch (e: any) {
-          logHere(runId, 'system', `路由 stream 事件出错: ${e?.message || e}`);
+            logHere(runId, 'system', `路由 stream 事件出错: ${e?.message || e}`);
         }
       }
       draining = false;
@@ -3436,7 +3445,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
       const t = evt.type;
       if (t === 'system' && evt.subtype === 'init') {
         capturedSessionId = evt.session_id || null;
-        logHere(
+          logHere(
           runId,
           'claude_session',
           `🪟 Claude 会话已建立: sessionId=${capturedSessionId}\n模型: ${evt.model}\ncwd: ${evt.cwd}\npermissionMode: ${evt.permissionMode}`
@@ -3448,12 +3457,12 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
         if (!Array.isArray(content)) return;
         for (const block of content) {
           if (block.type === 'text' && block.text) {
-            logHere(runId, 'claude_text', block.text);
+              logHere(runId, 'claude_text', block.text);
             finalText = block.text;
           } else if (block.type === 'tool_use') {
             const toolName = block.name || '<unknown>';
             const argsBrief = JSON.stringify(block.input ?? {}).slice(0, 600);
-            logHere(runId, 'claude_tool_use', `🔧 ${toolName}\n参数: ${argsBrief}`);
+              logHere(runId, 'claude_tool_use', `🔧 ${toolName}\n参数: ${argsBrief}`);
 
             // In-flight safety review
             let verdict: ToolUseVerdict;
@@ -3463,7 +3472,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
               verdict = { isSafe: false, reason: `评审器调用失败: ${e?.message || e}` };
             }
             if (!verdict.isSafe) {
-              logHere(
+                logHere(
                 runId,
                 'agent_auth',
                 `🚫 运行中拦截: 工具 "${toolName}" 被判定为不安全。\n参数: ${argsBrief}\n原因: ${verdict.reason}\n已挂起，等待用户确认是否继续。`,
@@ -3474,7 +3483,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
               child.kill('SIGTERM');
               return;
             }
-            logHere(runId, 'agent_auth', `🛡️ 运行中放行: 工具 "${toolName}" 安全。\n评估: ${verdict.reason}`);
+              logHere(runId, 'agent_auth', `🛡️ 运行中放行: 工具 "${toolName}" 安全。\n评估: ${verdict.reason}`);
           }
         }
         return;
@@ -3490,7 +3499,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
                 : Array.isArray(block.content)
                 ? block.content.map((c: any) => c.text ?? JSON.stringify(c)).join('\n')
                 : JSON.stringify(block.content ?? '');
-            logHere(runId, 'claude_tool_result', `📦 ${text.slice(0, 1500)}`);
+              logHere(runId, 'claude_tool_result', `📦 ${text.slice(0, 1500)}`);
           }
         }
         return;
@@ -3513,18 +3522,18 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
         if (budgetHint) budgetExhausted = true;
 
         const ctxPctStr = (ctxRatio * 100).toFixed(1);
-        logHere(
+          logHere(
           runId,
           'claude_session',
           `🪟 本轮结束: turns=${evt.num_turns} cost=$${costUsd.toFixed(4)} tokens(in/out)=${u.input_tokens || 0}/${u.output_tokens || 0} ctx=${ctxPctStr}% terminal=${terminal}${budgetExhausted ? ' [预算耗尽]' : ''}`
         );
         // Context-warning thresholds — auto-compact when usage is high
         if (ctxRatio >= 0.80 && ctxRatio < 0.95) {
-          logHere(runId, 'claude_session', `⚠️ 上下文使用 ${ctxPctStr}%，自动触发上下文压缩。`);
+            logHere(runId, 'claude_session', `⚠️ 上下文使用 ${ctxPctStr}%，自动触发上下文压缩。`);
           // Auto-compact: keep only last 10 logs
           compactHistoryForRun(runId, 10);
         } else if (ctxRatio >= 0.95) {
-          logHere(runId, 'claude_session', `🚨 上下文使用 ${ctxPctStr}%，上下文窗口即将耗尽。Claude 将在下一轮收到收尾提示。`);
+            logHere(runId, 'claude_session', `🚨 上下文使用 ${ctxPctStr}%，上下文窗口即将耗尽。Claude 将在下一轮收到收尾提示。`);
         }
         if (resultStr) {
           finalText = resultStr;
@@ -3540,7 +3549,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
         pendingEvents.push(evt);
         drain();
       } catch (_) {
-        logHere(runId, 'system', `(无法解析 stream-json 行) ${line.slice(0, 200)}`);
+          logHere(runId, 'system', `(无法解析 stream-json 行) ${line.slice(0, 200)}`);
       }
     });
 
@@ -3562,7 +3571,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
         await new Promise((r) => setTimeout(r, 50));
       }
       if (stderrBuf.trim()) {
-        logHere(runId, 'system', `claude stderr:\n${stderrBuf.trim().slice(0, 1500)}`);
+          logHere(runId, 'system', `claude stderr:\n${stderrBuf.trim().slice(0, 1500)}`);
       }
 
       // Update persistent connection state
@@ -3623,7 +3632,7 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
         const taskElapsed = (Date.now() - new Date(task.updatedAt).getTime()) / 1000;
         if (taskElapsed > subTaskTimeout * AGENT_CONFIG.subtaskTimeoutMultiplier) { // 2x the expected time = timeout
           updateSubTask(task.id, { status: 'failed', output: `超时：子任务运行 ${Math.round(taskElapsed)}s 未完成（限制 ${Math.round(subTaskTimeout * 2)}s）` });
-          logHere(runId, 'agent_thought', `⏰ 子任务超时: 「${task.title}」运行 ${Math.round(taskElapsed)}s，标记为失败`);
+            logHere(runId, 'agent_thought', `⏰ 子任务超时: 「${task.title}」运行 ${Math.round(taskElapsed)}s，标记为失败`);
         }
       }
     }
@@ -3663,7 +3672,7 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
       // ─── 增量学习：读取历史教训 ──────────────────────────────────────
       const historicalLessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
       if (historicalLessons) {
-        logHere(runId, 'agent_thought', `📖 发现历史教训：${historicalLessons.length > 100 ? historicalLessons.slice(0, 100) + '...' : historicalLessons}`);
+          logHere(runId, 'agent_thought', `📖 发现历史教训：${historicalLessons.length > 100 ? historicalLessons.slice(0, 100) + '...' : historicalLessons}`);
       }
 
       // ─── 增量开发模式：分析现有项目结构 ──────────────────────────────
@@ -3686,7 +3695,7 @@ ${fileList}
 ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
 
 请在设计时考虑现有代码结构，不要覆盖已有文件。新功能应该与现有代码集成。`;
-          logHere(runId, 'agent_thought', `📁 检测到现有项目，将基于现有结构添加功能`);
+            logHere(runId, 'agent_thought', `📁 检测到现有项目，将基于现有结构添加功能`);
         } catch { /* ignore */ }
       }
 
@@ -3695,7 +3704,7 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
       if (run.workingDir) {
         projectContext = extractProjectContext(run.workingDir);
         if (projectContext) {
-          logHere(runId, 'agent_thought', `📋 已提取项目上下文（技术栈、规范、文件结构）`);
+            logHere(runId, 'agent_thought', `📋 已提取项目上下文（技术栈、规范、文件结构）`);
         }
       }
 
@@ -3708,7 +3717,7 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
         return;
       }
       if (!decision.isSafe) {
-        logHere(
+          logHere(
           runId,
           'agent_auth',
           `🚫 预授权拒绝: ${decision.reason}\n该目标在 AGENT 看来涉及高风险操作，已挂起，等待用户决策。`,
@@ -3736,7 +3745,7 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
       const memoryBlock = buildMemoryContextBlock(run.workingDir);
       if (memoryBlock) {
         promptForClaude = `${memoryBlock}\n\n---\n\n${promptForClaude}`;
-        logHere(runId, 'agent_thought', `🧠 已注入项目历史记忆到首轮 prompt（${memoryBlock.length} 字）`);
+          logHere(runId, 'agent_thought', `🧠 已注入项目历史记忆到首轮 prompt（${memoryBlock.length} 字）`);
       }
 
       // Inject historical lessons to avoid repeating past mistakes
@@ -3755,18 +3764,18 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
       const requirements = await reviewRequirements(run);
       if (requirements) {
         const reqSummary = formatRequirements(requirements);
-        logHere(runId, 'system', reqSummary);
+          logHere(runId, 'system', reqSummary);
 
         // Store requirements in planDoc for later resume
         const reqJson = JSON.stringify(requirements, null, 2);
 
         if (requirements.certaintyScore >= REQUIREMENTS_CERTAINTY_THRESHOLD) {
           // High certainty → continue to design phase directly
-          logHere(runId, 'system', `🟢 确定性 ${requirements.certaintyScore} 分（≥ ${REQUIREMENTS_CERTAINTY_THRESHOLD}），直接进入设计阶段。`);
+            logHere(runId, 'system', `🟢 确定性 ${requirements.certaintyScore} 分（≥ ${REQUIREMENTS_CERTAINTY_THRESHOLD}），直接进入设计阶段。`);
         } else {
           // Low certainty → pause for user review
           updateRun({ id: runId, status: 'awaiting_requirements_confirm', planDoc: reqJson });
-          logHere(runId, 'system', `🔴 确定性 ${requirements.certaintyScore} 分（< ${REQUIREMENTS_CERTAINTY_THRESHOLD}），暂停等待确认。`);
+            logHere(runId, 'system', `🔴 确定性 ${requirements.certaintyScore} 分（< ${REQUIREMENTS_CERTAINTY_THRESHOLD}），暂停等待确认。`);
           return;
         }
       }
@@ -3778,7 +3787,7 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
       const researchResult = await conductOnlineResearch(runId, run);
 
       if (researchResult) {
-        logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目，已保存到 .agent/research/`);
+          logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目，已保存到 .agent/research/`);
       }
       updateTodoItem(runId, 'design', 'in_progress');
 
@@ -3807,7 +3816,7 @@ ${topProjects.map(p => `### ${p.name}
 理解后重新实现，不要直接复制代码。
 完整调研报告（含所有 ${researchResult.projects.length} 个项目）见: .agent/research/open-source-research.md`;
         promptForClaude = `${promptForClaude}\n\n${researchBlock}`;
-        logHere(runId, 'agent_thought', `📚 已将调研结果精选为 ${topProjects.length} 个参考方案注入 Claude prompt（共调研 ${researchResult.projects.length} 个项目）`);
+          logHere(runId, 'agent_thought', `📚 已将调研结果精选为 ${topProjects.length} 个参考方案注入 Claude prompt（共调研 ${researchResult.projects.length} 个项目）`);
       }
 
       // Inject existing project context for incremental development
@@ -3828,7 +3837,7 @@ ${topProjects.map(p => `### ${p.name}
         const tpl = getTechTemplateByKey(techTemplateId);
         if (tpl) {
           promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${tpl.prompt}`;
-          logHere(runId, 'agent_thought', `🛠️ 已注入技术路线模板: ${tpl.name} (${techTemplateId})`);
+            logHere(runId, 'agent_thought', `🛠️ 已注入技术路线模板: ${tpl.name} (${techTemplateId})`);
         }
       }
 
@@ -3845,7 +3854,7 @@ ${topProjects.map(p => `### ${p.name}
         };
         const styleDesc = styleDescriptions[uiStyle] || styleDescriptions.glassmorphism;
         promptForClaude = `${promptForClaude}\n\n---\n\n${styleDesc}`;
-        logHere(runId, 'agent_thought', `🎨 已注入 UI 风格: ${uiStyle}`);
+          logHere(runId, 'agent_thought', `🎨 已注入 UI 风格: ${uiStyle}`);
       }
 
       allowedTools = decision.allowedTools;
@@ -3865,11 +3874,11 @@ ${topProjects.map(p => `### ${p.name}
 
       if (latestSupplement && (existingDesign || existingSubTasks.length > 0)) {
         // Analyze impact of supplement on existing plan
-        logHere(runId, 'agent_thought', `📊 正在分析补充需求的影响范围...`);
+          logHere(runId, 'agent_thought', `📊 正在分析补充需求的影响范围...`);
         const supplement = latestSupplement.message.replace('📋 补充需求: ', '');
         const impact = await analyzeSupplementImpact(run, supplement, existingDesign, existingSubTasks, run.targetGoal);
 
-        logHere(runId, 'agent_thought', `📋 补充需求影响分析：\n${impact.adjustedPlan}`);
+          logHere(runId, 'agent_thought', `📋 补充需求影响分析：\n${impact.adjustedPlan}`);
 
         // Mark affected sub-tasks as pending for re-planning
         if (impact.needsReSubTasks && impact.affectedSubTaskIds.length > 0) {
@@ -3882,7 +3891,7 @@ ${topProjects.map(p => `### ${p.name}
         }
 
         if (impact.needsReDesign || !hasDesign) {
-          logHere(runId, 'agent_thought', `🔄 需要重新设计架构，根据补充需求调整方案`);
+            logHere(runId, 'agent_thought', `🔄 需要重新设计架构，根据补充需求调整方案`);
         }
 
         promptForClaude = run.targetGoal;
@@ -3895,9 +3904,9 @@ ${topProjects.map(p => `### ${p.name}
         promptForClaude = run.targetGoal;
         if (!hasDesign) {
           promptForClaude = `${designDirective}\n\n---\n\n${promptForClaude}`;
-          logHere(runId, 'agent_thought', `🧠 恢复执行：design.md 不存在，注入架构设计指令`);
+            logHere(runId, 'agent_thought', `🧠 恢复执行：design.md 不存在，注入架构设计指令`);
         } else {
-          logHere(runId, 'agent_thought', `📄 design.md 已存在，跳过设计阶段，直接进入编码`);
+            logHere(runId, 'agent_thought', `📄 design.md 已存在，跳过设计阶段，直接进入编码`);
         }
       }
 
@@ -3907,10 +3916,10 @@ ${topProjects.map(p => `### ${p.name}
         : null;
       const hasResearch = existingResearch && fs.existsSync(existingResearch);
       if (!hasResearch && run.workingDir) {
-        logHere(runId, 'agent_thought', `🔍 恢复执行：正在进行在线调研...`);
+          logHere(runId, 'agent_thought', `🔍 恢复执行：正在进行在线调研...`);
         const researchResult = await conductOnlineResearch(runId, run);
         if (researchResult) {
-          logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目`);
+            logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目`);
           (run as any)._researchBlock = researchResult;
         }
       }
@@ -3956,7 +3965,7 @@ ${topProjects.map(p => `### ${p.name}
       const failureContext = getFailureContext(runId);
       if (failureContext) {
         promptForClaude = `${failureContext}\n\n---\n\n${promptForClaude}`;
-        logHere(runId, 'agent_thought', `🔧 已注入失败分析到下一轮 prompt`);
+          logHere(runId, 'agent_thought', `🔧 已注入失败分析到下一轮 prompt`);
       }
 
       // Inject code review issues if there are issues to fix
@@ -3964,7 +3973,7 @@ ${topProjects.map(p => `### ${p.name}
       if (codeReviewIssues) {
         const reviewBlock = `【代码审查意见 — 请修复以下问题】\n${codeReviewIssues}`;
         promptForClaude = `${reviewBlock}\n\n---\n\n${promptForClaude}`;
-        logHere(runId, 'agent_thought', `🔍 已注入代码审查意见到下一轮 prompt`);
+          logHere(runId, 'agent_thought', `🔍 已注入代码审查意见到下一轮 prompt`);
       }
       // ✅ 方案 A：完全恢复上次状态 — 复用数据库中保存的工具清单
       // 避免每次恢复时重新运行 reviewPreauthorization 导致工具权限变更
@@ -3973,7 +3982,7 @@ ${topProjects.map(p => `### ${p.name}
       try {
         allowedTools = JSON.parse(savedAllowedTools);
         disallowedTools = JSON.parse(savedDisallowedTools);
-        logHere(runId, 'agent_thought', `🛠️ 复用历史工具清单: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
+          logHere(runId, 'agent_thought', `🛠️ 复用历史工具清单: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
       } catch {
         // Fallback: 如果数据库中没有，重新评审一次并保存
         try {
@@ -3986,11 +3995,11 @@ ${topProjects.map(p => `### ${p.name}
             allowedTools: JSON.stringify(allowedTools),
             disallowedTools: JSON.stringify(disallowedTools)
           });
-          logHere(runId, 'agent_thought', `🛠️ 重新评审工具权限并保存: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
+            logHere(runId, 'agent_thought', `🛠️ 重新评审工具权限并保存: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
         } catch {
           allowedTools = [];
           disallowedTools = [];
-          logHere(runId, 'agent_thought', `⚠️ 工具权限评审失败，使用默认空清单`);
+            logHere(runId, 'agent_thought', `⚠️ 工具权限评审失败，使用默认空清单`);
         }
       }
     }
@@ -4000,14 +4009,14 @@ ${topProjects.map(p => `### ${p.name}
       try {
         const scaffold = await ensureGitRepo(run.workingDir);
         if (scaffold.initialized) {
-          logHere(runId, 'git', `🌳 已在 ${run.workingDir} 初始化 git 仓库 + 写入 .gitignore + 提交初始状态 (sha ${scaffold.initialCommit || 'n/a'})`);
+            logHere(runId, 'git', `🌳 已在 ${run.workingDir} 初始化 git 仓库 + 写入 .gitignore + 提交初始状态 (sha ${scaffold.initialCommit || 'n/a'})`);
         } else if (scaffold.reason?.includes('already')) {
-          logHere(runId, 'git', `🌳 检测到现有 git 仓库 (${run.workingDir})，跳过初始化`);
+            logHere(runId, 'git', `🌳 检测到现有 git 仓库 (${run.workingDir})，跳过初始化`);
         } else {
-          logHere(runId, 'git', `🌳 ${scaffold.reason || '跳过 git 初始化'}`);
+            logHere(runId, 'git', `🌳 ${scaffold.reason || '跳过 git 初始化'}`);
         }
       } catch (e: any) {
-        logHere(runId, 'system', `git 初始化异常（忽略）: ${e?.message || e}`);
+          logHere(runId, 'system', `git 初始化异常（忽略）: ${e?.message || e}`);
       }
     }
 
@@ -4060,7 +4069,7 @@ ${topProjects.map((p: any) => `### ${p.name}
       logHere(runId, 'system', `❌ Agent 监督验证：TypeScript 编译仍有错误，Claude 可能未自检或未修复。`);
       await recordFailure(runId, 'compilation', 'TypeScript 编译检查失败，存在类型错误。', run.workingDir);
       if (!shouldRetry(runId)) {
-        logHere(runId, 'system', `🚫 已达最大重试次数（2次），标记为失败。`);
+          logHere(runId, 'system', `🚫 已达最大重试次数（2次），标记为失败。`);
         concludeRun(runId, 'failed', `TypeScript 编译多次失败，达到最大重试次数。`);
         return;
       }
@@ -4080,7 +4089,7 @@ ${topProjects.map((p: any) => `### ${p.name}
         // ─── 设计评审：自动审查 design.md 质量 ─────────────────────────
         const designReview = await reviewDesignQuality(runId, run.workingDir!);
         if (!designReview.passed) {
-          logHere(runId, 'system', `🔍 设计评审未通过：\n${designReview.issues.slice(0, 500)}`);
+            logHere(runId, 'system', `🔍 设计评审未通过：\n${designReview.issues.slice(0, 500)}`);
           // 注入评审意见，要求重新设计
           setSetting(`design_review_${runId}`, designReview.issues);
           // 继续当前轮次，让 Claude 重新设计
@@ -4089,12 +4098,12 @@ ${topProjects.map((p: any) => `### ${p.name}
           setTimeout(() => runClaudeRealAgentStep(runId), 2000);
           return;
         }
-        logHere(runId, 'agent_thought', `🔍 设计评审通过：${designReview.summary || '设计合理'}`);
+          logHere(runId, 'agent_thought', `🔍 设计评审通过：${designReview.summary || '设计合理'}`);
         setSetting(`design_review_${runId}`, '');
 
         // 自动通过设计审核，不再等人审
         if (run.maxChats > 2) {
-          logHere(runId, 'system', `📐 设计文档已生成并通过自动评审，直接进入任务分解阶段。`);
+            logHere(runId, 'system', `📐 设计文档已生成并通过自动评审，直接进入任务分解阶段。`);
           await decomposePlan(runId, run.workingDir);
           // Continue to next round
           run = getRun(runId) as AgentRun;
@@ -4116,10 +4125,10 @@ ${topProjects.map((p: any) => `### ${p.name}
           const reqBlock = `\n\n【已确认的需求 — 必须遵守】\n项目类型：${req.projectType}\n核心功能：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n预期交付：${req.deliverables.join('、')}\n${req.ambiguities?.length > 0 ? '\n注意：以下不明确的点尚未得到用户确认，请自行合理假设：' + req.ambiguities.join('、') : ''}\n${req.assumptions?.length > 0 ? '\n以下假设已被确认：' + req.assumptions.join('、') : ''}`;
           // Store to be appended to promptForClaude after first-round processing
           (run as any)._requirementsBlock = reqBlock;
-          logHere(runId, 'system', `📋 需求已确认，将注入到 Claude prompt 中。`);
+            logHere(runId, 'system', `📋 需求已确认，将注入到 Claude prompt 中。`);
         }
       } catch {
-        logHere(runId, 'system', `📋 需求确认恢复（无法读取历史需求分析，继续执行）`);
+          logHere(runId, 'system', `📋 需求确认恢复（无法读取历史需求分析，继续执行）`);
       }
       // Increment currentChats to skip the first-round block on resume (avoid re-running preauth + requirements)
       updateRun({ id: runId, status: 'running', currentChats: run.currentChats + 1 });
@@ -4128,7 +4137,7 @@ ${topProjects.map((p: any) => `### ${p.name}
       logHere(runId, 'agent_thought', `🔍 需求已确认，正在进行在线调研...`);
       const researchResult = await conductOnlineResearch(runId, run);
       if (researchResult) {
-        logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目`);
+          logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目`);
         // Store research result to be injected into design prompt later
         (run as any)._researchBlock = researchResult;
       }
@@ -4155,7 +4164,7 @@ ${topProjects.map((p: any) => `### ${p.name}
         // Multiple independent tasks available — run them in parallel
         const { completed, failed } = await runMultiAgentRound(runId, run);
         if (completed > 0 || failed > 0) {
-          logHere(runId, 'agent_thought', `🤖 多 Agent 本轮完成 ${completed} 个，失败 ${failed} 个`);
+            logHere(runId, 'agent_thought', `🤖 多 Agent 本轮完成 ${completed} 个，失败 ${failed} 个`);
           // Re-check for more ready tasks (dependencies may have been satisfied)
           const moreReady = getReadySubTasks(runId);
           if (moreReady.length > 0) {
@@ -4216,7 +4225,7 @@ ${topProjects.map((p: any) => `### ${p.name}
         const verificationPassed = await verifySubTaskCompletion(runId, run.workingDir, currentTask);
         if (!verificationPassed) {
           // 验证失败 → 子任务需要修复，不标记 completed
-          logHere(runId, 'system', `⚠️ 子任务「${currentTask.title}」验证未通过，将在下一轮修复。`);
+            logHere(runId, 'system', `⚠️ 子任务「${currentTask.title}」验证未通过，将在下一轮修复。`);
           updateSubTask(currentTask.id, { status: 'in_progress', output: `验证未通过，需要修复后重新提交。` });
           // 不进入下一个子任务，继续当前轮次
           run = getRun(runId) as AgentRun;
@@ -4227,12 +4236,12 @@ ${topProjects.map((p: any) => `### ${p.name}
 
         // Mark current sub-task as completed
         updateSubTask(currentTask.id, { status: 'completed', output: review.reasoning });
-        logHere(runId, 'agent_thought', `✅ 子任务完成: 「${currentTask.title}」(验证通过)`);
+          logHere(runId, 'agent_thought', `✅ 子任务完成: 「${currentTask.title}」(验证通过)`);
 
         // ─── 代码审查：Claude B 审查 Claude A 的代码 ─────────────────
         const reviewResult = await reviewCodeQuality(runId, run.workingDir, currentTask);
         if (!reviewResult.passed) {
-          logHere(runId, 'system', `🔍 代码审查未通过：\n${reviewResult.issues.slice(0, 500)}`);
+            logHere(runId, 'system', `🔍 代码审查未通过：\n${reviewResult.issues.slice(0, 500)}`);
           // 打回修复
           updateSubTask(currentTask.id, { status: 'in_progress', output: `代码审查未通过，需要修复：\n${reviewResult.issues.slice(0, 300)}` });
           // 注入审查意见到下一轮
@@ -4242,7 +4251,7 @@ ${topProjects.map((p: any) => `### ${p.name}
           setTimeout(() => runClaudeRealAgentStep(runId), 2000);
           return;
         }
-        logHere(runId, 'agent_thought', `🔍 代码审查通过：${reviewResult.summary || '代码质量良好'}`);
+          logHere(runId, 'agent_thought', `🔍 代码审查通过：${reviewResult.summary || '代码质量良好'}`);
         setSetting(`code_review_${runId}`, '');
 
         // Find next pending sub-task
@@ -4257,7 +4266,7 @@ ${topProjects.map((p: any) => `### ${p.name}
         if (nextTask) {
           // Start next sub-task
           updateSubTask(nextTask.id, { status: 'in_progress' });
-          logHere(runId, 'agent_thought', `🚀 开始下一子任务: 「${nextTask.title}」`);
+            logHere(runId, 'agent_thought', `🚀 开始下一子任务: 「${nextTask.title}」`);
           // Continue to next round instead of delivery gate
           run = getRun(runId) as AgentRun;
           if (!run) return;
@@ -4268,14 +4277,14 @@ ${topProjects.map((p: any) => `### ${p.name}
         // No more sub-tasks — all done, run quality gate before concluding
         const qualityGate = await runQualityGate(runId, run.workingDir);
         if (!qualityGate.passed) {
-          logHere(runId, 'system', `🔍 质量门禁未通过：\n${qualityGate.issues.slice(0, 500)}`);
+            logHere(runId, 'system', `🔍 质量门禁未通过：\n${qualityGate.issues.slice(0, 500)}`);
           updateSubTask(allTasks[allTasks.length - 1].id, { status: 'in_progress', output: `质量门禁未通过，需要修复：\n${qualityGate.issues.slice(0, 300)}` });
           run = getRun(runId) as AgentRun;
           if (!run) return;
           setTimeout(() => runClaudeRealAgentStep(runId), 2000);
           return;
         }
-        logHere(runId, 'system', `🔍 质量门禁通过：评分 ${qualityGate.score}/100\n${qualityGate.summary}`);
+          logHere(runId, 'system', `🔍 质量门禁通过：评分 ${qualityGate.score}/100\n${qualityGate.summary}`);
         concludeRun(runId, 'completed', `全部 ${allTasks.length} 个子任务已完成。${review.reasoning} 质量评分: ${qualityGate.score}/100`);
         return;
       }
@@ -4535,7 +4544,7 @@ async function runQualityGate(runId: string, workingDir: string | undefined): Pr
         // 检测是否是 Web 应用
         const hasServer = pkgJson.dependencies?.express || pkgJson.devDependencies?.vite;
         if (hasServer) {
-          logHere(runId, 'system', `🔌 端到端验证：启动应用并测试 HTTP 端点...`);
+            logHere(runId, 'system', `🔌 端到端验证：启动应用并测试 HTTP 端点...`);
 
           // 启动应用（后台）
           const script = pkgJson.scripts.dev || pkgJson.scripts.start;
@@ -4596,18 +4605,18 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
     try {
       const commit = await commitRunChanges(workingDir, runId, run.targetGoal);
       if (commit.committed) {
-        logHere(runId, 'git', `🌳 已提交本轮变更：${commit.filesChanged} 个文件 (sha ${commit.sha})`);
+          logHere(runId, 'git', `🌳 已提交本轮变更：${commit.filesChanged} 个文件 (sha ${commit.sha})`);
 
         // Generate diff report for traceability
         try {
           const { execSync } = await import('child_process');
           const diffStat = execSync(`git diff --stat HEAD~1`, { cwd: workingDir, encoding: 'utf8', timeout: 5000 }).trim();
           if (diffStat) {
-            logHere(runId, 'git', `📋 本轮变更摘要:\n${diffStat}`);
+              logHere(runId, 'git', `📋 本轮变更摘要:\n${diffStat}`);
           }
         } catch { /* ignore diff errors */ }
       } else {
-        logHere(runId, 'git', `🌳 工作区无变更，跳过 commit`);
+          logHere(runId, 'git', `🌳 工作区无变更，跳过 commit`);
       }
     } catch (e: any) {
       logHere(runId, 'system', `git commit 异常（继续验证）: ${e?.message || e}`);
@@ -4619,9 +4628,9 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
     try {
       const regression = await runRegressionCheck(runId, workingDir);
       if (regression.warnings.length > 0) {
-        logHere(runId, 'verification', `⚠️ 回归检测发现 ${regression.warnings.length} 条警告:\n${regression.warnings.join('\n')}`, { isSafe: false });
+          logHere(runId, 'verification', `⚠️ 回归检测发现 ${regression.warnings.length} 条警告:\n${regression.warnings.join('\n')}`, { isSafe: false });
       } else {
-        logHere(runId, 'verification', `🔬 回归检测通过：${regression.filesChanged} 个文件变更，${regression.linesAdded} 行新增，${regression.linesDeleted} 行删除`);
+          logHere(runId, 'verification', `🔬 回归检测通过：${regression.filesChanged} 个文件变更，${regression.linesAdded} 行新增，${regression.linesDeleted} 行删除`);
       }
     } catch (e: any) {
       logHere(runId, 'system', `回归检测失败（继续验证）: ${e?.message || e}`);
@@ -4642,7 +4651,7 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
       const { execSync } = await import('child_process');
       const fullDiff = execSync(`git diff --stat HEAD~${Math.min(totalChats, 20)}`, { cwd: workingDir, encoding: 'utf8', timeout: 10000 }).trim();
       if (fullDiff) {
-        logHere(runId, 'git', `📊 完整 diff 报告（${totalChats} 轮累计）:\n${fullDiff}`);
+          logHere(runId, 'git', `📊 完整 diff 报告（${totalChats} 轮累计）:\n${fullDiff}`);
       }
     } catch { /* ignore */ }
   }
@@ -4700,7 +4709,7 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
           execSync(`git revert --no-edit ${runCommits}`, {
             cwd: workingDir, encoding: 'utf8', timeout: 10000
           });
-          logHere(runId, 'git', `🔙 自动回滚：已 revert commit ${runCommits.slice(0, 8)}`);
+            logHere(runId, 'git', `🔙 自动回滚：已 revert commit ${runCommits.slice(0, 8)}`);
         } else {
           // Fallback: hard reset to before run started
           const preRunCommit = execSync(`git log --oneline --before="${new Date(run.createdAt).toISOString()}" -1 --format="%H"`, {
@@ -4709,12 +4718,12 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
           if (preRunCommit) {
             execSync(`git reset --hard ${preRunCommit}`, {
               cwd: workingDir, encoding: 'utf8', timeout: 10000
-            });
-            logHere(runId, 'git', `🔙 自动回滚：已 reset 到 ${preRunCommit.slice(0, 8)}`);
+              });
+              logHere(runId, 'git', `🔙 自动回滚：已 reset 到 ${preRunCommit.slice(0, 8)}`);
           }
         }
       } catch (e: any) {
-        logHere(runId, 'system', `⚠️ 自动回滚失败: ${e?.message?.slice(0, 200) || e}`);
+          logHere(runId, 'system', `⚠️ 自动回滚失败: ${e?.message?.slice(0, 200) || e}`);
       }
     }
 
@@ -4869,7 +4878,7 @@ function tryCaptureDesignDoc(runId: string, workingDir?: string): void {
         const run = getRun(runId);
         if (!run?.planDoc) {
           updateRun({ id: runId, planDoc: designPath });
-          logHere(runId, 'agent_thought', `📐 已捕获架构设计文档: ${designPath} (${designContent.length} 字)`);
+            logHere(runId, 'agent_thought', `📐 已捕获架构设计文档: ${designPath} (${designContent.length} 字)`);
       updateTodoItem(runId, 'design', 'done');
         }
       }
@@ -4993,7 +5002,7 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 4000)}` : '（暂�
     } catch (e: any) {
       lastError = e;
       if (attempt < maxRetries - 1) {
-        logHere(runId, 'agent_thought', `⚠️ 任务分解第 ${attempt + 1} 次失败: ${e?.message || e}，正在重试...`);
+          logHere(runId, 'agent_thought', `⚠️ 任务分解第 ${attempt + 1} 次失败: ${e?.message || e}，正在重试...`);
         await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
       }
     }
@@ -5301,10 +5310,10 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
         execSync(`git apply --3way "${patchPath}"`, {
           cwd: mainDir, encoding: 'utf8', timeout: 10000
         });
-        logHere(runId, 'system', `✅ Agent "${task.title}" 变更已合并（三方合并成功）`);
+          logHere(runId, 'system', `✅ Agent "${task.title}" 变更已合并（三方合并成功）`);
       } catch (mergeErr: any) {
         // 3-way merge failed — fall back to direct file copy with conflict warning
-        logHere(runId, 'system', `⚠️ Agent "${task.title}" 三方合并失败: ${mergeErr?.message || 'conflict'}，回退到直接复制`);
+          logHere(runId, 'system', `⚠️ Agent "${task.title}" 三方合并失败: ${mergeErr?.message || 'conflict'}，回退到直接复制`);
         // Extract changed file list from the patch
         const changedFiles = patch
           .split('diff --git')
@@ -5321,9 +5330,9 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
           if (copy && fs.existsSync(copy.src)) {
             await fs.promises.mkdir(path.dirname(copy.dest), { recursive: true });
             await fs.promises.copyFile(copy.src, copy.dest);
-            logHere(runId, 'system', `  📄 覆盖文件: ${file}`);
+              logHere(runId, 'system', `  📄 覆盖文件: ${file}`);
           } else if (!copy) {
-            logHere(runId, 'system', `  🚫 跳过不安全路径: ${file}`);
+              logHere(runId, 'system', `  🚫 跳过不安全路径: ${file}`);
           }
         }
       }
@@ -5341,7 +5350,7 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
         if (msg.includes('nothing to commit') || msg.includes('no changes added')) {
           // Expected — merge didn't produce new changes
         } else {
-          logHere(runId, 'system', `⚠️ Agent "${task.title}" git commit 失败: ${msg.slice(0, 200)}`);
+            logHere(runId, 'system', `⚠️ Agent "${task.title}" git commit 失败: ${msg.slice(0, 200)}`);
         }
       }
     }
