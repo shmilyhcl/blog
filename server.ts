@@ -330,9 +330,10 @@ app.post('/api/agent/runs', (req, res) => {
   const resolvedMode: 'simulated' | 'claude-real' =
     agentMode === 'claude-real' ? 'claude-real' : 'simulated';
 
-  // Resolve workingDir to absolute path relative to project root
+  // Resolve workingDir to absolute path under /Users/shmily/tmp/assets/
+  const DEFAULT_ASSETS_DIR = '/Users/shmily/tmp/assets';
   const resolvedWorkingDir = workingDir
-    ? (workingDir.startsWith('/') ? workingDir : path.resolve(process.cwd(), workingDir))
+    ? (workingDir.startsWith('/') ? workingDir : path.resolve(DEFAULT_ASSETS_DIR, workingDir))
     : undefined;
 
   const newRun: AgentRun = {
