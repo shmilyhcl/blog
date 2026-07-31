@@ -219,53 +219,81 @@ async function conductOnlineResearch(runId: string, run: AgentRun): Promise<Rese
       logHere(runId, 'agent_thought', `⚠️ GitHub 搜索失败：${e?.message?.slice(0, 100) || e}`);
     }
 
-    // Step 3: Single LLM call — analyze relevance AND supplement projects
+    // Step 3: Download README from top projects for feature analysis
+    const projectReadmes: string[] = [];
+    for (const project of allProjects.slice(0, 3)) {
+      try {
+        const readmeUrl = `https://raw.githubusercontent.com/${project.name}/main/README.md`;
+        const resp = await fetch(readmeUrl, { signal: AbortSignal.timeout(5000) });
+        if (resp.ok) {
+          const readme = await resp.text();
+          projectReadmes.push(`### ${project.name}\n${readme.slice(0, 2000)}`);
+        } else {
+          // Try master branch
+          const readmeUrl2 = `https://raw.githubusercontent.com/${project.name}/master/README.md`;
+          const resp2 = await fetch(readmeUrl2, { signal: AbortSignal.timeout(5000) });
+          if (resp2.ok) {
+            const readme = await resp2.text();
+            projectReadmes.push(`### ${project.name}\n${readme.slice(0, 2000)}`);
+          }
+        }
+      } catch { /* skip */ }
+    }
+
+    // Step 4: Single LLM call — analyze features, design patterns, user flows from real projects
     try {
       const analysisPrompt = allProjects.length > 0
         ? `用户需求：${run.targetGoal}
 
-GitHub 搜索结果（请评估每个项目的关联度，并补充你知道的其他相关项目）：
+GitHub 搜索结果（请评估每个项目的关联度）：
 ${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.summary}`).join('\n')}
 
-请输出 JSON：
+${projectReadmes.length > 0 ? `项目 README 摘录（供参考其功能列表和设计）：\n${projectReadmes.join('\n\n')}` : ''}
+
+请分析上述项目，输出 JSON：
 {
-  "evaluations": [{"index": 1, "whyRelevant": "为什么相关，可借鉴什么"}],
-  "additionalProjects": [{"name": "owner/repo", "url": "https://github.com/...", "stars": "star 数", "summary": "简介", "keyFeatures": ["功能"], "whyRelevant": "为什么相关"}]
+  "commonFeatures": ["这些项目共有的核心功能列表"],
+  "designPatterns": ["常见的设计模式/架构模式"],
+  "userFlows": ["典型用户操作流程"],
+  "recommendedFeatures": ["基于用户目标，建议实现的功能清单（15-20项）"]
 }
-注意：只列出真实存在的项目，不要编造。`
+注意：只分析真实存在的项目，不要编造。`
         : `用户需求：${run.targetGoal}
 
-请从你的知识库中找出 5-6 个与用户需求相关的真实存在的开源项目。只列出你知道的项目，不要编造。
+请从你的知识库中找出 5-6 个与用户需求相关的真实存在的开源项目。
 
 请输出 JSON：
 {
-  "evaluations": [],
-  "additionalProjects": [{"name": "owner/repo", "url": "https://github.com/...", "stars": "star 数", "summary": "简介", "keyFeatures": ["功能"], "whyRelevant": "为什么相关"}]
+  "commonFeatures": ["这类应用的核心功能列表"],
+  "designPatterns": ["常见的设计模式"],
+  "userFlows": ["典型用户操作流程"],
+  "recommendedFeatures": ["建议实现的功能清单（15-20项）"]
 }`;
 
       const analysisResult = await callUnifiedLlm({
-        systemInstruction: `你是一个「技术调研专家」。请评估开源项目与用户需求的关联度，并补充你知道的其他相关项目。输出必须符合 JSON Schema。`,
+        systemInstruction: `你是一个「技术调研专家」。请分析开源项目的功能、设计模式和用户流程，输出结构化调研结果。`,
         prompt: analysisPrompt,
         model: selectModelForTask('review'),
         schema: {
           type: Type.OBJECT,
           properties: {
-            evaluations: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { index: { type: Type.NUMBER }, whyRelevant: { type: Type.STRING } }, required: ['index', 'whyRelevant'] } },
-            additionalProjects: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { name: { type: Type.STRING }, url: { type: Type.STRING }, stars: { type: Type.STRING }, summary: { type: Type.STRING }, keyFeatures: { type: Type.ARRAY, items: { type: Type.STRING } }, whyRelevant: { type: Type.STRING } }, required: ['name', 'url', 'summary'] } }
+            commonFeatures: { type: Type.ARRAY, items: { type: Type.STRING } },
+            designPatterns: { type: Type.ARRAY, items: { type: Type.STRING } },
+            userFlows: { type: Type.ARRAY, items: { type: Type.STRING } },
+            recommendedFeatures: { type: Type.ARRAY, items: { type: Type.STRING } }
           },
-          required: ['additionalProjects']
+          required: ['commonFeatures', 'recommendedFeatures']
         }
       });
 
-      // Apply evaluations
-      if (Array.isArray((analysisResult as any)?.evaluations)) {
-        for (const item of (analysisResult as any).evaluations) {
-          const idx = (item.index as number) - 1;
-          if (idx >= 0 && idx < allProjects.length) {
-            allProjects[idx].whyRelevant = item.whyRelevant || '';
-          }
-        }
-      }
+      // Store research insights for later injection into Claude prompt
+      const researchInsights = {
+        features: (analysisResult as any)?.commonFeatures || [],
+        patterns: (analysisResult as any)?.designPatterns || [],
+        flows: (analysisResult as any)?.userFlows || [],
+        recommendations: (analysisResult as any)?.recommendedFeatures || []
+      };
+      setSetting(`research_${runId}`, JSON.stringify(researchInsights));
 
       // Add supplementary projects (with verification)
       if (Array.isArray((analysisResult as any)?.additionalProjects)) {
@@ -3883,6 +3911,32 @@ ${topProjects.map(p => `### ${p.name}
       // Inject extracted project context (tech stack, conventions)
       if (projectContext) {
         promptForClaude = `${promptForClaude}\n\n---\n\n${projectContext}`;
+      }
+
+      // Inject research insights from open-source projects
+      const researchRaw = getSetting(`research_${runId}`, null);
+      if (researchRaw) {
+        try {
+          const insights = JSON.parse(researchRaw);
+          const researchBlock = `
+【开源项目调研结果 — 请在设计时参考】
+
+## 常见功能清单
+${(insights.features || []).map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
+
+## 常见设计模式
+${(insights.patterns || []).map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}
+
+## 典型用户操作流程
+${(insights.flows || []).map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
+
+## 建议实现的功能清单
+${(insights.recommendations || []).map((r: string, i: number) => `${i + 1}. ${r}`).join('\n')}
+
+请在架构设计和编码时，参考上述开源项目的功能清单、设计模式和用户流程。确保你的应用具备完整的功能集和良好的用户体验。`;
+          promptForClaude = `${promptForClaude}\n\n---\n\n${researchBlock}`;
+          logHere(runId, 'agent_thought', `📚 已注入开源调研结果（${insights.features?.length || 0} 个功能、${insights.patterns?.length || 0} 个设计模式）`);
+        } catch { /* ignore parse errors */ }
       }
 
       // ----- Tech Stack Template Injection -----
