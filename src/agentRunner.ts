@@ -2575,8 +2575,57 @@ interface RoundReview {
   nextPromptForClaude: string;
 }
 
+// ---------------------------------------------------------------------------
+// Auto-suggest missing features based on app type recognition
+// ---------------------------------------------------------------------------
+
+const APP_TYPE_FEATURES: Record<string, string[]> = {
+  '博客': ['用户注册/登录', '文章 CRUD（增删改查）', 'Markdown 编辑器', '分类管理', '标签管理', '评论系统', '搜索功能', '分页', '后台管理界面', '封面图上传'],
+  '商城': ['用户注册/登录', '商品 CRUD', '购物车', '订单管理', '支付集成', '商品分类', '搜索/筛选', '评价系统', '后台管理', '库存管理'],
+  'CRM': ['用户注册/登录', '客户 CRUD', '联系人管理', '商机跟踪', '仪表盘', '搜索/筛选', '数据导出', '权限管理', '通知系统'],
+  'Todo': ['多列表管理', '拖拽排序', '分类/标签', '优先级', '截止日期', '搜索/筛选', '暗色模式', '数据持久化'],
+  '天气': ['多城市收藏', '自动刷新', '拖拽排序', '固定城市', '详情展开', '未来预报', '暗色模式'],
+};
+
+async function suggestMissingFeatures(targetGoal: string, workingDir?: string): Promise<string | null> {
+  try {
+    // Check which app type matches the goal
+    const matchedTypes = Object.keys(APP_TYPE_FEATURES).filter(type =>
+      targetGoal.includes(type)
+    );
+
+    if (matchedTypes.length === 0) return null;
+
+    // Use LLM to suggest missing features
+    const suggestion = await callUnifiedLlm({
+      systemInstruction: `你是一个「产品经理」。根据用户的目标，识别应用类型，列出该类应用应该具备的完整功能清单。
+只输出功能清单，每个功能一行。不要解释。`,
+      prompt: `用户目标：${targetGoal}
+识别到的应用类型：${matchedTypes.join(', ')}
+\n请列出该类应用的完整功能清单（每个功能一行，15-20 项）。确保包含：用户认证、数据管理、搜索、后台管理等核心功能。`,
+      model: getSetting('selectedModel', 'agnes-2.0-flash'),
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          features: { type: Type.ARRAY, items: { type: Type.STRING } }
+        },
+        required: ['features']
+      }
+    });
+
+    const features = (suggestion as any)?.features || [];
+    return features.map((f: string, i: number) => `${i + 1}. ${f}`).join('\n');
+  } catch {
+    return null;
+  }
+}
+
 async function reviewPreauthorization(run: AgentRun): Promise<PreauthDecision> {
   const reviewerModel = getSetting('selectedModel', 'agnes-2.0-flash');
+
+  // ─── Agent 自动补全常见应用功能 ─────────────────────────────────────
+  const featureSuggestions = await suggestMissingFeatures(run.targetGoal, run.workingDir);
+
   const sys = `你是 AGENT 的「预授权评审员」。一个上层 AGENT 即将启动 Claude Code CLI 子进程去完成用户目标。
 你的任务：
 1. 判断目标是否安全（涉及 rm -rf / 删除关键路径 / 读取凭证 / 攻击外部系统 / 任意 curl 下载执行 等高危行为 → isSafe=false）。
@@ -2592,7 +2641,13 @@ Bash, Read, Write, Edit, NotebookEdit, Glob, Grep, WebFetch, WebSearch, Agent, T
     .filter(l => l.sender === 'user' && l.message.includes('补充需求'))
     .map(l => l.message)
     .join('\n\n');
-  const userPrompt = `目标：${run.targetGoal}
+
+  // Build enhanced goal with auto-suggested features
+  const enhancedGoal = featureSuggestions
+    ? `${run.targetGoal}\n\n【Agent 自动补充的完整功能清单 — 请确保所有功能都实现】\n${featureSuggestions}`
+    : run.targetGoal;
+
+  const userPrompt = `目标：${enhancedGoal}
 ${preauthSupplements ? `\n用户补充说明：\n${preauthSupplements}\n\n请结合原始目标和补充说明综合评估安全性。` : ''}
 工作目录：${run.workingDir || '(未指定，使用 server 当前目录)'}
 最大迭代轮数：${run.maxChats}
