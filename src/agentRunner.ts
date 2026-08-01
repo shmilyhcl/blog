@@ -3876,8 +3876,36 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
       updateTodoItem(runId, 'design', 'in_progress');
 
       // Inject design-first directive (defined above, shared across branches)
-      promptForClaude = `${designDirective}\n\n---\n\n${promptForClaude}`;
-      logHere(runId, 'agent_thought', `🧠 已注入架构设计指令到首轮 prompt（要求先输出 design.md 再编码）`);
+      const enhancedDesignDirective = `
+【架构设计阶段 — 请先完成完整的技术设计，再开始编码】
+
+在开始实现之前，请先为这个项目输出一份完整的技术方案。你的设计文档必须包括：
+
+## 1. 项目概述
+- 一句话说明要做什么
+
+## 2. 技术选型
+- 前端/后端框架、数据库、关键依赖
+
+## 3. API 契约
+- 所有 RESTful 端点（方法、路径、请求体、响应体）
+
+## 4. 数据库设计
+- 表结构、字段、关系
+
+## 5. 组件/模块结构
+- 前端组件树、后端模块划分
+
+## 6. 用户流程
+- 典型用户的操作步骤
+
+## 7. 实现步骤
+- 分阶段实现，每阶段的验收标准
+
+请将设计文档写入工作目录下的 \`.agent/design.md\` 文件。
+设计必须完整，不要只做前端展示，要包含完整的前后端架构。`;
+      promptForClaude = `${enhancedDesignDirective}\n\n---\n\n${promptForClaude}`;
+      logHere(runId, 'agent_thought', `🧠 已注入增强版架构设计指令（要求完整的技术设计：API + 数据库 + 组件）`);
 
       // Inject research findings if available
       if (researchResult && researchResult.projects.length > 0) {
@@ -4191,21 +4219,49 @@ ${topProjects.map((p: any) => `### ${p.name}
       updateRun({ id: runId, claudeSessionId: outcome.capturedSessionId });
     }
 
-    // ─── Agent 监督验证 + 错误恢复 ─────────────────────────────────────
-    // Claude 应该自己在每轮末尾跑 npx tsc --noEmit 并修复错误。
-    // Agent 这里做最终验证，记录失败、分析原因、决定是否重试。
+    // ─── Agent 监督验证 + 代码质量检查 ──────────────────────────────────
+    // 每轮 Claude 完成后，Agent 进行代码质量检查
+    const qualityChecks: string[] = [];
+    let qualityPassed = true;
+
+    // 1. TypeScript 编译检查
     const tscResult = await runTypeScriptCheck(runId, run.workingDir);
     if (tscResult === 'has_errors') {
-      logHere(runId, 'system', `❌ Agent 监督验证：TypeScript 编译仍有错误，Claude 可能未自检或未修复。`);
-      await recordFailure(runId, 'compilation', 'TypeScript 编译检查失败，存在类型错误。', run.workingDir);
+      qualityChecks.push('❌ TypeScript 编译失败');
+      qualityPassed = false;
+      await recordFailure(runId, 'compilation', 'TypeScript 编译检查失败', run.workingDir);
       if (!shouldRetry(runId)) {
-          logHere(runId, 'system', `🚫 已达最大重试次数（2次），标记为失败。`);
+        logHere(runId, 'system', `🚫 编译多次失败，标记为失败。`);
         concludeRun(runId, 'failed', `TypeScript 编译多次失败，达到最大重试次数。`);
         return;
       }
     } else if (tscResult === 'ok') {
+      qualityChecks.push('✅ TypeScript 编译通过');
       clearFailureRecord(runId);
       setSetting(`tsc_errors_${runId}`, '');
+    }
+
+    // 2. 代码结构检查（是否有 src/ 目录、是否有组件/路由分离）
+    try {
+      const { execSync } = await import('child_process');
+      const hasSrc = execSync('test -d src && echo yes || echo no', { cwd: run.workingDir, encoding: 'utf8' }).trim() === 'yes';
+      if (!hasSrc) qualityChecks.push('⚠️ 缺少 src/ 目录，建议规范项目结构');
+    } catch { /* ignore */ }
+
+    // 3. 依赖检查（是否有 package.json）
+    try {
+      const { execSync } = await import('child_process');
+      const hasPkg = execSync('test -f package.json && echo yes || echo no', { cwd: run.workingDir, encoding: 'utf8' }).trim() === 'yes';
+      if (!hasPkg) qualityChecks.push('⚠️ 缺少 package.json');
+    } catch { /* ignore */ }
+
+    if (qualityChecks.length > 0) {
+      logHere(runId, 'system', `🔍 代码质量检查:\n${qualityChecks.join('\n')}`);
+    }
+
+    if (!qualityPassed) {
+      // 质量不通过，注入修复指令到下一轮
+      logHere(runId, 'system', `❌ 代码质量不通过，将在下一轮修复。`);
     }
 
     // Capture design document if Claude wrote one this round
@@ -4412,7 +4468,49 @@ ${topProjects.map((p: any) => `### ${p.name}
           return;
         }
 
-        // No more sub-tasks — all done, run quality gate before concluding
+        // No more sub-tasks — all done, run quality gate and generate docs before concluding
+        logHere(runId, 'agent_thought', `📝 正在生成项目文档...`);
+        try {
+          const { execSync } = await import('child_process');
+          const fileList = execSync(`find . -type f -name "*.ts" -o -name "*.tsx" -o -name "*.js" | grep -v node_modules | grep -v dist | sort`, {
+            cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+          }).trim();
+
+          const docPrompt = `根据以下项目文件，生成完整的项目文档。
+
+项目文件：
+${fileList}
+
+请输出 Markdown 文档，包含：
+## 项目简介
+## 技术栈
+## 快速开始（安装、运行）
+## 功能列表
+## API 文档（所有端点）
+## 项目结构
+## 开发指南`;
+
+          const docResult = await callUnifiedLlm({
+            prompt: docPrompt,
+            model: selectModelForTask('review'),
+            schema: {
+              type: Type.OBJECT,
+              properties: {
+                content: { type: Type.STRING }
+              },
+              required: ['content']
+            }
+          });
+
+          const docContent = (docResult as any)?.content || '';
+          if (docContent) {
+            fs.writeFileSync(path.join(run.workingDir, 'README.md'), docContent, 'utf8');
+            logHere(runId, 'agent_thought', `📝 项目文档已生成: README.md`);
+          }
+        } catch (e: any) {
+          logHere(runId, 'system', `文档生成失败（忽略）: ${e?.message || e}`);
+        }
+
         const qualityGate = await runQualityGate(runId, run.workingDir);
         if (!qualityGate.passed) {
             logHere(runId, 'system', `🔍 质量门禁未通过：\n${qualityGate.issues.slice(0, 500)}`);
