@@ -3913,8 +3913,28 @@ ${topProjects.map(p => `### ${p.name}
         promptForClaude = `${promptForClaude}\n\n---\n\n${projectContext}`;
       }
 
-      // Inject research insights from open-source projects
+      // ─── 功能清单确认 — 开发前让用户确认 ──────────────────────────────
       const researchRaw = getSetting(`research_${runId}`, null);
+      if (researchRaw) {
+        try {
+          const insights = JSON.parse(researchRaw);
+          const featureList = (insights.recommendations || insights.features || []).slice(0, 20);
+          if (featureList.length > 0) {
+            const featureBlock = `
+【建议功能清单 — 请确认后回复"确认"开始开发】
+${featureList.map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
+
+回复"确认"后，Agent 将按此清单逐项实现。如需增删功能，请直接回复修改意见。`;
+            logHere(runId, 'system', featureBlock);
+            // Pause for user confirmation
+            updateRun({ id: runId, status: 'awaiting_feature_confirm', planDoc: JSON.stringify({ features: featureList }) });
+            logHere(runId, 'agent_thought', `⏸️ 等待用户确认功能清单...`);
+            return;
+          }
+        } catch { /* ignore parse errors */ }
+      }
+
+      // Inject research insights into prompt for Claude (if no confirmation needed)
       if (researchRaw) {
         try {
           const insights = JSON.parse(researchRaw);
@@ -4259,6 +4279,14 @@ ${topProjects.map((p: any) => `### ${p.name}
       if (run.workingDir && getSubTasks(runId).length === 0) {
         await decomposePlan(runId, run.workingDir);
       }
+    }
+
+    // Resume from feature confirmation
+    if ((run as any).status === 'awaiting_feature_confirm') {
+      const planDoc = JSON.parse(run.planDoc || '{}');
+      const features = planDoc.features || [];
+      logHere(runId, 'system', `✅ 功能清单已确认，开始按清单逐项实现。共 ${features.length} 个功能。`);
+      updateRun({ id: runId, status: 'running' });
     }
 
     // Inject design review issues if design needs rework
@@ -4733,7 +4761,61 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
     }
   }
 
-  // 2. Phase 4: Regression check — detect unexpected file modifications
+  // 2. Feature checklist verification — check each recommended feature is implemented
+  if (workingDir) {
+    const researchRaw = getSetting(`research_${runId}`, null);
+    if (researchRaw) {
+      try {
+        const insights = JSON.parse(researchRaw);
+        const features = (insights.recommendations || insights.features || []).slice(0, 20);
+        if (features.length > 0) {
+          logHere(runId, 'verification', `📋 功能清单验收（共 ${features.length} 项）...`);
+
+          // Use LLM to check which features are implemented
+          const { execSync } = await import('child_process');
+          const fileList = execSync(`find . -type f -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.css" | grep -v node_modules | grep -v dist | head -50`, {
+            cwd: workingDir, encoding: 'utf8', timeout: 5000
+          }).trim();
+
+          const featureCheck = await callUnifiedLlm({
+            systemInstruction: `你是一个「QA 验收员」。根据项目文件列表，逐项检查功能清单中的功能是否已实现。
+只输出 JSON：{"implemented": ["已实现的功能"], "missing": ["未实现的功能"], "score": 0-100}`,
+            prompt: `功能清单：\n${features.map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
+
+项目文件：\n${fileList}
+
+请验收并输出 JSON。`,
+            model: selectModelForTask('review'),
+            schema: {
+              type: Type.OBJECT,
+              properties: {
+                implemented: { type: Type.ARRAY, items: { type: Type.STRING } },
+                missing: { type: Type.ARRAY, items: { type: Type.STRING } },
+                score: { type: Type.NUMBER }
+              },
+              required: ['implemented', 'missing', 'score']
+            }
+          });
+
+          const checkResult = featureCheck as any;
+          const implementedCount = (checkResult?.implemented || []).length;
+          const missingCount = (checkResult?.missing || []).length;
+          const score = checkResult?.score || 0;
+
+          logHere(runId, 'verification', `📋 验收结果: ${implementedCount}/${features.length} 已实现，${missingCount} 项缺失，评分 ${score}/100
+${missingCount > 0 ? `缺失功能:\n${(checkResult.missing || []).slice(0, 5).join('\n')}` : '✅ 所有功能均已实现'}`);
+
+          if (missingCount > 0 && score < 60) {
+            logHere(runId, 'verification', `❌ 功能实现不完整，需要继续开发缺失功能。`);
+          }
+        }
+      } catch (e: any) {
+        logHere(runId, 'system', `功能清单验收失败（忽略）: ${e?.message || e}`);
+      }
+    }
+  }
+
+  // 3. Phase 4: Regression check — detect unexpected file modifications
   if (workingDir) {
     try {
       const regression = await runRegressionCheck(runId, workingDir);

@@ -457,7 +457,7 @@ app.delete('/api/agent/runs/:id', (req, res) => {
 app.post('/api/agent/runs/:id/resume', (req, res) => {
   const run = getRun(req.params.id);
   if (!run) return res.status(404).json({ error: 'Run not found' });
-  if (!['interrupted', 'failed', 'completed', 'awaiting_requirements_confirm', 'awaiting_approval', 'awaiting_design_review'].includes(run.status)) {
+  if (!['interrupted', 'failed', 'completed', 'awaiting_requirements_confirm', 'awaiting_approval', 'awaiting_design_review', 'awaiting_feature_confirm'].includes(run.status)) {
     return res.status(400).json({ error: `Cannot resume run with status "${run.status}". Only interrupted, failed, or completed runs can be resumed.` });
   }
 
