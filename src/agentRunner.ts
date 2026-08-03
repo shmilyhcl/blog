@@ -287,11 +287,16 @@ ${projectReadmes.length > 0 ? `项目 README 摘录（供参考其功能列表�
       });
 
       // Store research insights for later injection into Claude prompt
+      let parsedResult: any = {};
+      try {
+        parsedResult = typeof analysisResult === 'string' ? JSON.parse(analysisResult) : analysisResult;
+      } catch { /* keep empty object */ }
+
       const researchInsights = {
-        features: (analysisResult as any)?.commonFeatures || [],
-        patterns: (analysisResult as any)?.designPatterns || [],
-        flows: (analysisResult as any)?.userFlows || [],
-        recommendations: (analysisResult as any)?.recommendedFeatures || []
+        features: parsedResult?.commonFeatures || [],
+        patterns: parsedResult?.designPatterns || [],
+        flows: parsedResult?.userFlows || [],
+        recommendations: parsedResult?.recommendedFeatures || []
       };
       setSetting(`research_${runId}`, JSON.stringify(researchInsights));
 
@@ -3925,39 +3930,6 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
       promptForClaude = `${enhancedDesignDirective}\n\n---\n\n${promptForClaude}`;
       logHere(runId, 'agent_thought', `🧠 已注入增强版架构设计指令（要求完整的技术设计：API + 数据库 + 组件）`);
 
-      // Inject research findings if available
-      if (researchResult && researchResult.projects.length > 0) {
-        // 调研广泛（5-6 个），但只精选 2-3 个注入 prompt
-        const topProjects = researchResult.projects.slice(0, 3);
-        const researchBlock = `
-【在线调研结果 — 精选参考方案（从 ${researchResult.projects.length} 个项目中精选 ${topProjects.length} 个）】
-${topProjects.map(p => `### ${p.name}
-- URL: ${p.url} (${p.stars})
-- 简介: ${p.summary}
-- 核心功能: ${p.keyFeatures?.join('、') || 'N/A'}
-- 参考价值: ${p.whyRelevant}
-`).join('\n')}
-
-**调研总结**：${researchResult.summary}
-
-请在架构设计时重点参考上述 ${topProjects.length} 个项目的设计思路。
-已下载的关键文件（README、配置、架构文档）位于: .agent/research/references/
-你可以用 Read 工具读取这些文件，了解实际的项目结构和设计模式。
-理解后重新实现，不要直接复制代码。
-完整调研报告（含所有 ${researchResult.projects.length} 个项目）见: .agent/research/open-source-research.md`;
-        promptForClaude = `${promptForClaude}\n\n${researchBlock}`;
-          logHere(runId, 'agent_thought', `📚 已将调研结果精选为 ${topProjects.length} 个参考方案注入 Claude prompt（共调研 ${researchResult.projects.length} 个项目）`);
-      }
-
-      // Inject existing project context for incremental development
-      if (existingProjectContext) {
-        promptForClaude = `${promptForClaude}\n\n---\n\n${existingProjectContext}`;
-      }
-
-      // Inject extracted project context (tech stack, conventions)
-      if (projectContext) {
-        promptForClaude = `${promptForClaude}\n\n---\n\n${projectContext}`;
-      }
 
       // ─── 功能清单确认 — 开发前让用户确认 ──────────────────────────────
       const researchRaw = getSetting(`research_${runId}`, null);
@@ -3972,7 +3944,6 @@ ${featureList.map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
 
 回复"确认"后，Agent 将按此清单逐项实现。如需增删功能，请直接回复修改意见。`;
             logHere(runId, 'system', featureBlock);
-            // Pause for user confirmation
             updateRun({ id: runId, status: 'awaiting_feature_confirm', planDoc: JSON.stringify({ features: featureList }) });
             logHere(runId, 'agent_thought', `⏸️ 等待用户确认功能清单...`);
             return;
@@ -4414,7 +4385,23 @@ ${topProjects.map((p: any) => `### ${p.name}
     }
 
     if (outcome.exitCode !== 0 && outcome.exitCode !== null) {
-      concludeRun(runId, 'failed', `Claude 子进程异常退出: exitCode=${outcome.exitCode}`);
+      // Claude 子进程异常退出 — 自动重试而非直接失败
+      const retryCount = parseInt(getSetting(`retry_${runId}`, '0')) || 0;
+      const maxRetries = 3;
+
+      if (retryCount < maxRetries) {
+        const nextRetry = retryCount + 1;
+        setSetting(`retry_${runId}`, String(nextRetry));
+        logHere(runId, 'system', `⚠️ Claude 子进程异常退出 (exitCode=${outcome.exitCode})，自动重试第 ${nextRetry}/${maxRetries} 次...`);
+
+        // 简短延迟后重试当前轮次
+        setTimeout(() => runClaudeRealAgentStep(runId), 3000);
+        return;
+      }
+
+      // 超过最大重试次数 — 标记失败
+      logHere(runId, 'system', `❌ Claude 子进程多次异常退出（已重试 ${maxRetries} 次），标记为失败。`);
+      concludeRun(runId, 'failed', `Claude 子进程异常退出: exitCode=${outcome.exitCode}，已重试 ${maxRetries} 次仍失败。`);
       return;
     }
 
@@ -4582,7 +4569,19 @@ ${fileList}
   } catch (error: any) {
     console.error('runClaudeRealAgentStep error:', error);
     logHere(runId, 'system', `执行异常: ${error?.message || error}`, { isSafe: false });
-    concludeRun(runId, 'failed', `Encountered execution failure: ${error?.message || error}`);
+
+    // 检查是否是可恢复的错误（网络/模型问题）
+    const errorMsg = error?.message || '';
+    const isRecoverable = errorMsg.includes('503') || errorMsg.includes('network') ||
+                          errorMsg.includes('timeout') || errorMsg.includes('overloaded');
+
+    if (isRecoverable) {
+      // 可恢复的错误 — 暂停等待恢复，而非直接失败
+      logHere(runId, 'system', `⏸️ 检测到可恢复错误，暂停等待恢复...`);
+      updateRun({ id: runId, status: 'interrupted' });
+    } else {
+      concludeRun(runId, 'failed', `Encountered execution failure: ${error?.message || error}`);
+    }
   }
 }
 
