@@ -145,17 +145,13 @@ function isSafeFastPath(toolName: string, args: any, workingDir?: string): { saf
       if (/^\/Users\/[^/]+\/\./.test(target) && !target.includes(process.env.USER || '')) {
         return { safe: false, reason: '目标文件位于其他用户目录' };
       }
-      // If workingDir given, require target inside it — handle both relative and absolute target paths
-      if (workingDir && target.startsWith('/')) {
-        // Check if target contains workingDir as a path segment (absolute target + relative workingDir)
-        const absWorkingDir = process.cwd() + '/' + workingDir;
-        if (!target.startsWith(absWorkingDir)) {
+      // If workingDir given, require target inside it — workingDir and target may each be absolute or relative
+      if (workingDir) {
+        const absWorkingDir = path.isAbsolute(workingDir) ? workingDir : path.resolve(process.cwd(), workingDir);
+        const absTarget = path.isAbsolute(target) ? target : path.resolve(process.cwd(), target);
+        const rel = path.relative(absWorkingDir, absTarget);
+        if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
           return { safe: false, reason: `目标路径不在 workingDir(${absWorkingDir}) 范围内` };
-        }
-      } else if (workingDir && !target.startsWith('/')) {
-        // Both relative: check if target starts with workingDir
-        if (!target.startsWith(workingDir)) {
-          return { safe: false, reason: `目标路径不在 workingDir(${workingDir}) 范围内` };
         }
       }
       return { safe: true, reason: `${toolName} 写入 workingDir 内合法路径` };

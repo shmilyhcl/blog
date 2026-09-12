@@ -3,7 +3,7 @@
  */
 import fs from 'fs';
 import path from 'path';
-import chokidar from 'chokidar';
+import { watch, type FSWatcher } from 'chokidar';
 import TurndownService from 'turndown';
 import { db, createKnowledgeDoc, getKnowledgeDocByPath, updateKnowledgeDoc, getSetting } from '../db/sqlite';
 import { chunkDocument } from '../rag/chunker';
@@ -16,7 +16,7 @@ const DOCS_SCAN_DIRS = [
   path.join(KNOWLEDGE_DIR, 'knowledge', 'categories'),
 ];
 
-let fileWatcher: chokidar.FSWatcher | null = null;
+let fileWatcher: FSWatcher | null = null;
 let watchCallback: ((event: string, filePath: string) => void) | null = null;
 
 /**
@@ -241,7 +241,7 @@ export function startFileWatcher(onChange?: (event: string, filePath: string) =>
     return;
   }
 
-  fileWatcher = chokidar.watch(dirsToWatch, {
+  fileWatcher = watch(dirsToWatch, {
     ignored: /(^|[\/\\])\../, // ignore dotfiles
     persistent: true,
     ignoreInitial: true,

@@ -3,14 +3,16 @@ import fs from 'fs';
 import path from 'path';
 import { parseFile, isSupportedFile, extractMetadata, SUPPORTED_EXTENSIONS } from '../knowledge/fileParser';
 
-// Mock the modules
+// Mock the modules (pdf-parse v2 API: new PDFParse({ data }).getText())
 vi.mock('pdf-parse', () => ({
-  PDFParse: vi.fn((filePath: string) =>
-    Promise.resolve({
-      text: 'PDF extracted text content\n\nThis is a test PDF document with multiple paragraphs.\n\nIt has some structure and formatting.',
-      numpages: 1,
-    })
-  ),
+  PDFParse: class {
+    async getText() {
+      return {
+        text: 'PDF extracted text content\n\nThis is a test PDF document with multiple paragraphs.\n\nIt has some structure and formatting.',
+        numpages: 1,
+      };
+    }
+  },
 }));
 
 vi.mock('mammoth', () => ({

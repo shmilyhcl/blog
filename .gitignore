@@ -14,4 +14,4 @@ server.js
 *.bak
 assets/
 uploads/
-.agent/
+.agent/.zcode/

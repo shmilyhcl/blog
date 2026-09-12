@@ -79,6 +79,8 @@ export interface StoryFlowEdge {
   toNode: string;
   fromPort?: string;
   toPort?: string;
+  fromAttr?: AttributeType | 'data';
+  toAttr?: AttributeType | 'data';
 }
 
 export interface ParsedNovelData {

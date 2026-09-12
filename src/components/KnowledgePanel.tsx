@@ -257,7 +257,7 @@ export default function KnowledgePanel() {
                 {categories.length === 0 ? (
                   <p className="text-xs text-slate-400">暂无分类</p>
                 ) : (
-                  <CategoryTree nodes={categories} onSelect={(cat) => setSearchQuery(cat.name)} />
+                  <CategoryTree nodes={categories} onSelect={(name) => setSearchQuery(name)} />
                 )}
               </div>
 
