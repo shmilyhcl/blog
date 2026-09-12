@@ -1,5 +1,0 @@
-flask>=3.0,<4.0
-flask-sqlalchemy>=3.1,<4.0
-flask-bcrypt>=1.0,<2.0
-flask-jwt-extended>=4.6,<5.0
-pyjwt>=2.8,<3.0
