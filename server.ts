@@ -56,7 +56,8 @@ import { UploadedFile } from './src/types/storyFlow';
 import {
   createStoryRun, getStoryRuns, getStoryRun, updateStoryRun, deleteStoryRun,
   createStoryNode, getStoryNodes, updateStoryNode,
-  getStoryWorkflow, createStoryWorkflow, updateStoryWorkflow, deleteStoryWorkflow
+  getStoryWorkflow, createStoryWorkflow, updateStoryWorkflow, deleteStoryWorkflow,
+  getTechTemplates, getTechTemplateByKey, createTechTemplate, updateTechTemplate, deleteTechTemplate
 } from './src/db/sqlite';
 import multer from 'multer';
 // pdf-parse needs to be imported as a dynamic require in ESM context
@@ -1965,8 +1966,6 @@ function htmlToPlainText(html: string, _url?: string): string {
   });
 
   // ─── Tech Templates API ────────────────────────────────────────────────
-  const { getTechTemplates, getTechTemplateByKey, createTechTemplate, updateTechTemplate, deleteTechTemplate } = await import('./src/db/sqlite');
-
   app.get('/api/tech-templates', (req, res) => {
     res.json({ templates: getTechTemplates() });
   });
@@ -2018,7 +2017,8 @@ async function bootstrap() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    // Express 5 (path-to-regexp v8)：通配符须用 {*splat} 语法
+    app.get('{*splat}', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
