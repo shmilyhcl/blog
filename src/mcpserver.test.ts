@@ -1,16 +1,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { executeMcpCall, mcpToolsList } from './mcpserver';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 // Global test timeout for network-dependent tests
 vi.setConfig({ testTimeout: 15000 });
 
 describe('mcpToolsList', () => {
-  it('has 3 registered tools', () => {
-    expect(mcpToolsList).toHaveLength(3);
+  it('has 6 registered tools', () => {
+    expect(mcpToolsList).toHaveLength(6);
     expect(mcpToolsList.map(t => t.name)).toContain('fetch_webpage');
+    expect(mcpToolsList.map(t => t.name)).toContain('web_search');
     expect(mcpToolsList.map(t => t.name)).toContain('write_file');
+    expect(mcpToolsList.map(t => t.name)).toContain('read_file');
+    expect(mcpToolsList.map(t => t.name)).toContain('list_directory');
     expect(mcpToolsList.map(t => t.name)).toContain('execute_bash_command');
   });
 
@@ -83,6 +87,149 @@ describe('executeMcpCall', () => {
     });
   });
 
+  describe('write_file sandbox containment', () => {
+    let sandbox: string;
+    let outside: string;
+
+    beforeEach(() => {
+      sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-sandbox-'));
+      outside = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-outside-'));
+    });
+
+    afterEach(() => {
+      for (const dir of [sandbox, outside]) {
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects a relative path escaping the working directory', async () => {
+      const result = await executeMcpCall('write_file', { filename: '../../escaped-relative.txt', content: 'x' }, sandbox);
+      expect(result.result).toContain('SAFETY BLOCK');
+      const escaped = path.resolve(sandbox, '../../escaped-relative.txt');
+      expect(fs.existsSync(escaped)).toBe(false);
+    });
+
+    it('rejects an absolute path outside the working directory', async () => {
+      const target = path.join(outside, 'escaped-absolute.txt');
+      const result = await executeMcpCall('write_file', { filename: target, content: 'x' }, sandbox);
+      expect(result.result).toContain('SAFETY BLOCK');
+      expect(fs.existsSync(target)).toBe(false);
+    });
+
+    it('rejects writes through a symlinked directory pointing outside', async () => {
+      fs.mkdirSync(path.join(sandbox, 'sub'), { recursive: true });
+      fs.symlinkSync(outside, path.join(sandbox, 'sub', 'link'), 'dir');
+      const result = await executeMcpCall('write_file', { filename: 'sub/link/evil.txt', content: 'x' }, sandbox);
+      expect(result.result).toContain('SAFETY BLOCK');
+      expect(fs.existsSync(path.join(outside, 'evil.txt'))).toBe(false);
+    });
+
+    it('allows an absolute write inside the working directory even when it contains symlinks', async () => {
+      // os.tmpdir() may traverse a symlink (macOS /var → /private/var); the
+      // containment check must resolve both sides before comparing.
+      const target = path.join(os.tmpdir(), `mcp-inside-${Date.now()}.txt`);
+      try {
+        const result = await executeMcpCall('write_file', { filename: target, content: 'inside' }, os.tmpdir());
+        expect(result.success).toBe(true);
+        expect(fs.existsSync(target)).toBe(true);
+      } finally {
+        if (fs.existsSync(target)) fs.rmSync(target);
+      }
+    });
+
+    it('blocks sensitive paths like the user .ssh directory', async () => {
+      const target = path.join(os.homedir(), '.ssh', `mcp-evil-${Date.now()}`);
+      const result = await executeMcpCall('write_file', { filename: target, content: 'x' }, sandbox);
+      expect(result.result).toContain('SAFETY BLOCK');
+      expect(fs.existsSync(target)).toBe(false);
+    });
+  });
+
+  describe('read_file sandbox containment', () => {
+    let sandbox: string;
+    let outside: string;
+
+    beforeEach(() => {
+      sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-read-sandbox-'));
+      outside = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-read-outside-'));
+      fs.writeFileSync(path.join(sandbox, 'source.ts'), 'export const hello = "world";\n');
+      fs.writeFileSync(path.join(sandbox, '.env.secret'), 'API_KEY=leak-me');
+      fs.writeFileSync(path.join(outside, 'outside.txt'), 'top secret outside');
+    });
+
+    afterEach(() => {
+      for (const dir of [sandbox, outside]) {
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('reads a file inside the working directory', async () => {
+      const result = await executeMcpCall('read_file', { filename: 'source.ts' }, sandbox);
+      expect(result.success).toBe(true);
+      expect(result.result).toContain('hello');
+    });
+
+    it('refuses to read outside the working directory', async () => {
+      const result = await executeMcpCall('read_file', { filename: path.join(outside, 'outside.txt') }, sandbox);
+      expect(result.result).toContain('SAFETY BLOCK');
+      expect(result.result).not.toContain('top secret');
+    });
+
+    it('refuses to read .env-style files inside the working directory', async () => {
+      const result = await executeMcpCall('read_file', { filename: '.env.secret' }, sandbox);
+      expect(result.result).toContain('SAFETY BLOCK');
+      expect(result.result).not.toContain('leak-me');
+    });
+
+    it('reports an error for a missing file', async () => {
+      const result = await executeMcpCall('read_file', { filename: 'nope.ts' }, sandbox);
+      expect(result.result).toContain('Error');
+    });
+  });
+
+  describe('list_directory sandbox containment', () => {
+    let sandbox: string;
+    let outside: string;
+
+    beforeEach(() => {
+      sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-ls-sandbox-'));
+      outside = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-ls-outside-'));
+      fs.mkdirSync(path.join(sandbox, 'subdir'));
+      fs.writeFileSync(path.join(sandbox, 'file.txt'), 'x');
+      fs.writeFileSync(path.join(outside, 'hidden.txt'), 'x');
+    });
+
+    afterEach(() => {
+      for (const dir of [sandbox, outside]) {
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('lists the working directory root by default', async () => {
+      const result = await executeMcpCall('list_directory', {}, sandbox);
+      expect(result.success).toBe(true);
+      expect(result.result).toContain('subdir/');
+      expect(result.result).toContain('file.txt');
+    });
+
+    it('lists a subdirectory', async () => {
+      const result = await executeMcpCall('list_directory', { path: 'subdir' }, sandbox);
+      expect(result.success).toBe(true);
+      expect(result.result).toContain('(empty directory)');
+    });
+
+    it('refuses to list outside the working directory', async () => {
+      const result = await executeMcpCall('list_directory', { path: outside }, sandbox);
+      expect(result.result).toContain('SAFETY BLOCK');
+      expect(result.result).not.toContain('hidden.txt');
+    });
+
+    it('refuses to escape via a relative traversal path', async () => {
+      const result = await executeMcpCall('list_directory', { path: '../../' }, sandbox);
+      expect(result.result).toContain('SAFETY BLOCK');
+    });
+  });
+
   describe('execute_bash_command', () => {
     it('executes echo command', async () => {
       const result = await executeMcpCall('execute_bash_command', { command: 'echo hello' });
@@ -119,6 +266,75 @@ describe('executeMcpCall', () => {
       const result = await executeMcpCall('execute_bash_command', { command: 'rm -rf /' });
       expect(result.success).toBe(true);
       expect(result.result).toContain('SAFETY BLOCK');
+    });
+  });
+
+  describe('web_search', () => {
+    const ddgHtml = `
+      <div class="result">
+        <h2><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa&amp;rut=1">Result <b>One</b></a></h2>
+        <a class="result__snippet" href="#">First snippet &amp; more</a>
+      </div>
+      <div class="result">
+        <h2><a rel="nofollow" class="result__a" href="https://direct.example.com/b">Result Two</a></h2>
+        <a class="result__snippet" href="#">Second snippet</a>
+      </div>`;
+
+    beforeEach(() => {
+      vi.stubGlobal('fetch', vi.fn());
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('parses DuckDuckGo results and unwraps redirect links', async () => {
+      vi.mocked(fetch).mockResolvedValueOnce({
+        ok: true,
+        text: async () => ddgHtml,
+      } as unknown as Response);
+
+      // Unique query per run: web_search responses are cached for 10 minutes
+      const result = await executeMcpCall('web_search', { query: `unique-query-${Date.now()}`, count: 5 });
+      expect(result.success).toBe(true);
+      expect(result.result).toContain('Result One');
+      expect(result.result).toContain('https://example.com/a');
+      expect(result.result).toContain('First snippet & more');
+      expect(result.result).toContain('Result Two');
+      expect(result.result).toContain('https://direct.example.com/b');
+    });
+
+    it('returns an error message for an empty query', async () => {
+      const result = await executeMcpCall('web_search', { query: '' });
+      expect(result.result).toContain('Error');
+    });
+
+    it('falls back to Bing when DuckDuckGo is unreachable', async () => {
+      const bingHtml = `
+        <li class="b_algo"><div><h2><a href="https://bing-result.example.com/x">Bing <b>Result</b></a></h2>
+        <div class="b_caption"><p>Bing snippet text</p></div></div></li>`;
+      vi.mocked(fetch)
+        .mockRejectedValueOnce(new TypeError('fetch failed')) // DuckDuckGo unreachable
+        .mockResolvedValueOnce({
+          ok: true,
+          text: async () => bingHtml,
+        } as unknown as Response);
+
+      const result = await executeMcpCall('web_search', { query: `bing-fallback-${Date.now()}`, count: 5 });
+      expect(result.success).toBe(true);
+      expect(result.result).toContain('Bing Result');
+      expect(result.result).toContain('https://bing-result.example.com/x');
+      expect(result.result).toContain('Bing snippet text');
+      expect(result.result).not.toContain('unavailable');
+    });
+
+    it('reports an explicit unavailable message when all engines fail', async () => {
+      vi.mocked(fetch)
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockRejectedValueOnce(new TypeError('fetch failed'));
+
+      const result = await executeMcpCall('web_search', { query: `all-fail-${Date.now()}`, count: 5 });
+      expect(result.result).toContain('Web search unavailable');
     });
   });
 

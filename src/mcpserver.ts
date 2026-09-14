@@ -77,15 +77,49 @@ export const mcpToolsList: McpTool[] = [
     }
   },
   {
+    name: 'web_search',
+    description: 'General web search (DuckDuckGo). Use for researching arbitrary topics beyond tech news — returns titles, URLs, and snippets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query (natural language, any language)' },
+        count: { type: 'number', description: 'Number of results to retrieve (default 6, max 10)' }
+      },
+      required: ['query']
+    }
+  },
+  {
     name: 'write_file',
     description: 'Create or overwrite files in the project directory.',
     inputSchema: {
       type: 'object',
       properties: {
-        filename: { type: 'string', description: 'Absolute or relative file path' },
+        filename: { type: 'string', description: 'File path, relative to the working directory (or absolute inside it). Paths escaping the working directory are rejected.' },
         content: { type: 'string', description: 'Text contents to write' }
       },
       required: ['filename', 'content']
+    }
+  },
+  {
+    name: 'read_file',
+    description: 'Read a text file inside the working directory (sandboxed). Sensitive files (.env, private keys) are refused.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: { type: 'string', description: 'File path, relative to the working directory (or absolute inside it). Paths escaping the working directory are rejected.' }
+      },
+      required: ['filename']
+    }
+  },
+  {
+    name: 'list_directory',
+    description: 'List the entries of a directory inside the working directory (sandboxed).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Directory path, relative to the working directory (default "."). Paths escaping the working directory are rejected.' }
+      },
+      required: []
     }
   },
   {
@@ -396,6 +430,152 @@ async function fetchArticleByUrl(url: string): Promise<CollectedItem[]> {
 }
 
 // ---------------------------------------------------------------------------
+// Data Source: DuckDuckGo general web search
+// ---------------------------------------------------------------------------
+
+function stripHtmlTags(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .trim();
+}
+
+/** DuckDuckGo wraps result links in a /l/?uddg=<encoded-url> redirect — unwrap it. */
+function decodeDdgHref(href: string): string {
+  try {
+    const absolute = href.startsWith('//') ? `https:${href}` : href;
+    const uddg = new URL(absolute).searchParams.get('uddg');
+    return uddg || absolute;
+  } catch {
+    return href;
+  }
+}
+
+async function searchDuckDuckGo(query: string, count: number): Promise<CollectedItem[]> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'text/html',
+        'Accept-Language': 'en-US,en;q=0.9,zh-CN;q=0.8'
+      }
+    });
+    clearTimeout(timeoutId);
+
+    if (!res.ok) {
+      throw new Error(`DuckDuckGo returned ${res.status}`);
+    }
+
+    const html = await res.text();
+
+    const titleRegex = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    const snippetRegex = /<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>/gi;
+
+    const titles: Array<{ url: string; title: string }> = [];
+    let match: RegExpExecArray | null;
+    while ((match = titleRegex.exec(html)) !== null && titles.length < count) {
+      titles.push({ url: decodeDdgHref(match[1]), title: stripHtmlTags(match[2]) });
+    }
+
+    const snippets: string[] = [];
+    while ((match = snippetRegex.exec(html)) !== null && snippets.length < titles.length + count) {
+      snippets.push(stripHtmlTags(match[1]));
+    }
+
+    const items: CollectedItem[] = titles.map((t, i) => ({
+      id: `web-${i}-${Date.now()}`,
+      source: 'DuckDuckGo',
+      title: t.title,
+      content: snippets[i] || '',
+      timestamp: new Date().toISOString(),
+      url: t.url,
+      author: '',
+      tags: 'web-search'
+    }));
+
+    console.log(`[MCP] web_search(DuckDuckGo) "${query.slice(0, 60)}" returned ${items.length} results`);
+    return items;
+  } catch (error: any) {
+    clearTimeout(timeoutId);
+    console.error(`[MCP] DuckDuckGo search failed: ${error.message}`);
+    return [];
+  }
+}
+
+async function searchBing(query: string, count: number): Promise<CollectedItem[]> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const res = await fetch(`https://www.bing.com/search?q=${encodeURIComponent(query)}&count=${Math.max(count, 10)}`, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'text/html',
+        'Accept-Language': 'en-US,en;q=0.9,zh-CN;q=0.8'
+      }
+    });
+    clearTimeout(timeoutId);
+
+    if (!res.ok) {
+      throw new Error(`Bing returned ${res.status}`);
+    }
+
+    const html = await res.text();
+
+    const itemRegex = /<li class="b_algo"[\s\S]*?<h2[^>]*><a[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a><\/h2>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/gi;
+    const items: CollectedItem[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = itemRegex.exec(html)) !== null && items.length < count) {
+      items.push({
+        id: `bing-${items.length}-${Date.now()}`,
+        source: 'Bing',
+        title: stripHtmlTags(match[2]),
+        content: stripHtmlTags(match[3]),
+        timestamp: new Date().toISOString(),
+        url: match[1],
+        author: '',
+        tags: 'web-search'
+      });
+    }
+
+    console.log(`[MCP] web_search(Bing) "${query.slice(0, 60)}" returned ${items.length} results`);
+    return items;
+  } catch (error: any) {
+    clearTimeout(timeoutId);
+    console.error(`[MCP] Bing search failed: ${error.message}`);
+    return [];
+  }
+}
+
+/** Try search engines in order; return the first that yields results. */
+async function searchWeb(query: string, count: number): Promise<CollectedItem[]> {
+  for (const engine of [searchDuckDuckGo, searchBing]) {
+    const items = await engine(query, count);
+    if (items.length > 0) return items;
+  }
+  return [{
+    id: `web-error-${Date.now()}`,
+    source: 'Web Search',
+    title: 'Web search unavailable',
+    content: `Could not search the web for "${query}" (all search engines unreachable from this host). Try rephrasing the query or rely on other sources.`,
+    timestamp: new Date().toISOString(),
+    url: `https://www.bing.com/search?q=${encodeURIComponent(query)}`,
+    author: '',
+    tags: ''
+  }];
+}
+
+// ---------------------------------------------------------------------------
 // Multi-source aggregator (default fallback for unknown categories)
 // ---------------------------------------------------------------------------
 
@@ -454,6 +634,55 @@ function resolveDataSource(category: string): { name: string; fetchFn: () => Pro
 
   // Default: multi-source aggregator
   return { name: 'Multi-source', fetchFn: () => fetchMultiSource(cat, 20) };
+}
+
+// ---------------------------------------------------------------------------
+// Path containment for sandboxed file writes
+// ---------------------------------------------------------------------------
+
+/**
+ * Realpath `p`, tolerating non-existent trailing segments: walks up to the
+ * nearest existing ancestor, resolves it, and rejoins the unresolved tail.
+ * Returns null only if even the filesystem root cannot be stat'd.
+ */
+function realpathBestEffort(p: string): string | null {
+  let probe = path.resolve(p);
+  let tail: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(probe), ...tail);
+    } catch {
+      const parent = path.dirname(probe);
+      if (parent === probe) return null;
+      tail.unshift(path.basename(probe));
+      probe = parent;
+    }
+  }
+}
+
+/**
+ * Resolve `target` for a filesystem operation inside `baseDir`, refusing
+ * escapes. Checks lexical containment first, then re-checks after symlink
+ * resolution (macOS /tmp → /private/tmp, or a symlinked dir planted inside
+ * the sandbox). `allowSelf` permits target === baseDir (needed for listing
+ * the sandbox root itself). Returns the resolved real path, or null when
+ * the target is outside baseDir.
+ */
+function resolveContainedPath(baseDir: string, target: string, allowSelf: boolean = false): string | null {
+  const lexical = path.relative(baseDir, target);
+  if (lexical === '') {
+    return allowSelf ? realpathBestEffort(baseDir) : null;
+  }
+  if (lexical.startsWith('..') || path.isAbsolute(lexical)) return null;
+  const realBase = realpathBestEffort(baseDir);
+  const realTarget = realpathBestEffort(target);
+  if (!realBase || !realTarget) return null;
+  const real = path.relative(realBase, realTarget);
+  if (real === '') {
+    return allowSelf ? realTarget : null;
+  }
+  if (real.startsWith('..') || path.isAbsolute(real)) return null;
+  return realTarget;
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +757,30 @@ export async function executeMcpCall(toolName: string, args: any, workingDir?: s
         break;
       }
 
+      case 'web_search': {
+        const query = typeof args.query === 'string' ? args.query.trim() : '';
+        if (!query) {
+          resultStr = 'Error: web_search requires a non-empty query string.';
+          tokens += 40;
+          break;
+        }
+        const count = Math.min(Number(args.count) || 6, 10);
+
+        const cacheKey = `websearch:${query}:${count}`;
+        const cached = getCached<CollectedItem[]>(cacheKey);
+        const items = cached || await searchWeb(query, count);
+        if (!cached) setCached(cacheKey, items, 10 * 60 * 1000);
+
+        resultStr = JSON.stringify(items.slice(0, count).map(item => ({
+          title: item.title,
+          source: item.source,
+          content: item.content,
+          url: item.url
+        })), null, 2);
+        tokens += resultStr.length / 4;
+        break;
+      }
+
       case 'write_file': {
         if (!args.filename || typeof args.filename !== 'string') {
           resultStr = `Error: write_file requires a valid filename. Received: ${JSON.stringify(args.filename)}.`;
@@ -540,11 +793,28 @@ export async function executeMcpCall(toolName: string, args: any, workingDir?: s
           break;
         }
 
-        // Resolve the target path: absolute paths are honored as-is;
-        // relative paths are resolved against the configured working directory.
-        const target = path.isAbsolute(args.filename)
+        // Rule gate first: dangerous targets (sensitive dotfiles, system dirs) are rejected deterministically.
+        const safetyVerdict = evaluateToolSafety(toolName, args, workingDir);
+        if (safetyVerdict.decision === 'block') {
+          resultStr = `SAFETY BLOCK: ${safetyVerdict.reason}\ncode: 1 (REJECTED)`;
+          tokens += 60;
+          break;
+        }
+
+        // Resolve the target path: absolute paths are honored when they land
+        // inside the working directory; relative paths are resolved against it.
+        const requested = path.isAbsolute(args.filename)
           ? path.resolve(args.filename)
           : path.resolve(baseDir, args.filename);
+
+        // Hard containment guarantee (lexical + symlink-resolved), independent
+        // of any safety verdict — writes must stay inside baseDir.
+        const target = resolveContainedPath(baseDir, requested);
+        if (!target) {
+          resultStr = `SAFETY BLOCK: Refusing to write '${requested}' — outside working directory '${baseDir}'.\ncode: 1 (REJECTED)`;
+          tokens += 60;
+          break;
+        }
 
         // Ensure parent directory exists
         if (!fs.existsSync(path.dirname(target))) {
@@ -554,6 +824,104 @@ export async function executeMcpCall(toolName: string, args: any, workingDir?: s
         fs.writeFileSync(target, args.content, 'utf8');
         resultStr = `Successfully wrote ${args.content.length} characters to file '${target}'.`;
         tokens += 80;
+        break;
+      }
+
+      case 'read_file': {
+        if (!args.filename || typeof args.filename !== 'string') {
+          resultStr = `Error: read_file requires a valid filename. Received: ${JSON.stringify(args.filename)}.`;
+          tokens += 40;
+          break;
+        }
+
+        // Refuse credential/key files regardless of location
+        const base = path.basename(args.filename);
+        const sensitive =
+          base.startsWith('.env') ||
+          /\.(pem|key)$/i.test(base) ||
+          /^(id_rsa|id_ed25519|id_ecdsa)/.test(base) ||
+          /(^|\/)\.(ssh|aws|gnupg)(\/|$)/.test(args.filename);
+        if (sensitive) {
+          resultStr = `SAFETY BLOCK: Refusing to read '${args.filename}' — sensitive file (credentials/keys).\ncode: 1 (REJECTED)`;
+          tokens += 60;
+          break;
+        }
+
+        const requested = path.isAbsolute(args.filename)
+          ? path.resolve(args.filename)
+          : path.resolve(baseDir, args.filename);
+        const target = resolveContainedPath(baseDir, requested);
+        if (!target) {
+          resultStr = `SAFETY BLOCK: Refusing to read '${requested}' — outside working directory '${baseDir}'.\ncode: 1 (REJECTED)`;
+          tokens += 60;
+          break;
+        }
+
+        if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+          resultStr = `Error: '${target}' does not exist or is not a regular file.`;
+          tokens += 40;
+          break;
+        }
+
+        const stat = fs.statSync(target);
+        const MAX_READ_BYTES = 256 * 1024;
+        const size = Math.min(stat.size, MAX_READ_BYTES);
+        const buf = Buffer.alloc(size);
+        const fd = fs.openSync(target, 'r');
+        try {
+          fs.readSync(fd, buf, 0, size, 0);
+        } finally {
+          fs.closeSync(fd);
+        }
+        const truncated = stat.size > MAX_READ_BYTES;
+        resultStr = buf.toString('utf8')
+          + (truncated ? `\n\n[... truncated: showing first ${MAX_READ_BYTES} of ${stat.size} bytes]` : '');
+        tokens += resultStr.length / 4;
+        break;
+      }
+
+      case 'list_directory': {
+        const dirArg = typeof args.path === 'string' && args.path ? args.path : '.';
+        const requestedDir = path.isAbsolute(dirArg)
+          ? path.resolve(dirArg)
+          : path.resolve(baseDir, dirArg);
+        const targetDir = resolveContainedPath(baseDir, requestedDir, true);
+        if (!targetDir) {
+          resultStr = `SAFETY BLOCK: Refusing to list '${requestedDir}' — outside working directory '${baseDir}'.\ncode: 1 (REJECTED)`;
+          tokens += 60;
+          break;
+        }
+
+        if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+          resultStr = `Error: '${targetDir}' does not exist or is not a directory.`;
+          tokens += 40;
+          break;
+        }
+
+        const MAX_ENTRIES = 200;
+        const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+        const lines: string[] = [];
+        for (const entry of entries.slice(0, MAX_ENTRIES)) {
+          if (entry.isDirectory()) {
+            lines.push(`${entry.name}/`);
+          } else if (entry.isFile()) {
+            try {
+              const s = fs.statSync(path.join(targetDir, entry.name));
+              lines.push(`${entry.name} (${s.size} bytes)`);
+            } catch {
+              lines.push(entry.name);
+            }
+          } else if (entry.isSymbolicLink()) {
+            lines.push(`${entry.name} -> (symlink)`);
+          } else {
+            lines.push(entry.name);
+          }
+        }
+        if (entries.length > MAX_ENTRIES) {
+          lines.push(`[... ${entries.length - MAX_ENTRIES} more entries omitted]`);
+        }
+        resultStr = lines.length > 0 ? lines.join('\n') : '(empty directory)';
+        tokens += resultStr.length / 4 + 20;
         break;
       }
 
