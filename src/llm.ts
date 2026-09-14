@@ -1,14 +1,31 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { getSetting } from './db/sqlite';
+import { trackApiCall, trackTokens, trackCost, trackRoundDuration } from './agent/metrics';
 
 export { Type };
 
-function getGenAi(): GoogleGenAI {
+export function getGenAi(): GoogleGenAI {
   const key = getSetting('google_api_key', '') || process.env.GEMINI_API_KEY || 'MOCK_KEY_IF_UNDEFINED';
   const baseUrl = process.env.API_BASE_URL || '';
   const httpOptions: any = { headers: { 'User-Agent': 'aistudio-build' } };
   if (baseUrl) httpOptions.baseUrl = baseUrl;
   return new GoogleGenAI({ apiKey: key, httpOptions });
+}
+
+/**
+ * Select the appropriate LLM model based on task type.
+ * - coding: expensive model for code generation
+ * - review/research: cheap model for analysis tasks
+ */
+export function selectModelForTask(taskType: 'coding' | 'review' | 'research'): string {
+  const overrides: Record<string, string> = {
+    coding: getSetting('codingModel', '') || '',
+    review: getSetting('reviewModel', '') || '',
+    research: getSetting('researchModel', '') || '',
+  };
+  if (overrides[taskType]) return overrides[taskType];
+  const mainModel = getSetting('selectedModel', 'agnes-2.0-flash');
+  return taskType === 'coding' ? mainModel : 'agnes-2.0-flash';
 }
 
 const PROVIDER_CONFIG: Record<string, { defaultUrl: string; keySetting: string; urlSetting: string }> = {
@@ -18,13 +35,56 @@ const PROVIDER_CONFIG: Record<string, { defaultUrl: string; keySetting: string; 
   'dashscope-api':  { defaultUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', keySetting: 'dashscope_api_key', urlSetting: 'dashscope_api_url' },
 };
 
+// Rough blended USD price per 1M tokens (input+output mixed) per provider,
+// for the metrics dashboard only — not a billing source. Override per
+// provider via the setting `costPer1MUsd_<provider>` (e.g. "2.5").
+const BLENDED_COST_PER_1M_USD: Record<string, number> = {
+  'google-gemini':  0.25,
+  'openai-api':     2.5,
+  'deepseek-api':   0.5,
+  'openrouter-api': 1.5,
+  'dashscope-api':  0.4,
+};
+
+/** Rough cost estimate in USD for `tokens` on `provider`. */
+export function estimateCostUsd(provider: string, tokens: number): number {
+  const override = Number(getSetting(`costPer1MUsd_${provider}`, ''));
+  const rate = Number.isFinite(override) && override > 0
+    ? override
+    : (BLENDED_COST_PER_1M_USD[provider] ?? 1);
+  return (tokens / 1_000_000) * rate;
+}
+
+/** Pull total token usage out of a Gemini or OpenAI-compatible response body. */
+export function extractUsageTokens(body: unknown): number {
+  if (!body || typeof body !== 'object') return 0;
+  const anyBody = body as any;
+  const gemini = anyBody.usageMetadata?.totalTokenCount;
+  if (typeof gemini === 'number') return gemini;
+  const openai = anyBody.usage?.total_tokens;
+  if (typeof openai === 'number') return openai;
+  return 0;
+}
+
 const llmFailureCount = new Map<string, number>();
 const MAX_LLM_FAILURES_BEFORE_FALLBACK = 3;
 
 export async function callUnifiedLlm(options: {
   systemInstruction?: string; prompt: string; schema: any; model: string;
+  /** Invoked with the real token usage extracted from the provider response (0 if unavailable). */
+  onUsage?: (tokens: number) => void;
 }): Promise<string> {
   const provider = getSetting('selectedProvider', 'google-gemini');
+  trackApiCall();
+  const startedAt = Date.now();
+  const record = (providerId: string, usageSource: unknown): void => {
+    const tokens = extractUsageTokens(usageSource);
+    if (tokens > 0) trackTokens(tokens);
+    trackCost(estimateCostUsd(providerId, tokens));
+    trackRoundDuration(Date.now() - startedAt);
+    options.onUsage?.(tokens);
+  };
+
   if (provider === 'google-gemini') {
     const ai = getGenAi();
     const config: any = { responseMimeType: 'application/json', responseSchema: options.schema };
@@ -32,6 +92,7 @@ export async function callUnifiedLlm(options: {
     const response = await ai.models.generateContent({
       model: options.model, contents: [{ text: options.prompt }], config,
     });
+    record('google-gemini', response);
     return response.text || '{}';
   }
 
@@ -46,6 +107,7 @@ export async function callUnifiedLlm(options: {
       contents: [{ text: `[System override fallback from ${provider} due to missing API Key]:\n${options.prompt}` }],
       config,
     });
+    record('google-gemini', response);
     return response.text || '{}';
   }
 
@@ -62,6 +124,7 @@ export async function callUnifiedLlm(options: {
       contents: [{ text: `[System override fallback from ${provider} due to missing API Key]:\n${options.prompt}` }],
       config,
     });
+    record('google-gemini', response);
     return response.text || '{}';
   }
 
@@ -102,6 +165,7 @@ export async function callUnifiedLlm(options: {
       const data = await res.json() as any;
       const content = data.choices?.[0]?.message?.content;
       if (!content) throw new Error(`Empty completion content returned by ${provider}`);
+      record(provider, data);
       return content;
     } catch (err: any) {
       if (lastError && attempt < maxRetries) continue;

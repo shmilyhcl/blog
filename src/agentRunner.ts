@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import { getRun, getRuns, updateRun, createLog, getLogs, addCollectedItem, updateLogApproval, getSetting, setSetting, getProjectMemory, upsertProjectMemory, addSubTask, updateSubTask, getSubTasks, db } from './db/sqlite';
 import { CollectedItem, AgentRun, AgentLog, SubTask } from './types';
 import { executeMcpCall, mcpToolsList } from './mcpserver';
@@ -8,6 +8,30 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { ensureGitRepo, commitRunChanges, generateVerificationCommand, runVerification } from './projectTooling';
+// Canonical LLM adapter (multi-provider unified call + JSON helpers)
+import {
+  callUnifiedLlm, selectModelForTask, getGenAi,
+  safeJsonParse, extractJsonFromLlm, getFallbackProvider,
+  llmFailureCount, MAX_LLM_FAILURES_BEFORE_FALLBACK
+} from './llm';
+// Canonical metrics / todo modules
+import { trackApiCall, trackTokens, trackCost, trackRunOutcome, trackPoolHit, trackPoolMiss, trackRoundDuration, getMetrics } from './agent/metrics';
+import { initTodoList, updateTodoItem, getTodoList } from './agent/todo';
+import type { TodoItem, TodoList } from './agent/todo';
+// Canonical safety rules (deterministic gate + strict whitelist predicate)
+import { evaluateToolSafety, isDirectlySafeTool } from './safetyRules';
+// Canonical pure context compression
+import { compressHistory, invalidateCompressCache, CONTEXT_FULL_WINDOW, CONTEXT_COMPRESS_BEFORE } from './context-manager';
+
+// Re-exports: server.ts and projectTooling.ts consume these through agentRunner
+export {
+  callUnifiedLlm, selectModelForTask, getGenAi,
+  safeJsonParse, extractJsonFromLlm, getFallbackProvider,
+  trackApiCall, trackTokens, trackCost, trackRunOutcome, trackPoolHit, trackPoolMiss, trackRoundDuration, getMetrics,
+  getTodoList, initTodoList, updateTodoItem
+};
+export type { TodoItem, TodoList };
+
 
 /**
  * Extract project context for incremental development.
@@ -73,76 +97,10 @@ ${parts.join('\n\n')}
   }
 }
 
-/**
- * Select the appropriate LLM model based on task type.
- * - coding: expensive model for code generation
- * - review/research: cheap model for analysis tasks
- */
-function selectModelForTask(taskType: 'coding' | 'review' | 'research'): string {
-  const overrides: Record<string, string> = {
-    coding: getSetting('codingModel', '') || '',
-    review: getSetting('reviewModel', '') || '',
-    research: getSetting('researchModel', '') || '',
-  };
-  if (overrides[taskType]) return overrides[taskType];
-  const mainModel = getSetting('selectedModel', 'agnes-2.0-flash');
-  return taskType === 'coding' ? mainModel : 'agnes-2.0-flash';
-}
-
 // ---------------------------------------------------------------------------
 // To-Do List: tracks Agent execution progress per run
+// (canonical implementation lives in ./agent/todo)
 // ---------------------------------------------------------------------------
-
-export interface TodoItem {
-  id: string;
-  title: string;
-  status: 'pending' | 'in_progress' | 'done' | 'skipped';
-}
-
-export interface TodoList {
-  runId: string;
-  items: TodoItem[];
-  updatedAt: string;
-}
-
-function initTodoList(runId: string): TodoList {
-  const todo: TodoList = {
-    runId,
-    items: [
-      { id: 'preauth', title: '🛡️ 预授权评审', status: 'in_progress' },
-      { id: 'requirements', title: '📋 需求分析', status: 'pending' },
-      { id: 'research', title: '🔍 在线调研', status: 'pending' },
-      { id: 'design', title: '📐 架构设计', status: 'pending' },
-      { id: 'decompose', title: '🧩 任务分解', status: 'pending' },
-      { id: 'coding', title: '💻 编码实现', status: 'pending' },
-      { id: 'verification', title: '🔬 编译验证', status: 'pending' },
-      { id: 'report', title: '📝 验收报告', status: 'pending' },
-    ],
-    updatedAt: new Date().toISOString(),
-  };
-  setSetting(`todo_${runId}`, JSON.stringify(todo));
-  return todo;
-}
-
-function updateTodoItem(runId: string, itemId: string, status: TodoItem['status']): void {
-  const raw = getSetting(`todo_${runId}`, null);
-  if (!raw) return;
-  try {
-    const todo: TodoList = JSON.parse(raw);
-    const item = todo.items.find(i => i.id === itemId);
-    if (item) {
-      item.status = status;
-      todo.updatedAt = new Date().toISOString();
-      setSetting(`todo_${runId}`, JSON.stringify(todo));
-    }
-  } catch { /* ignore */ }
-}
-
-export function getTodoList(runId: string): TodoList | null {
-  const raw = getSetting(`todo_${runId}`, null);
-  if (!raw) return null;
-  try { return JSON.parse(raw); } catch { return null; }
-}
 
 // ---------------------------------------------------------------------------
 // Online Research: search for open-source solutions before designing
@@ -219,6 +177,19 @@ async function conductOnlineResearch(runId: string, run: AgentRun): Promise<Rese
       logHere(runId, 'agent_thought', `⚠️ GitHub 搜索失败：${e?.message?.slice(0, 100) || e}`);
     }
 
+    // Step 2.5: General web search — covers requirements the GitHub API can't
+    // (products, articles, non-code solutions, Chinese-language resources).
+    let webInsights = '';
+    try {
+      const webResults = await executeMcpCall('web_search', { query: run.targetGoal.slice(0, 100), count: 6 });
+      if (webResults.success && !webResults.result.includes('Web search unavailable')) {
+        webInsights = webResults.result;
+        logHere(runId, 'agent_thought', `🌐 通用网页搜索返回 ${webInsights.length > 100 ? '补充资料' : '少量结果'}`);
+      }
+    } catch (e: any) {
+      logHere(runId, 'agent_thought', `⚠️ 通用网页搜索失败：${e?.message?.slice(0, 100) || e}`);
+    }
+
     // Step 3: Download README from top projects for feature analysis
     const projectReadmes: string[] = [];
     for (const project of allProjects.slice(0, 3)) {
@@ -247,6 +218,7 @@ async function conductOnlineResearch(runId: string, run: AgentRun): Promise<Rese
 
 GitHub 搜索结果（请评估每个项目的关联度）：
 ${allProjects.map((p, i) => `${i + 1}. **${p.name}** (${p.stars} stars): ${p.summary}`).join('\n')}
+${webInsights ? `\n通用网页搜索结果（补充参考资料，可提取功能思路）：\n${webInsights.slice(0, 3000)}` : ''}
 
 ${projectReadmes.length > 0 ? `项目 README 摘录（供参考其功能列表和设计）：\n${projectReadmes.join('\n\n')}` : ''}
 
@@ -259,6 +231,7 @@ ${projectReadmes.length > 0 ? `项目 README 摘录（供参考其功能列表�
 }
 注意：只分析真实存在的项目，不要编造。`
         : `用户需求：${run.targetGoal}
+${webInsights ? `\n通用网页搜索结果（参考资料，可提取功能思路）：\n${webInsights.slice(0, 3000)}` : ''}
 
 请从你的知识库中找出 5-6 个与用户需求相关的真实存在的开源项目。
 
@@ -392,360 +365,21 @@ ${allProjects.length > 0 ? allProjects.map(p => `### [${p.name}](${p.url})
   }
 }
 
-import { evaluateToolSafety } from './safetyRules';
-
-function getGenAi(): GoogleGenAI {
-  const key = getSetting('google_api_key', '') || process.env.GEMINI_API_KEY || 'MOCK_KEY_IF_UNDEFINED';
-  const baseUrl = process.env.API_BASE_URL || '';
-  const httpOptions: any = {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  };
-  if (baseUrl) {
-    httpOptions.baseUrl = baseUrl;
-  }
-  return new GoogleGenAI({
-    apiKey: key,
-    httpOptions,
-  });
-}
-
-/**
- * Unified multi-provider completion utility supporting Google Gemini, OpenAI,
- * OpenRouter, DeepSeek, and Alibaba DashScope backends.
- */
-
-// Provider configuration: each entry maps provider ID → base URL + display name
-const PROVIDER_CONFIG: Record<string, { defaultUrl: string; keySetting: string; urlSetting: string }> = {
-  'openai-api':       { defaultUrl: 'https://api.openai.com/v1',               keySetting: 'openai_api_key',   urlSetting: 'openai_api_url' },
-  'deepseek-api':     { defaultUrl: 'https://api.deepseek.com/v1',             keySetting: 'deepseek_api_key', urlSetting: 'deepseek_api_url' },
-  'openrouter-api':   { defaultUrl: 'https://openrouter.ai/api/v1',            keySetting: 'openrouter_api_key', urlSetting: 'openrouter_api_url' },
-  'dashscope-api':    { defaultUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', keySetting: 'dashscope_api_key', urlSetting: 'dashscope_api_url' },
-};
-
-export async function callUnifiedLlm(options: {
-  systemInstruction?: string;
-  prompt: string;
-  schema: any;
-  model: string;
-}): Promise<string> {
-  const provider = getSetting('selectedProvider', 'google-gemini');
-
-  // --- Google Gemini (native SDK) ---
-  if (provider === 'google-gemini') {
-    const ai = getGenAi();
-    const config: any = {
-      responseMimeType: 'application/json',
-      responseSchema: options.schema,
-    };
-    if (options.systemInstruction) {
-      config.systemInstruction = options.systemInstruction;
-    }
-    const response = await ai.models.generateContent({
-      model: options.model,
-      contents: [{ text: options.prompt }],
-      config,
-    });
-    return response.text || '{}';
-  }
-
-  // --- OpenAI-compatible providers (OpenAI, DeepSeek, OpenRouter, DashScope) ---
-  const pConfig = PROVIDER_CONFIG[provider];
-  if (!pConfig) {
-    // Unknown provider → fallback to Gemini (one-shot, prevent infinite recursion)
-    console.warn(`[LLM] Unknown provider "${provider}", falling back to Gemini`);
-    // Directly call Gemini instead of recursive call to prevent infinite loop
-    const ai = getGenAi();
-    const config: any = {
-      responseMimeType: 'application/json',
-      responseSchema: options.schema,
-    };
-    if (options.systemInstruction) {
-      config.systemInstruction = options.systemInstruction;
-    }
-    const response = await ai.models.generateContent({
-      model: options.model,
-      contents: [{ text: options.prompt }],
-      config,
-    });
-    return response.text || '{}';
-  }
-
-  const apiKey = getSetting(pConfig.keySetting, '') || process.env[`${pConfig.keySetting.toUpperCase()}`] || '';
-  const baseUrl = getSetting(pConfig.urlSetting, '') || pConfig.defaultUrl;
-
-  // Graceful fallback to default sandboxed Gemini if API key is missing
-  if (!apiKey) {
-    console.log(`[LLM] Missing API key for ${provider}, falling back to Gemini`);
-    const ai = getGenAi();
-    const config: any = {
-      responseMimeType: 'application/json',
-      responseSchema: options.schema,
-    };
-    if (options.systemInstruction) {
-      config.systemInstruction = options.systemInstruction;
-    }
-    const response = await ai.models.generateContent({
-      model: 'agnes-2.0-flash',
-      contents: [
-        { text: `[System override fallback from ${provider} due to missing API Key]:\n${options.prompt}` },
-      ],
-      config,
-    });
-    return response.text || '{}';
-  }
-
-  const messages: any[] = [];
-  if (options.systemInstruction) {
-    messages.push({ role: 'system', content: options.systemInstruction });
-  }
-  messages.push({
-    role: 'user',
-    content: `${options.prompt}\n\nPlease output your response as valid JSON matching this schema:\n${JSON.stringify(options.schema, null, 2)}`,
-  });
-
-  const fetchUrl = `${baseUrl.trim().replace(/\/$/, '')}/chat/completions`;
-  const maxRetries = 2;
-  let lastError: Error | null = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      };
-      // OpenRouter requires HTTP-Referer and X-Title headers for ranking
-      if (provider === 'openrouter-api') {
-        headers['HTTP-Referer'] = 'http://localhost:3000';
-        headers['X-Title'] = 'Dual Agent Orchestrator';
-      }
-
-      const res = await fetch(fetchUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: options.model,
-          messages,
-          response_format: { type: 'json_object' },
-          temperature: 0.2,
-        }),
-      });
-
-      // Retry on 500/503 upstream errors
-      if (res.status === 500 || res.status === 503) {
-        const errorBody = await res.text();
-        lastError = new Error(`HTTP Error from ${provider} (${res.status}): ${errorBody}`);
-        if (attempt < maxRetries) {
-          const delayMs = 1000 * Math.pow(2, attempt);
-          console.log(`[${provider}] Upstream error ${res.status}, retry ${attempt + 1}/${maxRetries} after ${delayMs}ms`);
-          await new Promise(r => setTimeout(r, delayMs));
-          continue;
-        }
-        throw lastError;
-      }
-
-      if (!res.ok) {
-        const errorText = await res.text();
-        throw new Error(`HTTP Error from ${provider} (${res.status}): ${errorText}`);
-      }
-
-      const data = (await res.json()) as any;
-      const content = data.choices?.[0]?.message?.content;
-      if (!content) {
-        throw new Error(`Empty completion content returned by ${provider}`);
-      }
-      return content;
-    } catch (err: any) {
-      if (lastError && attempt < maxRetries) {
-        continue;
-      }
-      throw err;
-    }
-  }
-}
-
-// Circuit breaker for LLM provider failures
-const llmFailureCount = new Map<string, number>(); // runId → consecutive failures
-const MAX_LLM_FAILURES_BEFORE_FALLBACK = 3;
+// ─── Unified LLM Access ─────────────────────────────────────────────────────
+// Canonical implementation lives in ./llm (imported at the top of this file):
+// getGenAi / PROVIDER_CONFIG / callUnifiedLlm, plus the provider circuit
+// breaker counters (llmFailureCount, MAX_LLM_FAILURES_BEFORE_FALLBACK).
 
 // ─── Basic Metrics Collection ───────────────────────────────────────────────
-// Tracks API calls, token usage, connection pool stats for observability.
-interface AgentMetrics {
-  totalApiCalls: number;
-  totalTokensConsumed: number;
-  totalCostUsd: number;
-  successfulRuns: number;
-  failedRuns: number;
-  connectionPoolHits: number;    // Reused an existing connection
-  connectionPoolMisses: number;  // Had to spawn a new process
-  avgRoundDurationMs: number;    // Running average of round durations
-  _roundDurations: number[];     // Last N round durations for averaging
-}
-
-const metrics: AgentMetrics = {
-  totalApiCalls: 0,
-  totalTokensConsumed: 0,
-  totalCostUsd: 0,
-  successfulRuns: 0,
-  failedRuns: 0,
-  connectionPoolHits: 0,
-  connectionPoolMisses: 0,
-  avgRoundDurationMs: 0,
-  _roundDurations: [],
-};
-
-export function trackApiCall(): void { metrics.totalApiCalls++; }
-export function trackTokens(n: number): void { metrics.totalTokensConsumed += n; }
-export function trackCost(usd: number): void { metrics.totalCostUsd += usd; }
-export function trackRunOutcome(success: boolean): void {
-  if (success) metrics.successfulRuns++; else metrics.failedRuns++;
-}
-export function trackPoolHit(): void { metrics.connectionPoolHits++; }
-export function trackPoolMiss(): void { metrics.connectionPoolMisses++; }
-export function trackRoundDuration(ms: number): void {
-  metrics._roundDurations.push(ms);
-  if (metrics._roundDurations.length > 100) metrics._roundDurations.shift();
-  metrics.avgRoundDurationMs = Math.round(
-    metrics._roundDurations.reduce((a, b) => a + b, 0) / metrics._roundDurations.length
-  );
-}
-
-/** Export metrics for monitoring dashboard / API endpoint */
-export function getMetrics(): Omit<AgentMetrics, '_roundDurations'> {
-  const { _roundDurations, ...rest } = metrics;
-  return rest;
-}
+// Canonical implementation lives in ./agent/metrics (imported + re-exported
+// at the top of this file).
 
 // ─── Context Compression for Simulated Mode ─────────────────────────────────
-// Keep recent logs in full, compress older ones to save tokens.
-// Without compression, a 50-round run can accumulate 10k+ lines of history.
-const CONTEXT_FULL_WINDOW = 15;        // Keep last N logs in full
-const CONTEXT_COMPRESS_BEFORE = 8;     // When total > this, compress old logs
-const CONTEXT_MAX_TOTAL_CHARS = 12000; // Hard cap on history length
-
-// Cache: runId → { logCount, compressedResult }
-// Avoids O(n) recompression when the log count hasn't changed.
-const _compressCache = new Map<string, { logCount: number; result: string }>();
-
-/**
- * Compress old log entries into a summary, keeping recent entries intact.
- * Returns a formatted history string optimized for LLM context.
- * Caches the result per run — invalidates when new logs are added.
- */
-function compressHistory(logs: AgentLog[], runId?: string): string {
-  // Cache check: if log count hasn't changed, return cached result
-  if (runId) {
-    const cached = _compressCache.get(runId);
-    if (cached && cached.logCount === logs.length) {
-      return cached.result;
-    }
-  }
-
-  if (logs.length <= CONTEXT_COMPRESS_BEFORE) {
-    // No compression needed
-    const result = logs.map(l => `[${l.timestamp}] [${l.sender.toUpperCase()}]: ${l.message}`).join('\n');
-    if (runId) _compressCache.set(runId, { logCount: logs.length, result });
-    return result;
-  }
-
-  // ─── Smart Compression (Claude Code inspired) ─────────────────────────────
-  // Priority tiers for what to preserve:
-  //   Tier 1 (never compress):  agent_to_claude prompts, user goals, approvals
-  //   Tier 2 (light compress):  agent_thought decisions, safety reviews
-  //   Tier 3 (heavy compress):  tool results, claude text, system messages
-
-  const recent = logs.slice(-CONTEXT_FULL_WINDOW);
-  const old = logs.slice(0, logs.length - CONTEXT_FULL_WINDOW);
-
-  // Separate old logs by priority
-  const tier1: AgentLog[] = []; // Critical: keep full
-  const tier2: AgentLog[] = []; // Important: summarize
-  const tier3: AgentLog[] = []; // Details: compress heavily
-
-  for (const l of old) {
-    switch (l.sender) {
-      case 'agent_to_claude':
-      case 'agent_auth':
-        tier1.push(l); // Never lose prompts and decisions
-        break;
-      case 'agent_thought':
-        tier2.push(l); // Summarize reasoning
-        break;
-      case 'result':
-      case 'claude_text':
-      case 'claude_tool_result':
-      case 'claude_tool_use':
-      case 'system':
-      default:
-        tier3.push(l); // Compress to stats
-    }
-  }
-
-  const parts: string[] = [];
-
-  // Tier 1: Full preservation (critical context)
-  if (tier1.length > 0) {
-    parts.push(`[--- Critical Context (${tier1.length} entries, preserved in full) ---]`);
-    for (const l of tier1.slice(-8)) { // Cap at last 8 critical entries
-      parts.push(`[${l.sender.toUpperCase()}]: ${truncate(l.message, 600)}`);
-    }
-    if (tier1.length > 8) {
-      parts.push(`... and ${tier1.length - 8} more critical entries (preserved above)`);
-    }
-  }
-
-  // Tier 2: Summarized reasoning
-  if (tier2.length > 0) {
-    const keyDecisions = tier2
-      .filter(l => /finished|completed|approved|rejected|failed/i.test(l.message))
-      .slice(-5); // Keep only decision points
-    if (keyDecisions.length > 0) {
-      parts.push(`[--- Key Decisions (${keyDecisions.length}/${tier2.length} preserved) ---]`);
-      for (const l of keyDecisions) {
-        parts.push(`[${l.sender.toUpperCase()}]: ${truncate(l.message, 300)}`);
-      }
-    }
-  }
-
-  // Tier 3: Statistical summary (like Claude's auto-truncate)
-  if (tier3.length > 0) {
-    const toolCalls = tier3.filter(l => l.sender === 'result' || l.sender === 'claude_tool_use').length;
-    const claudeText = tier3.filter(l => l.sender === 'claude_text').length;
-    const errors = tier3.filter(l => l.sender === 'system' && !l.isSafe).length;
-    const filesWritten = tier3.filter(l =>
-      l.sender === 'result' && /write_file|copied|created/i.test(l.message)
-    ).length;
-
-    parts.push(`[--- Early History (${tier3.length} entries, compressed) ---]`);
-    parts.push(`  ${toolCalls} tool calls, ${claudeText} messages, ${filesWritten} files written, ${errors} errors`);
-
-    // Keep the last tool result for continuity
-    const lastTool = [...tier3].reverse().find(l => l.sender === 'result');
-    if (lastTool) {
-      parts.push(`  Last action: ${truncate(lastTool.message, 150)}`);
-    }
-  }
-
-  // Recent history: full detail
-  parts.push('\n--- Recent History ---');
-  const recentFormatted = recent.map(l =>
-    `[${l.timestamp}] [${l.sender.toUpperCase()}]: ${truncate(l.message, 800)}`
-  ).join('\n');
-  parts.push(recentFormatted);
-
-  // Final length check
-  let combined = parts.join('\n');
-  if (combined.length > CONTEXT_MAX_TOTAL_CHARS) {
-    // Aggressive trim: keep only tier1 + last 5 recent
-    combined = tier1.slice(-5).map(l => `[${l.sender.toUpperCase()}]: ${truncate(l.message, 400)}`).join('\n')
-      + '\n\n--- Recent (truncated) ---\n'
-      + recent.slice(-3).map(l => `[${l.sender.toUpperCase()}]: ${truncate(l.message, 300)}`).join('\n');
-  }
-
-  if (runId) _compressCache.set(runId, { logCount: logs.length, result: combined });
-  return combined;
-}
+// Canonical pure compression lives in ./context-manager (imported at the top);
+// the DB-touching compaction/summarization stays here.
+// (CONTEXT_* thresholds, the per-run compression cache, and compressHistory
+// live in ./context-manager; use invalidateCompressCache(runId) after
+// mutating a run's logs.)
 
 /**
  * Compact a run's history by keeping only the most recent N logs.
@@ -769,7 +403,7 @@ export function compactHistoryForRun(runId: string, keepLast: number = CONTEXT_F
   }
 
   // Invalidate cache so next compressHistory call rebuilds
-  _compressCache.delete(runId);
+  invalidateCompressCache(runId);
 
   // Record the compact action
   createLog({
@@ -862,7 +496,7 @@ Respond with a concise paragraph (max 300 chars). Do NOT include timestamps or l
       }
 
       // Invalidate cache
-      _compressCache.delete(runId);
+      invalidateCompressCache(runId);
     }
 
     return summary || null;
@@ -943,108 +577,16 @@ function truncate(str: string, maxLen: number): string {
  * LLMs frequently return non-JSON text (explanations, refusals, markdown).
  * Logs a warning on parse failure so the issue is observable.
  */
-function safeJsonParse(raw: string, fallback: Record<string, any>, context: string = ''): Record<string, any> {
-  try {
-    return JSON.parse(raw || '{}') as Record<string, any>;
-  } catch (e: any) {
-    console.warn(`[safeJsonParse] Failed to parse JSON${context ? ` (${context})` : ''}: ${raw.slice(0, 200)}`);
-    return fallback;
-  }
-}
-
-/**
- * Extract JSON from LLM response that may contain markdown or extra text.
- * Tries: 1) direct parse, 2) extract from ```json code block, 3) find first {..}
- * Falls back to the provided default if no valid JSON found.
- */
-function extractJsonFromLlm(raw: string | null | undefined, fallback: Record<string, any>, context: string = ''): Record<string, any> {
-  if (!raw) return fallback;
-  // Try direct parse first
-  try { return JSON.parse(raw) as Record<string, any>; } catch {}
-  // Try extracting from ```json ... ``` block
-  const codeBlockMatch = raw.match(/```(?:json)?\s*\n([\s\S]*?)\n\s*```/);
-  if (codeBlockMatch) {
-    try { return JSON.parse(codeBlockMatch[1].trim()) as Record<string, any>; } catch {}
-  }
-  // Try finding first { ... } or [ ... ]
-  const jsonMatch = raw.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
-  if (jsonMatch) {
-    try { return JSON.parse(jsonMatch[1]) as Record<string, any>; } catch {}
-  }
-  console.warn(`[extractJsonFromLlm] No valid JSON found${context ? ` (${context})` : ''}: ${raw.slice(0, 200)}`);
-  return fallback;
-}
+// safeJsonParse / extractJsonFromLlm live in ./llm (imported at the top).
 
 // ─── Safe Tool Whitelist (Direct Execution, Skip LLM Safety Review) ─────────
-// Tools in this list are considered safe by default and don't need an extra
-// LLM safety review round. This saves 1 round-trip per tool call.
-const SAFE_TOOL_WHITELIST = new Set([
-  'write_file',           // Writing project files is inherently safe
-  'read_file',            // Reading files is always safe
-  'list_directory',       // Directory listing is safe
-  'fetch_webpage',        // Web fetching is safe
-]);
+// Canonical implementation lives in ./safetyRules: SAFE_TOOL_WHITELIST +
+// isDirectlySafeTool are imported at the top of this file. `write_file` and
+// `fetch_webpage` are NOT whitelisted: they are judged by the deterministic
+// rule engine (evaluateToolSafety), which fast-paths the safe cases
+// (in-workingDir writes, read-only fetches) and blocks escapes.
 
-// Tools that are safe ONLY with specific arguments
-function isDirectlySafeTool(toolName: string, args: any): boolean {
-  if (SAFE_TOOL_WHITELIST.has(toolName)) return true;
-
-  // execute_bash_command: safe only for specific read-only / build commands
-  // Uses STRICT matching to prevent injection via shell metacharacters.
-  if (toolName === 'execute_bash_command') {
-    const cmd = String(args.command || '').trim();
-    if (!cmd) return true; // Empty command is safe
-
-    // Block 1: Reject shell metacharacters including quotes that could hide them
-    // Prevents: `ls; rm -rf /`, `cat file | xargs rm`, `echo $(whoami)`
-    // Also prevents quote-wrapped metacharacters: `ls "file; rm -rf /"`
-    const dangerousChars = /[;|&$`{}()<>!\\'"]/;
-    if (dangerousChars.test(cmd)) {
-      return false; // Could be injection → fall through to LLM review
-    }
-
-    // Block 2: Extract the actual command (first token) and validate
-    const tokens = cmd.split(/\s+/);
-    const executable = tokens[0].toLowerCase();
-    const argsPart = tokens.slice(1).join(' ').toLowerCase();
-
-    // Block 2a: Reject suspicious argument patterns
-    // Even without metacharacters, these could indicate abuse:
-    const dangerousArgs = [
-      '-rf', '--force',  // Force operations
-      '/etc/', '/root/', '/var/', '/proc/',  // System paths
-      '.env', 'passwd', 'shadow',  // Sensitive files
-      'rm ', 'mv ', 'chmod ', 'chown ', 'curl ', 'wget ',  // Dangerous commands
-      '> /', '>> /',  // Output redirection to root
-    ];
-    if (dangerousArgs.some(d => argsPart.includes(d))) return false;
-
-    // Whitelist of safe executables
-    const safeExecs = new Set([
-      'ls', 'cat', 'head', 'tail', 'grep', 'find', 'echo', 'pwd', 'which',
-      'wc', 'sort', 'uniq', 'cut', 'awk', 'sed', 'diff', 'stat', 'file',
-      'tree', 'du',
-    ]);
-    const safeBuildExecs = new Set(['npm', 'yarn', 'pnpm', 'npx']);
-    const safeBuildCmds = new Set(['test', 'run build', 'run lint', 'install', 'ci']);
-
-    if (safeExecs.has(executable)) {
-      return true;
-    }
-
-    // npm/yarn: only allow specific subcommands
-    if (safeBuildExecs.has(executable)) {
-      const subcmd = tokens.slice(1).join(' ').toLowerCase().trim();
-      return safeBuildCmds.has(subcmd) || [...safeBuildCmds].some(s => subcmd.startsWith(s + ' '));
-    }
-
-    // Go/test/build commands
-    const otherSafe = ['go test', 'go build', 'cargo test', 'cargo build', 'make test', 'make build'];
-    return otherSafe.some(s => cmd.toLowerCase() === s || cmd.toLowerCase().startsWith(s + ' '));
-  }
-
-  return false;
-}
+// (isDirectlySafeTool implementation lives in ./safetyRules.)
 
 /** Helper to execute a tool and schedule the next step — reduces duplication */
 async function executeAndContinue(
@@ -1069,14 +611,7 @@ async function executeAndContinue(
   setTimeout(() => runDeveloperAgentStep(runId), 2500);
 }
 
-// Get the fallback provider when the primary fails
-function getFallbackProvider(): string {
-  const current = getSetting('selectedProvider', 'google-gemini');
-  // Rotate through available providers
-  const fallbackOrder = ['openai-api', 'deepseek-api', 'openrouter-api', 'google-gemini'];
-  const idx = fallbackOrder.indexOf(current);
-  return fallbackOrder[(idx + 1) % fallbackOrder.length];
-}
+// (getFallbackProvider lives in ./llm; imported at the top.)
 
 // ─── Independent Sub-task Timeout Monitor ────────────────────────────────────
 // Runs independently of the main loop to detect and kill stale sub-tasks.
@@ -1208,13 +743,13 @@ export async function runDeveloperAgentStep(runId: string): Promise<void> {
   }
 
   const activeModel = getSetting('selectedModel', 'agnes-2.0-flash');
-  const ai = getGenAi();
   const logs = getLogs(runId);
 
   // Compile history for context (with compression for long runs)
   const historyText = compressHistory(logs, runId);
 
   // Request the core decision from Gemini model
+  let realUsageTokens = 0; // filled via onUsage when the provider reports usage
   const systemInstruction = `
 You are the brain of "Claude Code Developer AGENT". Your task is to achieve this developer target: "${run.targetGoal}".
 You lead and control a simulated terminal "Claude Code CLI" instance.
@@ -1234,6 +769,7 @@ If the developer goal has been successfully fulfilled, mark "isTaskFinished" as 
       systemInstruction,
       prompt: `Here is the agent execution log context:\n${historyText}\n\nWhat is your next step?`,
       model: activeModel,
+      onUsage: (tokens) => { realUsageTokens = tokens; },
       schema: {
         type: Type.OBJECT,
         properties: {
@@ -1243,7 +779,7 @@ If the developer goal has been successfully fulfilled, mark "isTaskFinished" as 
           requestToolCall: {
             type: Type.OBJECT,
             properties: {
-              toolName: { type: Type.STRING, description: 'Name of the tool to request (fetch_webpage, write_file, execute_bash_command), or null if none.' },
+              toolName: { type: Type.STRING, description: 'Name of the tool to request (fetch_webpage, web_search, write_file, read_file, list_directory, execute_bash_command), or null if none.' },
               args: { type: Type.OBJECT, description: 'Arguments mapping to inputSchema properties of the selected tool.' }
             }
           },
@@ -1280,8 +816,9 @@ If the developer goal has been successfully fulfilled, mark "isTaskFinished" as 
       timestamp: new Date().toISOString()
     });
 
-    // Update Token & Chat counters
-    const newTokens = run.currentTokens + Math.round(responseTokenEstimate);
+    // Update Token & Chat counters — prefer real provider usage over the
+    // char-based estimate so the maxTokens budget limit is accurate.
+    const newTokens = run.currentTokens + (realUsageTokens > 0 ? realUsageTokens : Math.round(responseTokenEstimate));
     const newChats = run.currentChats + 1;
     updateRun({
       id: runId,
@@ -1300,9 +837,18 @@ If the developer goal has been successfully fulfilled, mark "isTaskFinished" as 
       }).catch(() => {}); // Don't let summary failure break the run
     }
 
-    // Check if finished
+    // Check if finished — an LLM claim of "done" must pass the quality gate
+    // before concluding (same semantics as the claude-real path).
     if (decision.isTaskFinished) {
-      concludeRun(runId, 'completed', 'Task execution success: Final goals successfully reviewed & compiled.');
+      const qualityGate = await runQualityGate(runId, run.workingDir);
+      if (!qualityGate.passed) {
+        logHere(runId, 'system', `🔍 质量门禁未通过（评分 ${qualityGate.score}/100）：\n${qualityGate.issues.slice(0, 500)}`);
+        logHere(runId, 'agent_thought', `🔍 声称完成但质量门禁未通过 — 继续执行以修复编译/测试问题，然后再尝试结束任务。`);
+        scheduleNextStep(runId, () => runDeveloperAgentStep(runId), 2000);
+        return;
+      }
+      logHere(runId, 'system', `🔍 质量门禁通过：评分 ${qualityGate.score}/100\n${qualityGate.summary}`);
+      concludeRun(runId, 'completed', `Task execution success: Final goals successfully reviewed & compiled. 质量评分: ${qualityGate.score}/100.`);
       return;
     }
 
@@ -1316,6 +862,43 @@ If the developer goal has been successfully fulfilled, mark "isTaskFinished" as 
       // Fast path: whitelisted safe tools skip LLM safety review entirely
       // This saves 1 round-trip (no extra LLM call) for common safe operations.
       const directExecute = isDirectlySafeTool(targetToolName, targetArgs);
+      if (!directExecute) {
+        // Deterministic rule gate before any LLM review: the rule engine
+        // fast-paths safe cases (in-workingDir write_file, read-only
+        // fetch_webpage, whitelisted bash prefixes) and hard-blocks
+        // dangerous patterns and workingDir escapes.
+        const ruleVerdict = evaluateToolSafety(targetToolName, targetArgs, run.workingDir);
+        if (ruleVerdict.decision === 'block') {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId,
+            sender: 'agent_auth',
+            message: `🚫 规则拦截: 工具 "${targetToolName}" 命中危险规则，需要人工授权。\n原因: ${ruleVerdict.reason}`,
+            isSafe: false,
+            requiresApproval: true,
+            isApproved: false,
+            timestamp: new Date().toISOString()
+          });
+          updateRun({ id: runId, status: 'awaiting_approval' });
+          return;
+        }
+        if (ruleVerdict.decision === 'allow') {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId,
+            sender: 'agent_auth',
+            message: `✅ 规则放行: 工具 "${targetToolName}" 通过确定性安全规则。\n原因: ${ruleVerdict.reason}`,
+            isSafe: true,
+            requiresApproval: false,
+            isApproved: true,
+            timestamp: new Date().toISOString()
+          });
+          await executeAndContinue(runId, run, targetToolName, targetArgs, newTokens);
+          return;
+        }
+        // uncertain → fall through to the LLM safety review below
+      }
+
       if (directExecute) {
         createLog({
           id: Math.random().toString(36).substring(2, 9),
@@ -1491,7 +1074,6 @@ export async function runTaskAgentStep(runId: string): Promise<void> {
   }
 
   const activeModel = getSetting('selectedModel', 'agnes-2.0-flash');
-  const ai = getGenAi();
   const logs = getLogs(runId);
   const currentHistory = compressHistory(logs, runId);
 
@@ -1506,10 +1088,13 @@ ${currentHistory}
 Formulate your thinking, declare which browser/news crawl tool parameters to invoke, or finalize your results.
 `;
 
+  // Request the decision — prefer real provider usage over the char-based estimate
+  let realUsageTokens = 0;
   try {
     const textResponse = await callUnifiedLlm({
       prompt: taskPrompt,
       model: activeModel,
+      onUsage: (tokens) => { realUsageTokens = tokens; },
       schema: {
         type: Type.OBJECT,
         properties: {
@@ -1518,7 +1103,7 @@ Formulate your thinking, declare which browser/news crawl tool parameters to inv
           requestToolCall: {
             type: Type.OBJECT,
             properties: {
-              toolName: { type: Type.STRING, description: 'Tool to call (fetch_webpage, write_file), or null.' },
+              toolName: { type: Type.STRING, description: 'Tool to call (fetch_webpage, web_search, write_file, read_file, list_directory), or null.' },
               args: { type: Type.OBJECT, description: 'Arguments matching schema.' }
             }
           },
@@ -1556,7 +1141,7 @@ Formulate your thinking, declare which browser/news crawl tool parameters to inv
     });
 
     const newChats = run.currentChats + 1;
-    const newTokens = run.currentTokens + Math.round(tokenEstimate);
+    const newTokens = run.currentTokens + (realUsageTokens > 0 ? realUsageTokens : Math.round(tokenEstimate));
     updateRun({
       id: runId,
       currentChats: newChats,
@@ -1574,7 +1159,7 @@ Formulate your thinking, declare which browser/news crawl tool parameters to inv
       const targetToolName = toolCall.toolName;
       const targetArgs = toolCall.args || {};
 
-      // Safety gate: check whitelist first, then rule-based evaluator
+      // Safety gate: whitelist → deterministic rules → LLM fallback review
       const isDirectSafe = isDirectlySafeTool(targetToolName, targetArgs);
       if (!isDirectSafe) {
         // Run rule-based safety check (same as developer agent)
@@ -1592,6 +1177,45 @@ Formulate your thinking, declare which browser/news crawl tool parameters to inv
           });
           updateRun({ id: runId, status: 'awaiting_approval' });
           return;
+        }
+        if (verdict.decision === 'allow') {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId,
+            sender: 'agent_auth',
+            message: `✅ 规则放行: 工具 "${targetToolName}" 通过确定性安全规则。\n原因: ${verdict.reason}`,
+            isSafe: true,
+            requiresApproval: false,
+            isApproved: true,
+            timestamp: new Date().toISOString()
+          });
+        } else {
+          // Gray area → LLM fallback review; unsafe verdicts suspend for a human.
+          const review = await reviewInFlightToolUse(targetToolName, targetArgs, run.workingDir);
+          if (!review.isSafe) {
+            createLog({
+              id: Math.random().toString(36).substring(2, 9),
+              runId,
+              sender: 'agent_auth',
+              message: `🚫 Task Agent 评审拦截: 工具 "${targetToolName}" 未通过安全评审。\n${review.reason}`,
+              isSafe: false,
+              requiresApproval: true,
+              isApproved: false,
+              timestamp: new Date().toISOString()
+            });
+            updateRun({ id: runId, status: 'awaiting_approval' });
+            return;
+          }
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId,
+            sender: 'agent_auth',
+            message: `✅ 评审放行: 工具 "${targetToolName}" 通过安全评审。\n${review.reason}`,
+            isSafe: true,
+            requiresApproval: false,
+            isApproved: true,
+            timestamp: new Date().toISOString()
+          });
         }
       }
 
@@ -1812,6 +1436,7 @@ async function sendFeishuNotification(runId: string, status: string, targetGoal:
 
 function concludeRun(runId: string, status: 'completed' | 'failed', terminalMessage: string) {
   const run = getRun(runId);
+  trackRunOutcome(status === 'completed');
   updateRun({ id: runId, status });
   createLog({
     id: Math.random().toString(36).substring(2, 9),
@@ -5229,6 +4854,7 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 4000)}` : '（暂�
 2. **先写测试，再写实现** — 每个功能模块拆为两个子任务
 3. **基础设施先做** — 项目脚手架、配置、类型定义先完成
 4. **明确依赖关系** — 如果 B 依赖 A，标明 dependsOn
+5. **并行安全** — 无依赖的子任务会被多个 Agent 并行执行：每个子任务只能创建/修改自己专属的文件；需要触碰共享文件（路由注册、入口文件、package.json、全局样式等）时，必须通过 dependsOn 与其他相关子任务串行化，禁止两个并行子任务同时写同一个文件
 
 【建议拆解维度】
 - 项目脚手架 + 配置（vite/tsconfig/package.json）
@@ -5245,7 +4871,8 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 4000)}` : '（暂�
 {
   "title": "子任务标题（简短）",
   "description": "子任务描述和验收标准",
-  "dependsOn": null 或前面子任务的序号（从1开始，无依赖则为null）
+  "dependsOn": null 或前面子任务的序号（从1开始，无依赖则为null）,
+  "files": ["本子任务负责创建/修改的文件路径列表"]
 }
 
 只输出 JSON，不要其他内容。`;
@@ -5265,14 +4892,15 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 4000)}` : '（暂�
             properties: {
               title: { type: Type.STRING },
               description: { type: Type.STRING },
-              dependsOn: { type: Type.NUMBER, nullable: true }
+              dependsOn: { type: Type.NUMBER, nullable: true },
+              files: { type: Type.ARRAY, items: { type: Type.STRING } }
             },
             required: ['title', 'description']
           }
         }
       });
 
-      let tasks: Array<{ title: string; description: string; dependsOn?: number | null }> = [];
+      let tasks: Array<{ title: string; description: string; dependsOn?: number | null; files?: string[] }> = [];
       try {
         const m = raw?.match(/\[[\s\S]*\]/);
         tasks = m ? JSON.parse(m[0]) : [];
@@ -5290,6 +4918,22 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 4000)}` : '（暂�
         if (!t.title || !t.description) {
           throw new Error(`子任务 ${i + 1} 缺少 title 或 description`);
         }
+      }
+
+      // Parallel-safety advisory: flag files claimed by multiple subtasks so
+      // they can be serialized via dependsOn instead of racing in parallel.
+      const fileOwners = new Map<string, number[]>();
+      for (let i = 0; i < tasks.length; i++) {
+        for (const f of tasks[i].files || []) {
+          const owners = fileOwners.get(f) || [];
+          owners.push(i + 1);
+          fileOwners.set(f, owners);
+        }
+      }
+      const overlaps = [...fileOwners.entries()].filter(([, owners]) => owners.length > 1);
+      if (overlaps.length > 0) {
+        const preview = overlaps.slice(0, 3).map(([f, owners]) => `${f}→任务${owners.join('/')}`).join('；');
+        logHere(runId, 'system', `⚠️ 并行安全警告：${overlaps.length} 个文件被多个子任务认领（${preview}${overlaps.length > 3 ? ' 等' : ''}）。请确保这些子任务通过 dependsOn 串行执行，避免并行写冲突。`);
       }
 
       for (let i = 0; i < tasks.length; i++) {
@@ -5550,10 +5194,32 @@ async function executeSingleAgentTask(runId: string, run: AgentRun, task: SubTas
     await fs.promises.rm(tmpDir, { recursive: true });
   }
 
-  // Copy project to temp directory (async to avoid blocking event loop)
-  await fs.promises.cp(run.workingDir, tmpDir, { recursive: true, force: true });
+  // Copy project to temp directory (async to avoid blocking event loop).
+  // Skip node_modules and .git — dependencies can be reinstalled in the
+  // sandbox and a fresh repo is initialized below for the diff-based merge;
+  // copying them makes every parallel sub-task drag the full dependency tree.
+  const skipHeavyDirs = (src: string): boolean =>
+    !/(^|[\\/])node_modules([\\/]|$)/.test(src) && !/(^|[\\/])\.git([\\/]|$)/.test(src);
+  await fs.promises.cp(run.workingDir, tmpDir, { recursive: true, force: true, filter: skipHeavyDirs });
 
-  logHere(runId, 'agent_thought', `📦 Agent "${task.title}" 工作区: ${tmpDir}`);
+  logHere(runId, 'agent_thought', `📦 Agent "${task.title}" 工作区: ${tmpDir}（已排除 node_modules/.git）`);
+
+  // ── Commit the copied state as the diff BASE **before** Claude runs ──────
+  // The merge patch is `git diff` against this commit inside tmpDir, so the
+  // base must be committed pre-run. (Previously the base commit happened
+  // after the agent finished, the patch was always empty, and the 3-way
+  // merge never triggered.)
+  const { execSync } = await import('child_process');
+  const gitSelf = '-c user.name=parallel-agent -c user.email=agent@local';
+  try {
+    execSync('git init -q', { cwd: tmpDir, encoding: 'utf8', timeout: 5000 });
+    execSync('git add -A', { cwd: tmpDir, encoding: 'utf8', timeout: 10000 });
+    execSync(`git ${gitSelf} commit -q -m "subtask-base" --allow-empty`, {
+      cwd: tmpDir, encoding: 'utf8', timeout: 10000
+    });
+  } catch (e: any) {
+    logHere(runId, 'system', `⚠️ Agent "${task.title}" base 提交失败（合并将退化为直接复制）: ${e?.message?.slice(0, 200)}`);
+  }
 
   try {
     // Build the prompt for this sub-task
@@ -5595,19 +5261,15 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
   //   4. If 3-way merge succeeds, git add + commit
   //   5. If conflict → log warning, copy the file directly (last resort)
   try {
-    const { execSync } = await import('child_process');
     const mainDir = run.workingDir!;
 
-    // Ensure temp dir has a git repo for diff generation
-    execSync('git init -q', { cwd: tmpDir, encoding: 'utf8', timeout: 5000 });
-    execSync('git add -A', { cwd: tmpDir, encoding: 'utf8', timeout: 5000 });
-    execSync('git commit -q -m "agent-base" --allow-empty', {
-      cwd: tmpDir, encoding: 'utf8', timeout: 10000
-    });
+    // Ensure the main dir is a git repo — `git apply --3way` needs one
+    await ensureGitRepo(mainDir);
 
-    // Generate patch: diff against an empty base commit
-    const patch = execSync('git diff HEAD', {
-      cwd: tmpDir, encoding: 'utf8', timeout: 5000
+    // Stage the agent's changes and diff against the pre-run base commit
+    execSync('git add -A', { cwd: tmpDir, encoding: 'utf8', timeout: 10000 });
+    const patch = execSync('git diff --cached HEAD', {
+      cwd: tmpDir, encoding: 'utf8', timeout: 10000
     });
 
     if (!patch.trim()) {
@@ -5651,9 +5313,10 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
 
       await fs.promises.unlink(patchPath);
 
-      // Commit merged changes
+      // Commit merged changes (title is LLM-derived — neutralize double quotes)
       try {
-        execSync('git add -A && git commit -m "Agent: ' + task.title + '"', {
+        const safeTitle = task.title.replace(/"/g, "'");
+        execSync(`git add -A && git ${gitSelf} commit -q -m "Agent: ${safeTitle}"`, {
           cwd: mainDir, encoding: 'utf8', timeout: 10000
         });
       } catch (e: any) {

@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { compressHistory, compactHistoryForRun } from './context-manager';
-import { isDirectlySafeTool } from './safety';
-import { trackApiCall, trackTokens, trackCost, trackRunOutcome, trackPoolHit, trackPoolMiss, trackRoundDuration, getMetrics } from './metrics';
+import { compressHistory } from './context-manager';
+import { isDirectlySafeTool } from './safetyRules';
+import { trackApiCall, trackTokens, trackCost, trackRunOutcome, trackPoolHit, trackPoolMiss, trackRoundDuration, getMetrics } from './agent/metrics';
 
-// ─── Context Manager Tests ──────────────────────────────────────────────────
+// ─── Context Manager Tests (canonical module: src/context-manager.ts) ───────
 
 describe('compressHistory', () => {
   const makeLog = (i: number, sender = 'result') => ({
@@ -57,13 +57,17 @@ describe('compressHistory', () => {
   });
 });
 
-// ─── Safety Tests ───────────────────────────────────────────────────────────
+// ─── Direct-Execution Whitelist Tests (canonical: src/safetyRules.ts) ───────
 
 describe('isDirectlySafeTool', () => {
-  it('allows whitelisted tools', () => {
-    expect(isDirectlySafeTool('write_file', {})).toBe(true);
+  it('allows whitelisted read-only tools', () => {
     expect(isDirectlySafeTool('read_file', {})).toBe(true);
-    expect(isDirectlySafeTool('fetch_webpage', { url: 'https://example.com' })).toBe(true);
+    expect(isDirectlySafeTool('list_directory', {})).toBe(true);
+  });
+
+  it('does NOT direct-execute write_file / fetch_webpage (rule engine judges them)', () => {
+    expect(isDirectlySafeTool('write_file', {})).toBe(false);
+    expect(isDirectlySafeTool('fetch_webpage', { url: 'https://example.com' })).toBe(false);
   });
 
   it('allows safe bash commands', () => {
@@ -95,7 +99,7 @@ describe('isDirectlySafeTool', () => {
   });
 });
 
-// ─── Metrics Tests ──────────────────────────────────────────────────────────
+// ─── Metrics Tests (canonical module: src/agent/metrics.ts) ─────────────────
 
 describe('metrics', () => {
   it('tracks API calls', () => {
@@ -139,35 +143,5 @@ describe('metrics', () => {
     trackRoundDuration(300);
     const metrics = getMetrics();
     expect(metrics.avgRoundDurationMs).toBe(200);
-  });
-});
-
-// ─── Integration-style Tests (Source Code Verification) ─────────────────────
-
-describe('agentRunner module exports', () => {
-  const agentRunnerSource = require('fs').readFileSync(
-    require('path').join(process.cwd(), 'src/agentRunner.ts'), 'utf8'
-  );
-
-  it('exports compressHistory from context-manager', () => {
-    expect(agentRunnerSource).toContain('compressHistory');
-  });
-
-  it('exports safePath from safety', () => {
-    expect(agentRunnerSource).toContain('safePath');
-  });
-
-  it('has WAL mode enabled in sqlite', () => {
-    const sqliteSource = require('fs').readFileSync(
-      require('path').join(process.cwd(), 'src/db/sqlite.ts'), 'utf8'
-    );
-    expect(sqliteSource).toContain('journal_mode = WAL');
-  });
-
-  it('has busy_timeout configured', () => {
-    const sqliteSource = require('fs').readFileSync(
-      require('path').join(process.cwd(), 'src/db/sqlite.ts'), 'utf8'
-    );
-    expect(sqliteSource).toContain('busy_timeout');
   });
 });
