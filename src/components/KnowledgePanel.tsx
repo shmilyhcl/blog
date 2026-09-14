@@ -8,6 +8,7 @@ import {
   Plus, RefreshCw, Eye, Trash2, Tag, Link, BookMarked, Globe, FilePlus
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { confirmDialog, showToast } from './feedback';
 import remarkGfm from 'remark-gfm';
 import DocViewer from './DocViewer';
 import RagChatPanel from './RagChatPanel';
@@ -120,13 +121,20 @@ export default function KnowledgePanel() {
   };
 
   const handleDeleteDoc = async (id: string) => {
-    if (!confirm('确定删除此文档？')) return;
+    if (!(await confirmDialog({ title: '确定删除此文档？', message: '文档及其向量索引将被移除，此操作不可恢复。', confirmText: '删除', danger: true }))) return;
     try {
-      await fetch(`/api/knowledge/docs/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/knowledge/docs/${id}`, { method: 'DELETE' });
+      if (res.ok) {
+        showToast('已删除文档', 'success');
+      } else {
+        showToast(`删除失败（HTTP ${res.status}）`, 'error');
+      }
       if (selectedDoc?.id === id) setSelectedDoc(null);
       await fetchDocs();
       await fetchStats();
-    } catch (e) { console.error('Failed to delete doc', e); }
+    } catch (e: any) {
+      showToast(`删除失败：${e?.message || e}`, 'error');
+    }
   };
 
   const filteredDocs = docs.filter(d =>
@@ -280,7 +288,13 @@ export default function KnowledgePanel() {
                   <div className="text-center py-12">
                     <Library className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                     <p className="text-sm text-slate-500">暂无文档</p>
-                    <p className="text-xs text-slate-400 mt-1">点击「新建文档」或切换到「采集」添加内容</p>
+                    <p className="text-xs text-slate-400 mt-1 mb-3">手动创建，或切换到「采集」从网页/文件添加</p>
+                    <button
+                      onClick={() => setShowCreate(true)}
+                      className="px-3 py-1.5 text-xs font-medium bg-teal-600 text-white rounded-lg hover:bg-teal-700 cursor-pointer inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3 h-3" /> 新建文档
+                    </button>
                   </div>
                 ) : (
                   <div className="space-y-2 max-h-96 overflow-y-auto">

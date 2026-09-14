@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Play, ShieldAlert, CheckCircle, XCircle, Terminal, HelpCircle, Shield, Sliders, AlertTriangle, RefreshCw, Loader2, Info, ChevronDown } from 'lucide-react';
 import { AgentRun, AgentLog } from '../types';
 import WorkingDirInput from './WorkingDirInput';
+import { confirmDialog, showToast } from './feedback';
 
 interface Agent1PanelProps {
   onRefreshStatus: () => void;
@@ -75,6 +76,21 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
   const consoleEndRef = useRef<HTMLDivElement>(null);
   const logContainerRef = useRef<HTMLDivElement>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  // Log stream filtering + windowed rendering: long runs accumulate hundreds
+  // of entries; render only a tail window and let filters/search narrow it.
+  const [logSenderFilter, setLogSenderFilter] = useState<string>(''); // '' = all senders
+  const [logSearch, setLogSearch] = useState('');
+  const [logWindow, setLogWindow] = useState(120);
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase();
+    return logs.filter(l =>
+      (!logSenderFilter || l.sender === logSenderFilter) &&
+      (!q || l.message.toLowerCase().includes(q))
+    );
+  }, [logs, logSenderFilter, logSearch]);
+  const visibleLogs = filteredLogs.slice(-logWindow);
+  const hiddenLogCount = filteredLogs.length - visibleLogs.length;
 
   const safeJson = async (res: Response) => {
     if (!res.ok) return null;
@@ -190,6 +206,13 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
     return () => clearInterval(interval);
   }, [activeRun]);
 
+  // New run selected → reset the log filter and tail window
+  useEffect(() => {
+    setLogSenderFilter('');
+    setLogSearch('');
+    setLogWindow(120);
+  }, [activeRun?.id]);
+
   // Smart scroll: only auto-scroll if user is near bottom; otherwise show "scroll to bottom" button
   useEffect(() => {
     const container = logContainerRef.current;
@@ -261,9 +284,11 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
         setActiveRun(data);
         fetchLogs(data.id);
         onRefreshStatus();
+      } else {
+        showToast(`启动失败（HTTP ${res.status}），请检查服务器与配置`, 'error');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      showToast(`启动失败：${e?.message || e}`, 'error');
     } finally {
       setIsLaunching(false);
     }
@@ -346,7 +371,7 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
 
   const handleDeleteRun = async (runId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!window.confirm('Erase this execution run from history?')) return;
+    if (!(await confirmDialog({ title: '删除这条执行记录？', message: '该运行将从历史中移除，此操作不可恢复。', confirmText: '删除', danger: true }))) return;
     try {
       const res = await fetch(`/api/agent/runs/${runId}`, { method: 'DELETE' });
       if (res.ok) {
@@ -354,11 +379,14 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
           setActiveRun(null);
           setLogs([]);
         }
+        showToast('已删除执行记录', 'success');
         fetchHistoryAndActive();
         onRefreshStatus();
+      } else {
+        showToast(`删除失败（HTTP ${res.status}）`, 'error');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      showToast(`删除失败：${e?.message || e}`, 'error');
     }
   };
 
@@ -800,6 +828,42 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
             )}
           </div>
 
+          {/* Log filter bar */}
+          <div className="flex flex-wrap items-center gap-1.5 px-4 py-2 border-b border-slate-800">
+            {([
+              ['', '全部'],
+              ['agent_thought', '思考'],
+              ['claude', '操作'],
+              ['agent_auth', '安全'],
+              ['result', '结果'],
+              ['system', '系统'],
+            ] as Array<[string, string]>).map(([value, label]) => (
+              <button
+                key={value || 'all'}
+                onClick={() => setLogSenderFilter(value)}
+                className={`px-2 py-0.5 text-[10px] font-mono font-semibold rounded-md border transition-all cursor-pointer ${
+                  logSenderFilter === value
+                    ? 'bg-indigo-600 text-white border-indigo-500'
+                    : 'bg-slate-900 text-slate-500 border-slate-800 hover:text-slate-300 hover:border-slate-600'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+            <input
+              type="text"
+              value={logSearch}
+              onChange={(e) => setLogSearch(e.target.value)}
+              placeholder="搜索日志…"
+              className="flex-1 min-w-[120px] bg-slate-950 border border-slate-800 rounded-md px-2 py-0.5 text-[10px] font-mono text-slate-300 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500"
+            />
+            {(logSenderFilter || logSearch) && (
+              <span className="text-[10px] text-slate-500 font-mono whitespace-nowrap">
+                {filteredLogs.length}/{logs.length} 条
+              </span>
+            )}
+          </div>
+
           {/* Logs stream overflow container */}
           <div ref={logContainerRef} onScroll={handleLogScroll} className="p-4 flex-1 overflow-y-auto space-y-3 custom-scrollbar relative">
             {logs.length === 0 ? (
@@ -810,8 +874,21 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
                   <p className="text-[11px] text-slate-700 font-mono">输入目标或选择模板启动智能体</p>
                 </div>
               </div>
+            ) : filteredLogs.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-center p-6">
+                <p className="text-[11px] text-slate-500 font-mono">没有匹配当前过滤条件的日志</p>
+              </div>
             ) : (
-              logs.map((log) => {
+              <>
+                {hiddenLogCount > 0 && (
+                  <button
+                    onClick={() => setLogWindow(w => w + 300)}
+                    className="w-full py-1.5 text-[10px] font-mono text-indigo-400 bg-slate-900/60 border border-slate-800 rounded-md hover:border-indigo-500/50 hover:text-indigo-300 transition-all cursor-pointer"
+                  >
+                    ↑ 加载更早日志（还有 {hiddenLogCount} 条）
+                  </button>
+                )}
+              {visibleLogs.map((log) => {
                 const isThought = log.sender === 'agent_thought';
                 const isClaude = log.sender === 'claude';
                 const isAuth = log.sender === 'agent_auth';
@@ -923,7 +1000,8 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
                     )}
                   </div>
                 );
-              })
+              })}
+              </>
             )}
             <div ref={consoleEndRef} />
 

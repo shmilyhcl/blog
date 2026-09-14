@@ -525,12 +525,29 @@ export default function StoryWorkflow({ runId, runTitle }: { runId: string; runT
         })
       });
       const data = await res.json();
-      if (data.success) {
-        setNodes(p => p.map(n => n.id === node.id ? {
-          ...n, status: 'completed' as NodeStatus, localPath: data.outputPath, generatedContent: data.summary
-        } : n));
-      } else {
-        throw new Error(data.error || '导出失败');
+      if (!res.ok || !data.jobId) throw new Error(data.error || '导出任务创建失败');
+
+      // Poll the background job — chapter generation takes minutes per chapter
+      for (;;) {
+        await new Promise(r => setTimeout(r, 2000));
+        const jobRes = await fetch(`/api/story/export-novel/${data.jobId}`);
+        if (!jobRes.ok) throw new Error('导出任务查询失败');
+        const job = await jobRes.json();
+
+        const progressText = job.status === 'running'
+          ? `正在生成第 ${job.currentChapter ?? '…'} 章（已完成 ${job.generatedChapters.length}/${job.totalChapters || '?'}）`
+          : job.status === 'completed'
+            ? `已生成 ${job.generatedChapters.length}/${job.totalChapters} 章正文 + 大纲，保存在 ${job.outputPath}`
+            : `导出失败：${job.error || '未知错误'}`;
+        setNodes(p => p.map(n => n.id === node.id ? { ...n, generatedContent: progressText } : n));
+
+        if (job.status === 'completed') {
+          setNodes(p => p.map(n => n.id === node.id ? {
+            ...n, status: 'completed' as NodeStatus, localPath: job.outputPath, generatedContent: progressText
+          } : n));
+          return;
+        }
+        if (job.status === 'failed') throw new Error(job.error || '导出失败');
       }
     } catch (e: any) {
       setNodes(p => p.map(n => n.id === node.id ? { ...n, status: 'failed' as NodeStatus, error: e.message } : n));

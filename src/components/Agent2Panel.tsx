@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Play, FileText, CheckCircle, HelpCircle, Loader2, RefreshCw, XCircle, Terminal, Globe, Database, BookOpen, ChevronDown } from 'lucide-react';
 import { AgentRun, AgentLog, CollectedItem } from '../types';
 import WorkingDirInput from './WorkingDirInput';
+import { confirmDialog, showToast } from './feedback';
 
 interface Agent2PanelProps {
   onRefreshStatus: () => void;
@@ -234,7 +235,7 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
 
   const handleDeleteRun = async (runId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!window.confirm('Erase this execution run?')) return;
+    if (!(await confirmDialog({ title: '删除这条执行记录？', message: '该运行将从历史中移除，此操作不可恢复。', confirmText: '删除', danger: true }))) return;
     try {
       const res = await fetch(`/api/agent/runs/${runId}`, { method: 'DELETE' });
       if (res.ok) {
@@ -242,11 +243,14 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
           setActiveRun(null);
           setLogs([]);
         }
+        showToast('已删除执行记录', 'success');
         fetchHistoryAndActive();
         onRefreshStatus();
+      } else {
+        showToast(`删除失败（HTTP ${res.status}）`, 'error');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      showToast(`删除失败：${e?.message || e}`, 'error');
     }
   };
 

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { BookOpen, RefreshCw, XCircle, Plus, Trash2 } from 'lucide-react';
 import StoryWorkflow from './StoryWorkflow';
+import { confirmDialog, showToast } from './feedback';
 
 interface StoryRun {
   id: string;
@@ -44,8 +45,13 @@ export default function Agent3Panel() {
   };
 
   const handleDeleteRun = async (id: string) => {
-    if (!window.confirm('删除这个创作任务？')) return;
-    await fetch(`/api/story/runs/${id}`, { method: 'DELETE' });
+    if (!(await confirmDialog({ title: '删除这个创作任务？', message: '任务及其节点将从历史中移除，此操作不可恢复。', confirmText: '删除', danger: true }))) return;
+    const res = await fetch(`/api/story/runs/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      showToast('已删除创作任务', 'success');
+    } else {
+      showToast(`删除失败（HTTP ${res.status}）`, 'error');
+    }
     if (activeRun?.id === id) { setActiveRun(null); }
     fetchRuns();
   };

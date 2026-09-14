@@ -1,22 +1,55 @@
-import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import React, { lazy, Suspense, useState, useEffect } from 'react';
 import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library } from 'lucide-react';
-import Console from './components/Console';
-import Agent1Panel from './components/Agent1Panel';
-import Agent2Panel from './components/Agent2Panel';
-import Agent3Panel from './components/Agent3Panel';
-import ProjectsPanel from './components/ProjectsPanel';
-import TechTemplatesPanel from './components/TechTemplatesPanel';
-import KnowledgePanel from './components/KnowledgePanel';
+import { ToastHost, ConfirmHost } from './components/feedback';
+
+// Code splitting: each panel loads on first visit, then stays mounted
+// (hidden) to preserve its state across tab switches.
+const Console = lazy(() => import('./components/Console'));
+const Agent1Panel = lazy(() => import('./components/Agent1Panel'));
+const Agent2Panel = lazy(() => import('./components/Agent2Panel'));
+const Agent3Panel = lazy(() => import('./components/Agent3Panel'));
+const ProjectsPanel = lazy(() => import('./components/ProjectsPanel'));
+const TechTemplatesPanel = lazy(() => import('./components/TechTemplatesPanel'));
+const KnowledgePanel = lazy(() => import('./components/KnowledgePanel'));
+
+type TabKey = 'developer' | 'tasker' | 'story' | 'knowledge' | 'projects' | 'templates' | 'console';
+
+const TAB_KEYS: TabKey[] = ['developer', 'tasker', 'story', 'knowledge', 'projects', 'templates', 'console'];
+
+function tabFromHash(): TabKey | null {
+  const key = window.location.hash.replace(/^#/, '') as TabKey;
+  return TAB_KEYS.includes(key) ? key : null;
+}
+
+function PanelFallback() {
+  return (
+    <div className="h-64 flex items-center justify-center text-slate-400 text-xs font-mono animate-soft-pulse">
+      加载中…
+    </div>
+  );
+}
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'developer' | 'tasker' | 'story' | 'knowledge' | 'projects' | 'templates' | 'console'>('developer');
+  const [activeTab, setActiveTab] = useState<TabKey>(() => tabFromHash() ?? 'developer');
+  const [visitedTabs, setVisitedTabs] = useState<Set<TabKey>>(() => new Set([tabFromHash() ?? 'developer']));
   const [time, setTime] = useState(new Date());
+
+  // Mount a panel's chunk on first visit; keep it mounted afterwards.
+  // The active tab is mirrored to location.hash so refresh restores it.
+  const openTab = (tab: TabKey) => {
+    setActiveTab(tab);
+    setVisitedTabs(prev => (prev.has(tab) ? prev : new Set(prev).add(tab)));
+    if (tabFromHash() !== tab) {
+      window.history.replaceState(null, '', `#${tab}`);
+    }
+  };
 
   // Server health state
   const [status, setStatus] = useState({
     dbConnected: true,
     activeRuns: 0,
+    awaitingClaudeDev: 0,
+    awaitingTasker: 0,
     totalHistoryCount: 0,
     activeSchedulesCount: 0,
     totalCollectedArticles: 0
@@ -73,10 +106,10 @@ export default function App() {
           </div>
 
           {/* Tab Navigation */}
-          <div className="flex items-center gap-1 p-1 bg-slate-100/60 rounded-xl">
+          <div className="flex items-center gap-1 p-1 bg-slate-100/60 rounded-xl overflow-x-auto max-w-full">
             <button
-              onClick={() => setActiveTab('developer')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+              onClick={() => openTab('developer')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'developer'
                   ? 'text-white bg-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
@@ -85,12 +118,15 @@ export default function App() {
               <div className="flex items-center gap-1.5">
                 <Terminal className="w-3.5 h-3.5" />
                 <span>开发者助手</span>
+                {status.awaitingClaudeDev > 0 && (
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse ml-0.5" title={`${status.awaitingClaudeDev} 个运行等待审批`} />
+                )}
               </div>
             </button>
 
             <button
-              onClick={() => setActiveTab('tasker')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+              onClick={() => openTab('tasker')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'tasker'
                   ? 'text-white bg-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
@@ -99,12 +135,15 @@ export default function App() {
               <div className="flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5" />
                 <span>数据抓取</span>
+                {status.awaitingTasker > 0 && (
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse ml-0.5" title={`${status.awaitingTasker} 个运行等待审批`} />
+                )}
               </div>
             </button>
 
             <button
-              onClick={() => setActiveTab('story')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+              onClick={() => openTab('story')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'story'
                   ? 'text-white bg-rose-600 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
@@ -117,8 +156,8 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => setActiveTab('knowledge')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+              onClick={() => openTab('knowledge')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'knowledge'
                   ? 'text-white bg-teal-600 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
@@ -131,8 +170,8 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => setActiveTab('projects')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+              onClick={() => openTab('projects')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'projects'
                   ? 'text-white bg-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
@@ -145,8 +184,8 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => setActiveTab('templates')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+              onClick={() => openTab('templates')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'templates'
                   ? 'text-white bg-purple-600 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
@@ -159,8 +198,8 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => setActiveTab('console')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+              onClick={() => openTab('console')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'console'
                   ? 'text-white bg-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
@@ -202,42 +241,66 @@ export default function App() {
 
       {/* Primary Dashboard workspace container */}
       <main className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-4 space-y-4 flex-1">
-        {/* Dynamic Route View Transitions */}
+        {/* All panels stay mounted (hidden via CSS) so switching tabs
+            preserves each panel's local state — active run, form inputs,
+            selected docs, canvas edits. Lazy chunks load on first visit. */}
         <div>
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={activeTab}
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.15 }}
-            >
-              {activeTab === 'developer' && (
+          {visitedTabs.has('developer') && (
+            <div className={activeTab === 'developer' ? '' : 'hidden'}>
+              <Suspense fallback={<PanelFallback />}>
                 <Agent1Panel onRefreshStatus={fetchStatus} />
-              )}
-              {activeTab === 'tasker' && (
+              </Suspense>
+            </div>
+          )}
+          {visitedTabs.has('tasker') && (
+            <div className={activeTab === 'tasker' ? '' : 'hidden'}>
+              <Suspense fallback={<PanelFallback />}>
                 <Agent2Panel onRefreshStatus={fetchStatus} />
-              )}
-              {activeTab === 'story' && (
+              </Suspense>
+            </div>
+          )}
+          {visitedTabs.has('story') && (
+            <div className={activeTab === 'story' ? '' : 'hidden'}>
+              <Suspense fallback={<PanelFallback />}>
                 <Agent3Panel />
-              )}
-              {activeTab === 'knowledge' && (
+              </Suspense>
+            </div>
+          )}
+          {visitedTabs.has('knowledge') && (
+            <div className={activeTab === 'knowledge' ? '' : 'hidden'}>
+              <Suspense fallback={<PanelFallback />}>
                 <KnowledgePanel />
-              )}
-              {activeTab === 'projects' && (
+              </Suspense>
+            </div>
+          )}
+          {visitedTabs.has('projects') && (
+            <div className={activeTab === 'projects' ? '' : 'hidden'}>
+              <Suspense fallback={<PanelFallback />}>
                 <ProjectsPanel onRefreshStatus={fetchStatus} />
-              )}
-              {activeTab === 'templates' && (
+              </Suspense>
+            </div>
+          )}
+          {visitedTabs.has('templates') && (
+            <div className={activeTab === 'templates' ? '' : 'hidden'}>
+              <Suspense fallback={<PanelFallback />}>
                 <TechTemplatesPanel />
-              )}
-              {activeTab === 'console' && (
+              </Suspense>
+            </div>
+          )}
+          {visitedTabs.has('console') && (
+            <div className={activeTab === 'console' ? '' : 'hidden'}>
+              <Suspense fallback={<PanelFallback />}>
                 <Console status={status} onRefreshStatus={fetchStatus} />
-              )}
-            </motion.div>
-          </AnimatePresence>
+              </Suspense>
+            </div>
+          )}
         </div>
 
       </main>
+
+      {/* Global feedback layer */}
+      <ToastHost />
+      <ConfirmHost />
 
       {/* Subtle bottom footer */}
       <footer className="bg-white/60 backdrop-blur border-t border-slate-200 py-2 text-[10px] text-slate-400 font-mono">
