@@ -1,6 +1,6 @@
 {
   "name": "Dual Agent Orchestrator",
-  "description": "A full-stack React system featuring two collaborative AI agents: a Claude Code mock development agent with safety policy evaluation, and a task automation agent with web collection, MCP tools integration, and SQLite persistence.",
+  "description": "A full-stack React + Express system: a dual-agent development pipeline (online research, design docs, task decomposition with parallel coding, TDD, acceptance) with safety-fenced MCP tools (web search, file read/write/list, shell), a novel-writing visual workflow with background export jobs, and a RAG knowledge base with batched, deduplicated embeddings. Multi-provider LLM support with deterministic safety rules and optional token auth.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
