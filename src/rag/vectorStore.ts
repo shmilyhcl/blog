@@ -57,7 +57,6 @@ export function getVectorDimension(): number {
       'text-embedding-3-large': 3072,
       'text-embedding-ada-002': 1536,
       'text-embedding-v3': 1024,
-      'deepseek-embedding': 1024,
     };
     if (dimMap[config.model]) return dimMap[config.model];
   } catch {}

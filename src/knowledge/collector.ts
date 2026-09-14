@@ -7,7 +7,7 @@ import { watch, type FSWatcher } from 'chokidar';
 import TurndownService from 'turndown';
 import { db, createKnowledgeDoc, getKnowledgeDocByPath, updateKnowledgeDoc, getSetting } from '../db/sqlite';
 import { chunkDocument } from '../rag/chunker';
-import { getEmbedding } from '../rag/embedding';
+import { getEmbeddingsBatch } from '../rag/embedding';
 import { storeChunk } from '../rag/vectorStore';
 
 const KNOWLEDGE_DIR = path.resolve(process.cwd(), 'assets');
@@ -176,14 +176,16 @@ export async function ingestDocument(docId: string): Promise<{ chunks: number; e
     try { db.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(docId); } catch {}
     try { db.prepare('DELETE FROM vec_chunks WHERE doc_id = ?').run(docId); } catch {}
 
-    // Chunk the document
+    // Chunk the document, then embed all chunks in batched requests
+    // (deduplicated via the embedding cache inside getEmbeddingsBatch)
     const chunks = chunkDocument(doc.content, { chunkSize: 500, overlap: 50 });
+    const embeddings = await getEmbeddingsBatch(chunks.map(c => c.content));
 
-    // Embed and store each chunk
+    // Store each chunk with its embedding
     let embeddedCount = 0;
-    for (const chunk of chunks) {
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
       try {
-        const embedding = await getEmbedding(chunk.content);
         const chunkId = `chunk_${docId}_${chunk.chunkIndex}`;
         const metadata = {
           docTitle: doc.title,
@@ -203,18 +205,18 @@ export async function ingestDocument(docId: string): Promise<{ chunks: number; e
         try {
           storeChunk(
             { id: chunkId, docId, chunkIndex: chunk.chunkIndex, content: chunk.content, metadata, createdAt: new Date().toISOString() },
-            embedding
+            embeddings[i]
           );
         } catch (vecErr: any) {
           // Fallback: store as JSON
           db.prepare('INSERT OR REPLACE INTO vec_embeddings (chunk_id, doc_id, embedding) VALUES (?, ?, ?)').run(
-            chunkId, docId, JSON.stringify(embedding)
+            chunkId, docId, JSON.stringify(embeddings[i])
           );
         }
 
         embeddedCount++;
       } catch (err: any) {
-        console.warn(`[collector] Failed to embed chunk ${chunk.chunkIndex}:`, err.message);
+        console.warn(`[collector] Failed to store chunk ${chunk.chunkIndex}:`, err.message);
       }
     }
 
