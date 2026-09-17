@@ -24,6 +24,7 @@ export interface AgentRun {
   maxBudgetUsd?: number; // hard dollar limit for a claude run (--max-budget-usd)
   techTemplate?: string; // selected tech stack template ID
   planDoc?: string; // path to architecture design document (for large projects)
+  existingProject?: boolean; // incremental mode: analyze existing code before designing
   // Tool permissions saved after first pre-auth review, reused on resume to avoid changing permissions
   allowedTools?: string; // JSON string of allowed tool names
   disallowedTools?: string; // JSON string of disallowed tool names

@@ -267,6 +267,16 @@ export function initDb() {
   } catch (error) {
     // Already exists or ignore
   }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN techTemplate TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN existingProject INTEGER');
+  } catch (error) {
+    // Already exists or ignore
+  }
 
   // Seed default data
   const schedulesCount = db.prepare('SELECT COUNT(*) as count FROM cron_schedules').get() as { count: number };
@@ -331,8 +341,8 @@ export function getRun(id: string): AgentRun | undefined {
 export function createRun(run: AgentRun) {
   const localDb = initDb();
   const stmt = localDb.prepare(`
-    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, allowedTools, disallowedTools)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     run.id,
@@ -349,7 +359,12 @@ export function createRun(run: AgentRun) {
     run.workingDir ?? null,
     run.agentMode ?? 'simulated',
     run.claudeSessionId ?? null,
-    run.maxBudgetUsd ?? null
+    run.maxBudgetUsd ?? null,
+    run.planDoc ?? null,
+    run.techTemplate ?? null,
+    run.existingProject ? 1 : null,
+    run.allowedTools ?? null,
+    run.disallowedTools ?? null
   );
 }
 
@@ -362,13 +377,16 @@ export function updateRun(run: Partial<AgentRun> & { id: string }) {
   const merged = { ...current, ...run, updatedAt: new Date().toISOString() };
   const stmt = localDb.prepare(`
     UPDATE runs
-    SET status = ?, currentTokens = ?, currentChats = ?, createdAt = ?, updatedAt = ?, claudeSessionId = ?, maxBudgetUsd = ?, workingDir = ?, allowedTools = ?, disallowedTools = ?
+    SET status = ?, currentTokens = ?, currentChats = ?, maxTime = ?, maxTokens = ?, maxChats = ?, createdAt = ?, updatedAt = ?, claudeSessionId = ?, maxBudgetUsd = ?, workingDir = ?, allowedTools = ?, disallowedTools = ?, planDoc = ?, techTemplate = ?, existingProject = ?
     WHERE id = ?
   `);
   stmt.run(
     merged.status ?? 'failed',
     merged.currentTokens ?? 0,
     merged.currentChats ?? 0,
+    merged.maxTime ?? 120,
+    merged.maxTokens ?? 20000,
+    merged.maxChats ?? 10,
     merged.createdAt ?? new Date().toISOString(),
     merged.updatedAt ?? new Date().toISOString(),
     merged.claudeSessionId ?? null,
@@ -376,6 +394,9 @@ export function updateRun(run: Partial<AgentRun> & { id: string }) {
     merged.workingDir ?? null,
     merged.allowedTools ?? null,
     merged.disallowedTools ?? null,
+    merged.planDoc ?? null,
+    merged.techTemplate ?? null,
+    merged.existingProject ? 1 : null,
     merged.id
   );
 }

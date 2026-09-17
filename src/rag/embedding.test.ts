@@ -1,10 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { getEmbedding, getEmbeddingsBatch, getEmbeddingConfig, getAvailableEmbeddingModels } from '../rag/embedding';
-import * as sqlite from '../db/sqlite';
 
-// Mock the sqlite module to avoid real DB calls. db is left undefined, which
-// disables the embedding cache (batch tests then observe raw HTTP behavior).
-const { mockGetSetting, mockSettings } = vi.hoisted(() => {
+// Mock the sqlite module to avoid real DB calls. The embedding cache is a
+// plain Map so dedup behavior is observable without a database.
+const { mockGetSetting, mockSettings, cacheStore } = vi.hoisted(() => {
   const settings: Record<string, string> = {
     embeddingProvider: 'openai-api',
     embeddingModel: 'text-embedding-3-small',
@@ -14,12 +13,15 @@ const { mockGetSetting, mockSettings } = vi.hoisted(() => {
   return {
     mockSettings: settings,
     mockGetSetting: vi.fn((key: string, defaultValue?: string) => settings[key] ?? defaultValue),
+    cacheStore: new Map<string, number[]>(),
   };
 });
 
 vi.mock('../db/sqlite', () => ({
-  db: undefined, // disables the embedding cache in tests
+  db: undefined,
   getSetting: (...args: unknown[]) => mockGetSetting(...(args as [string, string?])),
+  getCachedEmbedding: (textHash: string) => cacheStore.get(textHash) ?? null,
+  setCachedEmbedding: (textHash: string, embedding: number[]) => { cacheStore.set(textHash, embedding); },
 }));
 
 describe('getEmbeddingConfig', () => {
@@ -100,6 +102,7 @@ describe('getEmbedding', () => {
 
 describe('getEmbeddingsBatch', () => {
   beforeEach(() => {
+    cacheStore.clear();
     vi.stubGlobal('fetch', vi.fn());
   });
 
@@ -126,18 +129,50 @@ describe('getEmbeddingsBatch', () => {
     expect(body.input).toEqual(['first text', 'second text']);
   });
 
-  it('returns a zero vector for a chunk the API left empty', async () => {
+  it('throws when a chunk cannot be embedded — no zero-vector fabrication', async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: [{ index: 0, embedding: [7, 8, 9] }], // slot 1 missing
+        }),
+      } as Response)
+      .mockRejectedValueOnce(new Error('per-text retry failed'));
+
+    await expect(getEmbeddingsBatch(['good', 'bad'])).rejects.toThrow(/Embedding failed for 1\/2 texts/);
+  });
+
+  it('falls back to per-text requests when the batch request fails', async () => {
+    vi.mocked(fetch)
+      .mockRejectedValueOnce(new Error('batch endpoint down'))
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data: [{ embedding: [1, 1] }] }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data: [{ embedding: [2, 2] }] }),
+      } as Response);
+
+    const results = await getEmbeddingsBatch(['a', 'b']);
+    expect(results).toEqual([[1, 1], [2, 2]]);
+  });
+
+  it('serves repeated texts from the cache without hitting the API again', async () => {
+    cacheStore.clear();
     vi.mocked(fetch).mockResolvedValueOnce({
       ok: true,
-      json: async () => ({
-        data: [{ index: 0, embedding: [7, 8, 9] }], // slot 1 missing
-      }),
+      json: async () => ({ data: [{ embedding: [9, 9, 9] }] }),
     } as Response);
 
-    const results = await getEmbeddingsBatch(['good', 'bad']);
-    expect(results[0]).toEqual([7, 8, 9]);
-    expect(results[1]).toHaveLength(1536);
-    expect(results[1].every(v => v === 0)).toBe(true);
+    const first = await getEmbeddingsBatch(['repeat me']);
+    expect(first).toEqual([[9, 9, 9]]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // Second call with identical text is served entirely from cache
+    const second = await getEmbeddingsBatch(['repeat me']);
+    expect(second).toEqual([[9, 9, 9]]);
+    expect(fetch).toHaveBeenCalledTimes(1); // unchanged
   });
 
   it('sends multiple batched requests when over the batch size cap', async () => {

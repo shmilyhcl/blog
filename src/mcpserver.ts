@@ -945,17 +945,24 @@ export async function executeMcpCall(toolName: string, args: any, workingDir?: s
         // Execute the real command
         console.log(`[MCP] execute_bash_command: "${cmd}" (cwd: ${cwdDisplay})`);
 
-        const execResult = await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve) => {
+        const execResult = await new Promise<{ stdout: string; stderr: string; code: number | null; signal?: string | null }>((resolve) => {
           exec(cmd, {
             cwd: workingDir || process.cwd(),
             timeout: 30000,
+            killSignal: 'SIGTERM',
             maxBuffer: 1024 * 1024, // 1MB buffer
             env: { ...process.env, FORCE_COLOR: '0' }
           }, (error, stdout, stderr) => {
+            // exec semantics: success → error is null; non-zero exit → error.code
+            // holds the exit code; timeout/kill → error.code is null but
+            // error.signal is set. All three must be distinguished — a
+            // signal-killed process must never be reported as `code: 0`.
+            const rawCode = (error as any)?.code;
             resolve({
               stdout: stdout || '',
               stderr: stderr || '',
-              code: error?.code != null ? 1 : 0
+              code: error == null ? 0 : (typeof rawCode === 'number' ? rawCode : null),
+              signal: (error as any)?.signal ?? null
             });
           });
         });
@@ -966,9 +973,16 @@ export async function executeMcpCall(toolName: string, args: any, workingDir?: s
 
         if (stdout) outputParts.push(`stdout:\n${stdout.slice(0, 8000)}`);
         if (stderr) outputParts.push(`stderr:\n${stderr.slice(0, 2000)}`);
-        if (outputParts.length === 0) outputParts.push('(no output)');
+        if (execResult.signal) outputParts.push(`signal: ${execResult.signal} (command was terminated — e.g. timeout)`);
 
-        resultStr = outputParts.join('\n') + `\ncode: ${execResult.code}`;
+        const failed = execResult.code !== 0 || !!execResult.signal;
+        if (failed) {
+          outputParts.push(`code: ${execResult.code ?? 'killed'} — command FAILED`);
+        } else if (outputParts.length === 0) {
+          outputParts.push('(no output)');
+        }
+
+        resultStr = outputParts.join('\n') + (failed ? '' : `\ncode: 0`);
         tokens += resultStr.length / 4;
         break;
       }

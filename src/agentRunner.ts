@@ -260,10 +260,7 @@ ${webInsights ? `\n通用网页搜索结果（参考资料，可提取功能思�
       });
 
       // Store research insights for later injection into Claude prompt
-      let parsedResult: any = {};
-      try {
-        parsedResult = typeof analysisResult === 'string' ? JSON.parse(analysisResult) : analysisResult;
-      } catch { /* keep empty object */ }
+      const parsedResult = extractJsonFromLlm(analysisResult, {}, 'conductOnlineResearch') || {};
 
       const researchInsights = {
         features: parsedResult?.commonFeatures || [],
@@ -274,8 +271,8 @@ ${webInsights ? `\n通用网页搜索结果（参考资料，可提取功能思�
       setSetting(`research_${runId}`, JSON.stringify(researchInsights));
 
       // Add supplementary projects (with verification)
-      if (Array.isArray((analysisResult as any)?.additionalProjects)) {
-        for (const p of (analysisResult as any).additionalProjects) {
+      if (Array.isArray(parsedResult?.additionalProjects)) {
+        for (const p of parsedResult.additionalProjects) {
           if (!p.name || !p.url) continue;
           // Verify project actually exists on GitHub
           try {
@@ -301,7 +298,7 @@ ${webInsights ? `\n通用网页搜索结果（参考资料，可提取功能思�
               allProjects.push(p as ResearchProject);
           }
         }
-          logHere(runId, 'agent_thought', `📚 LLM 补充了 ${((analysisResult as any).additionalProjects as any[]).length} 个项目（经 GitHub API 验证）`);
+          logHere(runId, 'agent_thought', `📚 LLM 补充了 ${(parsedResult.additionalProjects as any[]).length} 个项目（经 GitHub API 验证）`);
       }
     } catch (e: any) {
       logHere(runId, 'agent_thought', `⚠️ LLM 分析失败：${e?.message?.slice(0, 150) || e}`);
@@ -656,7 +653,7 @@ function checkLimits(run: AgentRun): LimitsResult {
       updateRun({ id: run.id, maxChats: newMax });
       return { shouldStop: false }; // 不终止，继续执行
     }
-    return { shouldStop: true, status: 'completed', reason: `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).` };
+    return { shouldStop: true, status: 'failed', reason: `Failed: Reached MAX chat execution limit (${run.maxChats} iterations) — goal not confirmed within limits.` };
   }
   if (run.currentTokens >= run.maxTokens) {
     return { shouldStop: true, status: 'failed', reason: `Terminated: Exceeded MAX token consumption cap (${run.maxTokens} tokens).` };
@@ -706,7 +703,8 @@ const _subtaskTimeoutTimer = setInterval(() => {
             logHere(runId, 'agent_thought', `⏰ [独立监控] 子任务超时: 「${task.title}」运行 ${Math.round(taskElapsed)}s，标记为失败`);
 
           // If in claude-real mode, kill the associated process
-          const child = activeClaudeChildren.get(runId);
+          // (task-scoped key first — parallel sub-agents register per-task)
+          const child = activeClaudeChildren.get(`multi-${runId}-${task.id}`) || activeClaudeChildren.get(runId);
           if (child && !child.killed) {
             child.kill('SIGTERM');
               logHere(runId, 'system', `🔪 [独立监控] 已终止 Claude 子进程 (run=${runId})`);
@@ -734,7 +732,7 @@ export async function runDeveloperAgentStep(runId: string): Promise<void> {
     return;
   }
   if (run.currentChats >= run.maxChats) {
-    concludeRun(runId, 'completed', `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).`);
+    concludeRun(runId, 'failed', `Failed: Reached MAX chat execution limit (${run.maxChats} iterations) — goal not confirmed within limits.`);
     return;
   }
   if (run.currentTokens >= run.maxTokens) {
@@ -1038,7 +1036,7 @@ export async function runTaskAgentStep(runId: string): Promise<void> {
     return;
   }
   if (run.currentChats >= run.maxChats) {
-    concludeRun(runId, 'completed', `Completed: Reached MAX task steps limit (${run.maxChats}).`);
+    concludeRun(runId, 'failed', `Failed: Reached MAX task steps limit (${run.maxChats}) — goal not confirmed within limits.`);
     return;
   }
 
@@ -1283,12 +1281,13 @@ export async function resumeDeveloperAgentAfterApproval(runId: string, isApprove
   const run = getRun(runId);
   if (!run || run.status !== 'awaiting_approval') return;
 
+  const nextStep = run.agentType === 'task-automation' ? runTaskAgentStep : runDeveloperAgentStep;
   const logs = getLogs(runId);
   const blockedLog = logs.reverse().find(l => l.requiresApproval && !l.isApproved);
   if (!blockedLog) {
     // If no block found, just set back to running
     updateRun({ id: runId, status: 'running' });
-    setTimeout(() => runDeveloperAgentStep(runId), 1000);
+    setTimeout(() => nextStep(runId), 1000);
     return;
   }
 
@@ -1343,7 +1342,7 @@ export async function resumeDeveloperAgentAfterApproval(runId: string, isApprove
         currentTokens: run.currentTokens + exec.tokensConsumed
       });
 
-      setTimeout(() => runDeveloperAgentStep(runId), 2000);
+      setTimeout(() => nextStep(runId), 2000);
 
     } catch (err: any) {
       createLog({
@@ -1357,7 +1356,7 @@ export async function resumeDeveloperAgentAfterApproval(runId: string, isApprove
         timestamp: new Date().toISOString()
       });
       updateRun({ id: runId, status: 'running' });
-      setTimeout(() => runDeveloperAgentStep(runId), 1500);
+      setTimeout(() => nextStep(runId), 1500);
     }
   } else {
     // Rejected by user
@@ -1388,7 +1387,7 @@ export async function resumeDeveloperAgentAfterApproval(runId: string, isApprove
     });
 
     updateRun({ id: runId, status: 'running' });
-    setTimeout(() => runDeveloperAgentStep(runId), 2000);
+    setTimeout(() => nextStep(runId), 2000);
   }
 }
 
@@ -1436,6 +1435,9 @@ async function sendFeishuNotification(runId: string, status: string, targetGoal:
 
 function concludeRun(runId: string, status: 'completed' | 'failed', terminalMessage: string) {
   const run = getRun(runId);
+  // Terminal-state guard: a run may only settle once — a later spurious
+  // conclude('completed') must not overwrite an earlier 'failed' (or vice versa).
+  if (run && (run.status === 'completed' || run.status === 'failed')) return;
   trackRunOutcome(status === 'completed');
   updateRun({ id: runId, status });
   createLog({
@@ -1630,7 +1632,24 @@ async function runTypeScriptCheck(runId: string, workingDir?: string): Promise<'
 
 // Holds active claude child processes so they can be killed on timeout / cancel.
 // Kept for backward compatibility and multi-agent mode.
-const activeClaudeChildren = new Map<string, ChildProcessWithoutNullStreams>();
+export const activeClaudeChildren = new Map<string, ChildProcessWithoutNullStreams>();
+
+/**
+ * Kill every live Claude child process belonging to a run — the main process
+ * (key === runId) and any parallel per-task sub-agents
+ * (key === `multi-${runId}-${taskId}`). Returns how many were killed.
+ */
+export function killChildrenForRun(runId: string): number {
+  let killed = 0;
+  const taskPrefix = `multi-${runId}-`;
+  for (const [key, child] of activeClaudeChildren) {
+    if ((key === runId || key.startsWith(taskPrefix)) && !child.killed) {
+      child.kill('SIGTERM');
+      killed++;
+    }
+  }
+  return killed;
+}
 
 // ─── Persistent Connection Pool ──────────────────────────────────────────────
 // Each run gets a long-lived Claude process that stays alive across rounds.
@@ -1709,6 +1728,7 @@ async function verifySubTaskCompletion(runId: string, workingDir: string | undef
   }
 
   // Step 2: Run tests if they exist
+  let ranTests = false;
   try {
     const { execSync } = await import('child_process');
     const hasTests = execSync('find . -name "*.test.*" -o -name "*.spec.*" | head -1', {
@@ -1716,11 +1736,23 @@ async function verifySubTaskCompletion(runId: string, workingDir: string | undef
     }).trim();
 
     if (hasTests) {
+      ranTests = true;
       logHere(runId, 'system', `🧪 检测到测试文件，运行 npm test...`);
-      const testOutput = execSync('npm test 2>&1 || true', {
-        cwd: workingDir, encoding: 'utf8', timeout: 120_000,
-        env: { ...process.env, FORCE_COLOR: '0', CI: '1' }
-      });
+      let testOutput = '';
+      try {
+        testOutput = execSync('npm test 2>&1', {
+          cwd: workingDir, encoding: 'utf8', timeout: 120_000,
+          env: { ...process.env, FORCE_COLOR: '0', CI: '1' }
+        });
+      } catch (e: any) {
+        // Non-zero npm test exit means tests failed — the output is in stdout/stderr
+        testOutput = String(e.stdout || '') + String(e.stderr || '');
+        const summary = testOutput.split('\n').filter(l =>
+          l.includes('FAIL') || l.includes('Error') || l.includes('✕')
+        ).slice(0, 10).join('\n');
+        logHere(runId, 'system', `❌ 子任务验证失败: npm test 退出码非零\n${(summary || testOutput).slice(0, 1000)}`);
+        return false;
+      }
 
       // Check for test failures
       const failed = testOutput.includes('FAIL') || testOutput.includes('failed') ||
@@ -1740,6 +1772,9 @@ async function verifySubTaskCompletion(runId: string, workingDir: string | undef
     logHere(runId, 'system', `⚠️ 测试验证异常（忽略，继续执行）: ${e?.message?.slice(0, 100) || e}`);
   }
 
+  if (!ranTests) {
+    logHere(runId, 'system', `⚠️ 子任务「${task.title}」无可运行验证（未检测到测试文件），按未验证处理（不视为验证通过）`);
+  }
   return true;
 }
 
@@ -1938,7 +1973,7 @@ interface CodeReviewResult {
  * Review code quality after a sub-task is completed.
  * Uses LLM to analyze the code structure, patterns, error handling, etc.
  */
-async function reviewCodeQuality(runId: string, workingDir: string | undefined, task: SubTask): Promise<CodeReviewResult> {
+export async function reviewCodeQuality(runId: string, workingDir: string | undefined, task: SubTask): Promise<CodeReviewResult> {
   if (!workingDir) return { passed: true, summary: '无工作目录，跳过审查', issues: '', score: 5 };
 
   const issues: string[] = [];
@@ -2034,7 +2069,12 @@ ${fileContents.slice(0, 6000)}
       }
     });
 
-    const llmIssues = (reviewResult as any)?.issues || '';
+    const reviewParsed = extractJsonFromLlm(reviewResult, {}, 'reviewCodeQuality');
+    if (!reviewParsed || Array.isArray(reviewParsed) || typeof reviewParsed.summary !== 'string' ||
+        !reviewParsed.summary.trim() || (reviewParsed.issues !== undefined && typeof reviewParsed.issues !== 'string')) {
+      return { passed: false, summary: '代码审查返回格式无效', issues: '❌ 未获得有效代码审查结果，需要重新审查', score: 0 };
+    }
+    const llmIssues = reviewParsed.issues || '';
     if (llmIssues) {
       issues.push(llmIssues.slice(0, 300));
       score -= 1;
@@ -2045,14 +2085,14 @@ ${fileContents.slice(0, 6000)}
 
     return {
       passed,
-      summary: (reviewResult as any)?.summary || `审查完成，评分 ${score}/10`,
+      summary: reviewParsed?.summary || `审查完成，评分 ${score}/10`,
       issues: issues.join('\n'),
       score
     };
 
   } catch (e: any) {
     logHere(runId, 'system', `⚠️ 代码审查异常：${e?.message?.slice(0, 100) || e}`);
-    return { passed: true, summary: '审查失败，默认通过', issues: '', score: 5 };
+    return { passed: false, summary: '代码审查失败', issues: '❌ 代码审查发生异常，需要重新审查', score: 0 };
   }
 }
 
@@ -2108,15 +2148,16 @@ ${designContent.slice(0, 10000)}
       }
     });
 
-    return {
-      passed: !!(reviewResult as any)?.passed,
-      summary: (reviewResult as any)?.summary || '设计评审完成',
-      issues: (reviewResult as any)?.issues || ''
-    };
+    const parsed = extractJsonFromLlm(reviewResult, {}, 'reviewDesignQuality');
+    if (!parsed || typeof parsed.passed !== 'boolean' || typeof parsed.summary !== 'string' ||
+        (parsed.issues !== undefined && typeof parsed.issues !== 'string')) {
+      return { passed: false, summary: '设计评审返回格式无效', issues: '未获得有效设计评审结果，需要重新评审' };
+    }
+    return { passed: parsed.passed, summary: parsed.summary, issues: parsed.issues || '' };
 
   } catch (e: any) {
     logHere(runId, 'system', `⚠️ 设计评审异常：${e?.message?.slice(0, 100) || e}`);
-    return { passed: true, summary: '评审失败，默认通过', issues: '' };
+    return { passed: false, summary: '设计评审失败', issues: '评审发生异常，需要重新评审' };
   }
 }
 
@@ -2185,11 +2226,10 @@ export function recoverAfterRestart(): void {
   console.log(`[recoverAfterRestart] Found ${staleRuns.length} runs with status='running', cleaning up`);
 
   for (const run of staleRuns) {
-    // 1. Kill any lingering child process
-    const child = activeClaudeChildren.get(run.id);
-    if (child && !child.killed) {
-      child.kill('SIGTERM');
-      console.log(`[recoverAfterRestart] Killed stale child process for run ${run.id}`);
+    // 1. Kill any lingering child processes (main + per-task parallel agents)
+    const killedCount = killChildrenForRun(run.id);
+    if (killedCount > 0) {
+      console.log(`[recoverAfterRestart] Killed ${killedCount} stale child process(es) for run ${run.id}`);
     }
 
     // 2. Destroy pooled connection if exists
@@ -3089,7 +3129,8 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
       return;
     }
 
-    activeClaudeChildren.set(runId, child);
+    // Key by poolKey (not runId) so parallel sub-agents each own their process
+    activeClaudeChildren.set(poolKey, child);
 
     // Per-round timeout: kill child if it runs longer than expected
     // Default: maxTime / maxChats * 1.5, minimum 120s, maximum 600s
@@ -3278,7 +3319,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
 
     child.on('exit', async (code) => {
       clearTimeout(timeoutId);
-      activeClaudeChildren.delete(runId);
+      activeClaudeChildren.delete(poolKey);
       rl.close();
       // Wait until any pending in-flight reviews settle
       while (draining || pendingEvents.length > 0) {
@@ -3323,13 +3364,12 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
   // Limits gate
   const elapsed = (Date.now() - new Date(run.createdAt).getTime()) / 1000;
   if (elapsed >= run.maxTime) {
-    const child = activeClaudeChildren.get(runId);
-    if (child) child.kill('SIGTERM');
+    killChildrenForRun(runId);
     concludeRun(runId, 'failed', `MAX execution time limit of ${run.maxTime}s exceeded.`);
     return;
   }
   if (run.currentChats >= run.maxChats) {
-    concludeRun(runId, 'completed', `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).`);
+    concludeRun(runId, 'failed', `Failed: Reached MAX chat execution limit (${run.maxChats} iterations) — goal not confirmed within limits.`);
     return;
   }
   if (run.currentTokens >= run.maxTokens) {
@@ -3982,7 +4022,12 @@ ${topProjects.map((p: any) => `### ${p.name}
           // Check if all tasks are done
           const allDone = getSubTasks(runId).every(t => t.status === 'completed' || t.status === 'failed');
           if (allDone) {
-            concludeRun(runId, 'completed', `多 Agent 协作完成全部子任务`);
+            const failedCount = getSubTasks(runId).filter(t => t.status === 'failed').length;
+            if (failedCount > 0) {
+              concludeRun(runId, 'failed', `多 Agent 协作结束，但 ${failedCount} 个子任务失败，目标未完整达成。`);
+            } else {
+              concludeRun(runId, 'completed', `多 Agent 协作完成全部子任务`);
+            }
             return;
           }
         }
@@ -4078,14 +4123,9 @@ ${topProjects.map((p: any) => `### ${p.name}
           logHere(runId, 'agent_thought', `🔍 代码审查通过：${reviewResult.summary || '代码质量良好'}`);
         setSetting(`code_review_${runId}`, '');
 
-        // Find next pending sub-task
-        const nextTask = allTasks.find(t =>
-          t.status === 'pending' &&
-          (!t.dependsOn || t.dependsOn.split(',').every(depId => {
-            const depTask = allTasks.find(tt => tt.id === depId.trim() || String(parseInt(depId) - 1) === String(allTasks.indexOf(tt)));
-            return depTask?.status === 'completed';
-          }))
-        );
+        // Find next ready sub-task — same dependency resolver as the parallel
+        // path (getReadySubTasks), so sequential and parallel scheduling agree.
+        const nextTask = getReadySubTasks(runId)[0];
 
         if (nextTask) {
           // Start next sub-task
@@ -4095,6 +4135,15 @@ ${topProjects.map((p: any) => `### ${p.name}
           run = getRun(runId) as AgentRun;
           if (!run) return;
           setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+          return;
+        }
+
+        // No ready sub-task left — fail if any work is unfinished instead of
+        // declaring success over failed/blocked sub-tasks
+        const failedTasks = allTasks.filter(t => t.status === 'failed');
+        const pendingTasks = allTasks.filter(t => t.status === 'pending');
+        if (failedTasks.length > 0 || pendingTasks.length > 0) {
+          concludeRun(runId, 'failed', `${failedTasks.length} 个子任务失败、${pendingTasks.length} 个子任务未执行，目标未完整达成。`);
           return;
         }
 
@@ -4132,10 +4181,13 @@ ${fileList}
             }
           });
 
-          const docContent = (docResult as any)?.content || '';
+          const docParsed = extractJsonFromLlm(docResult, {}, 'generateDocs');
+          const docContent = typeof docParsed?.content === 'string' ? docParsed.content : '';
           if (docContent) {
             fs.writeFileSync(path.join(run.workingDir, 'README.md'), docContent, 'utf8');
             logHere(runId, 'agent_thought', `📝 项目文档已生成: README.md`);
+          } else {
+            logHere(runId, 'system', `⚠️ 文档生成返回格式无效，跳过 README 写入`);
           }
         } catch (e: any) {
           logHere(runId, 'system', `文档生成失败（忽略）: ${e?.message || e}`);
@@ -4182,7 +4234,7 @@ ${fileList}
       return;
     }
     if (run.currentChats >= run.maxChats) {
-      concludeRun(runId, 'completed', `Completed: Reached MAX chat execution limit (${run.maxChats} iterations).`);
+      concludeRun(runId, 'failed', `Failed: Reached MAX chat execution limit (${run.maxChats} iterations) — goal not confirmed within limits.`);
       return;
     }
     if (run.currentTokens >= run.maxTokens) {
@@ -4476,7 +4528,7 @@ async function runQualityGate(runId: string, workingDir: string | undefined): Pr
     };
 
   } catch (e: any) {
-    return { passed: true, score: 80, summary: '质量门禁检查异常，默认通过', issues: e?.message?.slice(0, 200) || '' };
+    return { passed: false, score: 0, summary: '质量门禁检查异常，未获得有效验收结果', issues: e?.message?.slice(0, 200) || '' };
   }
 }
 
@@ -4542,16 +4594,22 @@ async function runDeliveryGate(runId: string, run: AgentRun, reasoning: string, 
             }
           });
 
-          const checkResult = featureCheck as any;
-          const implementedCount = (checkResult?.implemented || []).length;
-          const missingCount = (checkResult?.missing || []).length;
-          const score = checkResult?.score || 0;
+          const checkResult = extractJsonFromLlm(featureCheck, {}, 'featureChecklist');
+          const implemented = Array.isArray(checkResult?.implemented) ? checkResult.implemented : [];
+          const missing = Array.isArray(checkResult?.missing) ? checkResult.missing : [];
+          if (implemented.length + missing.length === 0 || typeof checkResult?.score !== 'number') {
+            logHere(runId, 'system', `⚠️ 功能清单验收返回格式无效（跳过本轮验收）`);
+          } else {
+            const implementedCount = implemented.length;
+            const missingCount = missing.length;
+            const score = checkResult.score;
 
-          logHere(runId, 'verification', `📋 验收结果: ${implementedCount}/${features.length} 已实现，${missingCount} 项缺失，评分 ${score}/100
-${missingCount > 0 ? `缺失功能:\n${(checkResult.missing || []).slice(0, 5).join('\n')}` : '✅ 所有功能均已实现'}`);
+            logHere(runId, 'verification', `📋 验收结果: ${implementedCount}/${features.length} 已实现，${missingCount} 项缺失，评分 ${score}/100
+${missingCount > 0 ? `缺失功能:\n${missing.slice(0, 5).join('\n')}` : '✅ 所有功能均已实现'}`);
 
-          if (missingCount > 0 && score < 60) {
-            logHere(runId, 'verification', `❌ 功能实现不完整，需要继续开发缺失功能。`);
+            if (missingCount > 0 && score < 60) {
+              logHere(runId, 'verification', `❌ 功能实现不完整，需要继续开发缺失功能。`);
+            }
           }
         }
       } catch (e: any) {
@@ -5099,7 +5157,11 @@ ${logs.filter(l => l.sender === 'result' || l.sender === 'verification').map(l =
     });
 
     const parsed = extractJsonFromLlm(raw, {}, 'generateAcceptanceReport');
-    const reportContent = parsed.report || '验收报告生成失败';
+    if (!parsed || typeof parsed.report !== 'string' || !parsed.report.trim()) {
+      logHere(runId, 'system', `⚠️ 验收报告返回格式无效，跳过报告写入`);
+      return;
+    }
+    const reportContent = parsed.report;
 
     // Save report
     const reportDir = path.join(run.workingDir, '.agent');
@@ -5330,7 +5392,11 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
       }
     }
   } catch (e: any) {
-    logHere(runId, 'system', `⚠️ Agent "${task.title}" 变更合并失败: ${e?.message}`);
+    // Merge failure means the agent's work was lost — surface it as a task
+    // failure (runMultiAgentRound marks rejected tasks failed) instead of
+    // returning success over an empty merge.
+    logHere(runId, 'system', `❌ Agent "${task.title}" 变更合并失败（任务判定为失败）: ${e?.message || e}`);
+    throw new Error(`变更合并失败: ${e?.message || e}`);
   }
 
   return outcome.finalText || '子任务完成';

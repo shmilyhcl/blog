@@ -11,7 +11,7 @@
  * not offer an embeddings endpoint.
  */
 import { createHash } from 'crypto';
-import { db, getSetting } from '../db/sqlite';
+import { getCachedEmbedding, setCachedEmbedding, getSetting } from '../db/sqlite';
 
 const EMBEDDING_PROVIDERS: Record<string, { defaultUrl: string; keySetting: string; urlSetting: string; defaultModel: string }> = {
   'openai-api':     { defaultUrl: 'https://api.openai.com/v1',               keySetting: 'openai_api_key',   urlSetting: 'openai_api_url',   defaultModel: 'text-embedding-3-small' },
@@ -19,13 +19,17 @@ const EMBEDDING_PROVIDERS: Record<string, { defaultUrl: string; keySetting: stri
   'dashscope-api':  { defaultUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', keySetting: 'dashscope_api_key', urlSetting: 'DASHSCOPE_API_URL', defaultModel: 'text-embedding-v3' },
 };
 
-// Common embedding model output dimensions (for zero-vector fallbacks)
+// Common embedding model output dimensions (informational only)
 const MODEL_DIMENSIONS: Record<string, number> = {
   'text-embedding-3-small': 1536,
   'text-embedding-3-large': 3072,
   'text-embedding-ada-002': 1536,
   'text-embedding-v3': 1024,
 };
+
+export function getExpectedDimensions(model: string): number {
+  return MODEL_DIMENSIONS[model] ?? 1536;
+}
 
 export interface EmbeddingConfig {
   provider: string;
@@ -116,49 +120,27 @@ export async function getEmbedding(text: string, config?: EmbeddingConfig): Prom
 }
 
 // ─── Embedding cache (dedup identical content across docs and re-ingestions) ─
+// Storage lives in the canonical embedding_cache table (see db/sqlite.ts:
+// textHash/provider/model/dimensions). The hash covers provider+model so a
+// provider switch never serves stale vectors.
 
-let cacheState: 'init' | 'ok' | 'off' = 'init';
-
-function ensureEmbeddingCache(): void {
-  if (cacheState !== 'init' || !db) return;
-  try {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS embedding_cache (
-        key TEXT PRIMARY KEY,
-        dimension INTEGER NOT NULL,
-        embedding TEXT NOT NULL,
-        createdAt TEXT NOT NULL
-      )
-    `);
-    cacheState = 'ok';
-  } catch (err: any) {
-    console.warn('[embedding] cache table unavailable, dedup disabled:', err.message);
-    cacheState = 'off';
-  }
+function cacheTextHash(cfg: EmbeddingConfig, text: string): string {
+  return createHash('sha256').update(`${cfg.provider}:${cfg.model}:${text}`).digest('hex');
 }
 
-function cacheKey(cfg: EmbeddingConfig, text: string): string {
-  const hash = createHash('sha1').update(text).digest('hex');
-  return `${cfg.provider}:${cfg.model}:${hash}`;
-}
-
-function getCachedEmbedding(key: string): number[] | null {
-  if (cacheState !== 'ok' || !db) return null;
+function lookupCachedEmbedding(cfg: EmbeddingConfig, text: string): number[] | null {
   try {
-    const row = db.prepare('SELECT embedding FROM embedding_cache WHERE key = ?').get(key) as { embedding: string } | undefined;
-    if (!row) return null;
-    const vector = JSON.parse(row.embedding) as number[];
+    const vector = getCachedEmbedding(cacheTextHash(cfg, text));
     return Array.isArray(vector) && vector.length > 0 ? vector : null;
   } catch {
-    return null;
+    return null; // cache read failures are non-fatal
   }
 }
 
-function putCachedEmbedding(key: string, vector: number[]): void {
-  if (cacheState !== 'ok' || !db || vector.length === 0) return;
+function saveCachedEmbedding(cfg: EmbeddingConfig, text: string, vector: number[]): void {
+  if (!vector?.length) return; // never cache empty/fake vectors
   try {
-    db.prepare('INSERT OR REPLACE INTO embedding_cache (key, dimension, embedding, createdAt) VALUES (?, ?, ?, ?)')
-      .run(key, vector.length, JSON.stringify(vector), new Date().toISOString());
+    setCachedEmbedding(cacheTextHash(cfg, text), vector, cfg.provider, cfg.model, vector.length);
   } catch { /* cache write failures are non-fatal */ }
 }
 
@@ -166,8 +148,8 @@ function putCachedEmbedding(key: string, vector: number[]): void {
  * Batch embeddings for multiple texts. Sends one HTTP request per
  * EMBEDDING_BATCH_SIZE texts (the OpenAI multi-input endpoint), deduplicates
  * identical contents via the embedding cache, and falls back to per-text
- * requests if a batch request fails. Unrecoverable failures produce zero
- * vectors so ingestion can continue.
+ * requests if a batch request fails. Throws if any text cannot be embedded —
+ * callers must never receive fabricated (e.g. zero) vectors.
  */
 const EMBEDDING_BATCH_SIZE = 64;
 
@@ -177,8 +159,6 @@ export async function getEmbeddingsBatch(texts: string[], _concurrency?: number,
   const cfg = config || getEmbeddingConfig();
   resolveEndpoint(cfg); // fail fast on unknown provider / missing key
 
-  ensureEmbeddingCache();
-
   // Dense initialization: a sparse `new Array(n)` would make the final .map()
   // skip holes and leave unfilled slots undefined.
   const results: (number[] | undefined)[] = Array(texts.length).fill(undefined);
@@ -186,7 +166,7 @@ export async function getEmbeddingsBatch(texts: string[], _concurrency?: number,
 
   // 1. Serve whatever the cache already has
   for (let i = 0; i < texts.length; i++) {
-    const cached = getCachedEmbedding(cacheKey(cfg, texts[i]));
+    const cached = lookupCachedEmbedding(cfg, texts[i]);
     if (cached) results[i] = cached;
     else pending.push(i);
   }
@@ -208,7 +188,7 @@ export async function getEmbeddingsBatch(texts: string[], _concurrency?: number,
         const vector = vectors![j];
         if (vector?.length) {
           results[chunkIdx] = vector;
-          putCachedEmbedding(cacheKey(cfg, texts[chunkIdx]), vector);
+          saveCachedEmbedding(cfg, texts[chunkIdx], vector);
         }
       });
     }
@@ -219,16 +199,19 @@ export async function getEmbeddingsBatch(texts: string[], _concurrency?: number,
       try {
         const vector = await getEmbedding(texts[chunkIdx], cfg);
         results[chunkIdx] = vector;
-        putCachedEmbedding(cacheKey(cfg, texts[chunkIdx]), vector);
+        saveCachedEmbedding(cfg, texts[chunkIdx], vector);
       } catch (err: any) {
         console.warn(`[embedding] Failed for text[${chunkIdx}]:`, err.message?.slice(0, 120));
       }
     }
   }
 
-  // 3. Zero-vector fallback so ingestion can continue
-  const fallbackDim = MODEL_DIMENSIONS[cfg.model] ?? 1536;
-  return results.map(r => (r?.length ? r : new Array(fallbackDim).fill(0)));
+  // 3. Fail loudly on any missing vector — no zero-vector fabrication
+  const failedIdx = results.map((r, i) => (r?.length ? -1 : i)).filter(i => i >= 0);
+  if (failedIdx.length > 0) {
+    throw new Error(`Embedding failed for ${failedIdx.length}/${texts.length} texts (indices: ${failedIdx.slice(0, 10).join(', ')}${failedIdx.length > 10 ? '…' : ''})`);
+  }
+  return results as number[][];
 }
 
 // Re-export from shared utils for backward compatibility

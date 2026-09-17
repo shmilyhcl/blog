@@ -171,58 +171,74 @@ export async function ingestDocument(docId: string): Promise<{ chunks: number; e
   if (!doc) return { chunks: 0, error: 'Document not found' };
 
   try {
-    // Delete existing chunks for this doc
-    db.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(docId);
-    try { db.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(docId); } catch {}
-    try { db.prepare('DELETE FROM vec_chunks WHERE doc_id = ?').run(docId); } catch {}
-
     // Chunk the document, then embed all chunks in batched requests
-    // (deduplicated via the embedding cache inside getEmbeddingsBatch)
+    // (deduplicated via the embedding cache inside getEmbeddingsBatch).
+    // Embedding happens BEFORE touching the existing index: it hits the
+    // network and can fail or hang, and the old index must stay intact
+    // until the new vectors are fully ready.
     const chunks = chunkDocument(doc.content, { chunkSize: 500, overlap: 50 });
-    const embeddings = await getEmbeddingsBatch(chunks.map(c => c.content));
-
-    // Store each chunk with its embedding
-    let embeddedCount = 0;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i];
-      try {
-        const chunkId = `chunk_${docId}_${chunk.chunkIndex}`;
-        const metadata = {
-          docTitle: doc.title,
-          category: doc.category || '',
-          tags: JSON.parse(doc.tags || '[]'),
-          source: doc.source || 'manual',
-          docPath: doc.path,
-        };
-
-        // Store in doc_chunks
-        db.prepare(`
-          INSERT INTO doc_chunks (id, docId, chunkIndex, content, metadata, createdAt)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(chunkId, docId, chunk.chunkIndex, chunk.content, JSON.stringify(metadata), new Date().toISOString());
-
-        // Store embedding
-        try {
-          storeChunk(
-            { id: chunkId, docId, chunkIndex: chunk.chunkIndex, content: chunk.content, metadata, createdAt: new Date().toISOString() },
-            embeddings[i]
-          );
-        } catch (vecErr: any) {
-          // Fallback: store as JSON
-          db.prepare('INSERT OR REPLACE INTO vec_embeddings (chunk_id, doc_id, embedding) VALUES (?, ?, ?)').run(
-            chunkId, docId, JSON.stringify(embeddings[i])
-          );
-        }
-
-        embeddedCount++;
-      } catch (err: any) {
-        console.warn(`[collector] Failed to store chunk ${chunk.chunkIndex}:`, err.message);
-      }
+    if (chunks.length === 0) {
+      return { chunks: 0, error: 'Document produced no chunks' };
     }
 
-    // Mark doc as embedded
-    db.prepare('UPDATE knowledge_docs SET hasEmbedding = 1 WHERE id = ?').run(docId);
+    let embeddings: number[][];
+    try {
+      embeddings = await getEmbeddingsBatch(chunks.map(c => c.content));
+    } catch (embedErr: any) {
+      return { chunks: 0, error: `Embedding failed (old index preserved): ${embedErr?.message || embedErr}` };
+    }
 
+    // Atomic index replacement: delete old + insert new in one transaction,
+    // so a crash mid-way can never leave the doc without an index.
+    const replaceIndex = db.transaction(() => {
+      db.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(docId);
+      try { db.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(docId); } catch {}
+      try { db.prepare('DELETE FROM vec_chunks WHERE doc_id = ?').run(docId); } catch {}
+
+      let embeddedCount = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        try {
+          const chunkId = `chunk_${docId}_${chunk.chunkIndex}`;
+          const metadata = {
+            docTitle: doc.title,
+            category: doc.category || '',
+            tags: JSON.parse(doc.tags || '[]'),
+            source: doc.source || 'manual',
+            docPath: doc.path,
+          };
+
+          // Store in doc_chunks
+          db.prepare(`
+            INSERT INTO doc_chunks (id, docId, chunkIndex, content, metadata, createdAt)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(chunkId, docId, chunk.chunkIndex, chunk.content, JSON.stringify(metadata), new Date().toISOString());
+
+          // Store embedding
+          try {
+            storeChunk(
+              { id: chunkId, docId, chunkIndex: chunk.chunkIndex, content: chunk.content, metadata, createdAt: new Date().toISOString() },
+              embeddings[i]
+            );
+          } catch (vecErr: any) {
+            // Fallback: store as JSON
+            db.prepare('INSERT OR REPLACE INTO vec_embeddings (chunk_id, doc_id, embedding) VALUES (?, ?, ?)').run(
+              chunkId, docId, JSON.stringify(embeddings[i])
+            );
+          }
+
+          embeddedCount++;
+        } catch (err: any) {
+          console.warn(`[collector] Failed to store chunk ${chunk.chunkIndex}:`, err.message);
+        }
+      }
+
+      // Mark doc as embedded
+      db.prepare('UPDATE knowledge_docs SET hasEmbedding = 1 WHERE id = ?').run(docId);
+      return embeddedCount;
+    });
+
+    const embeddedCount = replaceIndex();
     return { chunks: embeddedCount };
   } catch (err: any) {
     return { chunks: 0, error: err.message };
