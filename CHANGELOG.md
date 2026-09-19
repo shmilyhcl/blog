@@ -5,6 +5,36 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 按日期组织（个人项目，未采用语义化版本号）。
 
+## 2026-09-13 ~ 09-19 — Agent 流程优化（五阶段贯通 / 需求确认闭环 / Cron 治理）
+
+基于对全部 Agent 的「流程」专项审查实施（与 beb5a1c 审计提交叠加，无冲突）：
+
+### Developer Agent
+- **Simulated 形态接入前置管线（方案 A）**：新增 `runPreliminaryPhases`（在线调研 → 需求分析自动确认 → 架构设计文档 → 任务分解）+ 编排侧 `generateDesignDoc`（claude-real 由 Claude 子进程写 design.md，simulated 无子进程故由 LLM 直接生成并经 `reviewDesignQuality` 评审）；默认形态从裸循环升级为与 claude-real 同语义的五阶段流程，todo 清单同步推进，幂等（`prelim_<runId>` 标记）
+- **修复需求确认死循环**（由 tsc TS2367 暴露）：恢复块检查 `run.status === 'awaiting_requirements_confirm'`，但入口守卫已把 status 收窄为 'running'——恢复块在两个 Agent 中都是死代码；claude-real 确认后重入首轮会重新分析未变化的目标并再次暂停（无限确认循环）。修复：确认标记持久化为 `reqConfirmed_<runId>` 设置，两个 Agent 的分析阶段据此跳过重复分析；claude-real 的需求/调研注入移至 prompt 装配点（从 planDoc + `research_<runId>` 设置读取），删除死恢复块
+
+### Task Automation Agent
+- **修复确认后卡死**：确认端点此前无条件派发 `runClaudeRealAgentStep`——task-automation run 被送入错误执行器，入口守卫直接 return，run 永远停在 running。现按 `agentType` 派发正确执行器
+- 确认后的需求（planDoc）注入决策 prompt（此前仅写日志即丢弃）；首轮分析标记从内存字段改为持久化设置
+
+### Cron 调度
+- **限额校准**：`maxTokens 10000→100000 / maxTime 60→300 / maxChats 5→8`——旧值按字符估算时代校准，token 真实化后几轮触顶导致每 30s 一条失败通知
+- **并发防护**：tick（30s）短于 run 最长寿命，同一调度最多 2 个并发 run；现在同调度存在 live run 时跳过本次 tick
+
+### 并行子任务 Agent
+- 失败自动重试一次（沙箱工作区在 executeSingleAgentTask 内重建，重入安全），二次失败才标记 failed
+
+### Story Agent
+- **SSRF 防护补齐**：`/api/story/fetch-url` 服务端抓取任意 URL 此前无内网过滤（Agent 工具面同场景有防护）；新增 `isInternalUrl()` 共享 helper（safetyRules 导出，两处同策略），实测内网 400 / 外网 200
+- 大纲生成去重：`execute-project` 与 `export-novel` 共用 `buildOutline()`（原先两份相同 prompt 各自漂移）
+
+### 卫生
+- 删除 `awaiting_design_review` 死分支（人审已被自动通过短路，无 setter）；`AgentRun` 类型补 `uiStyle`，status/existingProject/techTemplate/uiStyle 的 `as any` 强转移除
+- 评估后跳过 `cronScheduleId` 字段：前缀匹配的并发防护已满足需求，DB 迁移成本不划算
+
+### Tests
+- 新增 `isInternalUrl` 11 个用例（内网段/大小写/路径段不误判/子域名过度拦截属 fail-safe）；全套 195 个单元测试通过（含 beb5a1c 审计提交的 6 个新套件）；SSRF 防护经 HTTP 冒烟实测
+
 ## 2026-09-13 — 收尾轮（multi-agent 合并管线修复 / 卫生 / 测试补齐）
 
 ### Fixed
