@@ -25,6 +25,7 @@ export interface AgentRun {
   techTemplate?: string; // selected tech stack template ID
   planDoc?: string; // path to architecture design document (for large projects)
   existingProject?: boolean; // incremental mode: analyze existing code before designing
+  uiStyle?: string; // UI style hint injected into prompts
   // Tool permissions saved after first pre-auth review, reused on resume to avoid changing permissions
   allowedTools?: string; // JSON string of allowed tool names
   disallowedTools?: string; // JSON string of disallowed tool names

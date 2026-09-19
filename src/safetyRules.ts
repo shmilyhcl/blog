@@ -109,8 +109,17 @@ const SAFE_BASH_PREFIXES = [
   'gcc ', 'g++ ', 'clang ', 'javac ',
 ];
 
-function argsToString(args: any): string {
-  if (args == null) return '';
+// Internal-network address patterns — shared by agent tool gating and any
+// server-side URL fetching (SSRF protection). Keep in one place so both
+// surfaces enforce the same policy.
+const INTERNAL_URL_PATTERN = /https?:\/\/(localhost|127\.|0\.0\.0\.0|169\.254\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/i;
+
+/** True when the URL points at loopback / private network ranges (SSRF risk). */
+export function isInternalUrl(url: string): boolean {
+  return typeof url === 'string' && INTERNAL_URL_PATTERN.test(url);
+}
+
+function argsToString(args: any): string {  if (args == null) return '';
   if (typeof args === 'string') return args;
   try { return JSON.stringify(args); } catch { return String(args); }
 }
@@ -191,7 +200,7 @@ function isSafeFastPath(toolName: string, args: any, workingDir?: string): { saf
     const url = (args && args.url) || '';
     if (typeof url === 'string' && /^https?:\/\//.test(url)) {
       // Block internal network access
-      if (/https?:\/\/(localhost|127\.|0\.0\.0\.0|169\.254\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(url)) {
+      if (isInternalUrl(url)) {
         return { safe: false, reason: '禁止访问内网地址' };
       }
       return { safe: true, reason: '外网 HTTP GET（只读）' };

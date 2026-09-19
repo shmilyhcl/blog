@@ -569,6 +569,10 @@ app.post('/api/agent/runs/:id/requirements-confirm', (req, res) => {
   }
 
   updateRun({ id: run.id, status: 'running' });
+  // Persist the confirmation: the resuming step re-enters with status
+  // 'running' (its resume-by-status blocks were unreachable), so this flag
+  // is what tells the agent requirements are settled and injects planDoc.
+  setSetting(`reqConfirmed_${run.id}`, new Date().toISOString());
   createLog({
     id: Math.random().toString(36).substring(2, 9),
     runId: run.id,
@@ -580,7 +584,12 @@ app.post('/api/agent/runs/:id/requirements-confirm', (req, res) => {
     timestamp: new Date().toISOString()
   });
 
-  setTimeout(() => runClaudeRealAgentStep(run.id), 500);
+  // Resume with the executor that owns this run — dispatching a
+  // task-automation run into the claude-real step left it stalled forever.
+  const resumeStep = run.agentType === 'task-automation'
+    ? runTaskAgentStep
+    : runClaudeRealAgentStep;
+  setTimeout(() => resumeStep(run.id), 500);
   res.json({ success: true, message: 'Requirements confirmed. Agent is proceeding to design phase.' });
 });
 
@@ -1259,17 +1268,34 @@ setInterval(() => {
       continue;
     }
 
+    // Concurrency guard: the tick (30s) is shorter than a run's maxTime, so a
+    // slow run would still be alive when the next tick fires. Skip this tick
+    // if the schedule already has a live run.
+    const goalPrefix = `CRON EXECUTION: ${schedule.targetTask}`;
+    const hasLiveRun = getRuns().some(r =>
+      r.agentType === 'task-automation' &&
+      r.targetGoal === goalPrefix &&
+      (r.status === 'running' || r.status === 'awaiting_approval')
+    );
+    if (hasLiveRun) {
+      console.log(`[Cron Skip] Schedule "${schedule.scheduleName}" already has a live run — skipping this tick.`);
+      continue;
+    }
+
     console.log(`[Cron Trigger] Auto-initiating schedule: "${schedule.scheduleName}" (${gathered}/${schedule.maxItems} quota used)`);
 
-    // Create a background automation agent task to fetch these items
+    // Create a background automation agent task to fetch these items.
+    // Limits sized for REAL token usage (each decision round reports actual
+    // prompt+completion tokens, typically 3-5k) — the old 10k cap tripped
+    // after a couple of rounds and spammed failure notifications.
     const scheduleRun: AgentRun = {
       id: `cron-${Math.random().toString(36).substring(2, 7)}`,
       agentType: 'task-automation',
-      targetGoal: `CRON EXECUTION: ${schedule.targetTask}`,
+      targetGoal: goalPrefix,
       status: 'running',
-      maxTime: 60,
-      maxTokens: 10000,
-      maxChats: 5,
+      maxTime: 300,
+      maxTokens: 100_000,
+      maxChats: 8,
       currentTokens: 0,
       currentChats: 0,
       createdAt: new Date().toISOString(),

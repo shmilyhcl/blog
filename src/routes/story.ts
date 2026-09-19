@@ -9,6 +9,7 @@ import path from 'path';
 import multer from 'multer';
 import mammoth from 'mammoth';
 import { UploadedFile } from '../types/storyFlow';
+import { isInternalUrl } from '../safetyRules';
 import {
   createStoryRun, getStoryRuns, getStoryRun, deleteStoryRun,
   createStoryNode, getStoryNodes,
@@ -173,6 +174,12 @@ router.post('/api/story/fetch-url', async (req, res) => {
   try {
     const { url } = req.body;
     if (!url) return res.status(400).json({ error: 'url required' });
+
+    // SSRF guard: this endpoint fetches arbitrary user-supplied URLs
+    // server-side, so apply the same internal-network policy as agent tools.
+    if (isInternalUrl(url)) {
+      return res.status(400).json({ error: '禁止抓取内网/回环地址（SSRF 防护）' });
+    }
 
     // First attempt: direct fetch
     const response = await fetch(url, {
@@ -428,6 +435,20 @@ router.post('/api/story/execute-attribute', async (req, res) => {
   }
 });
 
+// Shared outline generation for execute-project and export-novel — one
+// prompt, one schema, one parser instead of two drifting copies.
+interface NovelChapter { number: number; title: string; summary: string; characters?: string; plotPoints?: string }
+
+async function buildOutline(context: string, chapterCount: number, model: string): Promise<NovelChapter[]> {
+  const outlineResult = await callUnifiedLlm({
+    systemInstruction: '你是专业的小说策划师。请根据提供的设定，生成详细的章节大纲。',
+    prompt: `${context}\n请生成 ${chapterCount} 章的详细大纲，每章包括：章节标题、主要内容概要、出场人物、情节要点。返回 JSON 格式：{"chapters": [{"number": 1, "title": "...", "summary": "...", "characters": "...", "plotPoints": "..."}]}`,
+    model,
+    schema: { type: 'object', properties: { chapters: { type: 'array', items: { type: 'object', properties: { number: { type: 'number' }, title: { type: 'string' }, summary: { type: 'string' }, characters: { type: 'string' }, plotPoints: { type: 'string' } }, required: ['number', 'title', 'summary'] } } }, required: ['chapters'] }
+  });
+  try { const j = JSON.parse(outlineResult); return j.chapters || []; } catch { return []; }
+}
+
 // ── Execute Project (generate full novel) ─────────────────────────────
 router.post('/api/story/execute-project', async (req, res) => {
   const { attrData, chapterCount, wordsPerChapter, title } = req.body;
@@ -450,15 +471,7 @@ router.post('/api/story/execute-project', async (req, res) => {
     if (attrData.map) context += `【地图】${attrData.map}\n\n`;
 
     // Generate chapter outline first
-    const outlineResult = await callUnifiedLlm({
-      systemInstruction: '你是专业的小说策划师。请根据提供的设定，生成详细的章节大纲。',
-      prompt: `${context}\n请生成 ${chapterCount} 章的详细大纲，每章包括：章节标题、主要内容概要、出场人物、情节要点。返回 JSON 格式：{"chapters": [{"number": 1, "title": "...", "summary": "...", "characters": "...", "plotPoints": "..."}]}`,
-      model,
-      schema: { type: 'object', properties: { chapters: { type: 'array', items: { type: 'object', properties: { number: { type: 'number' }, title: { type: 'string' }, summary: { type: 'string' }, characters: { type: 'string' }, plotPoints: { type: 'string' } }, required: ['number', 'title', 'summary'] } } }, required: ['chapters'] }
-    });
-
-    let outline;
-    try { outline = JSON.parse(outlineResult); } catch { outline = { chapters: [] }; }
+    const chapters = await buildOutline(context, chapterCount, model);
 
     // Save outline to file
     const outputDir = path.join(process.cwd(), 'assets', 'novel_' + Date.now());
@@ -467,7 +480,7 @@ router.post('/api/story/execute-project', async (req, res) => {
     const outlinePath = path.join(outputDir, 'outline.md');
     let outlineMd = `# ${title || '未命名小说'} - 章节大纲\n\n`;
     outlineMd += `共 ${chapterCount} 章，每章约 ${wordsPerChapter} 字\n\n`;
-    for (const ch of (outline.chapters || [])) {
+    for (const ch of (chapters)) {
       outlineMd += `## 第${ch.number}章 ${ch.title}\n\n`;
       outlineMd += `**概要**: ${ch.summary}\n\n`;
       if (ch.characters) outlineMd += `**人物**: ${ch.characters}\n\n`;
@@ -479,7 +492,7 @@ router.post('/api/story/execute-project', async (req, res) => {
       success: true,
       summary: `已生成 ${chapterCount} 章大纲，保存在 ${outputDir}`,
       outputPath: outputDir,
-      outline: outline.chapters || []
+      outline: chapters
     });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -585,13 +598,7 @@ async function runNovelExport(job: NovelExportJob, params: NovelExportParams): P
     // If no outline provided, generate one first
     let chaptersToUse = chapters;
     if (chaptersToUse.length === 0 && attrData) {
-      const outlineResult = await callUnifiedLlm({
-        systemInstruction: '你是专业的小说策划师。请根据提供的设定，生成详细的章节大纲。',
-        prompt: `${context}\n请生成 ${chapterCount || 10} 章的详细大纲，每章包括：章节标题、主要内容概要、出场人物、情节要点。返回 JSON 格式：{"chapters": [{"number": 1, "title": "...", "summary": "...", "characters": "...", "plotPoints": "..."}]}`,
-        model,
-        schema: { type: 'object', properties: { chapters: { type: 'array', items: { type: 'object', properties: { number: { type: 'number' }, title: { type: 'string' }, summary: { type: 'string' }, characters: { type: 'string' }, plotPoints: { type: 'string' } }, required: ['number', 'title', 'summary'] } } }, required: ['chapters'] }
-      });
-      try { const j = JSON.parse(outlineResult); chaptersToUse = j.chapters || []; } catch {}
+      chaptersToUse = await buildOutline(context, chapterCount || 10, model);
     }
     job.totalChapters = chaptersToUse.length;
 

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { evaluateToolSafety } from './safetyRules';
+import { evaluateToolSafety, isInternalUrl } from './safetyRules';
 
 describe('evaluateToolSafety', () => {
   describe('block dangerous commands', () => {
@@ -217,6 +217,34 @@ describe('evaluateToolSafety', () => {
     it('is uncertain without a query', () => {
       const verdict = evaluateToolSafety('web_search', {});
       expect(verdict.decision).toBe('uncertain');
+    });
+  });
+
+  describe('isInternalUrl (shared SSRF helper)', () => {
+    it.each([
+      'http://localhost:3000/api/status',
+      'http://127.0.0.1:8080/',
+      'http://0.0.0.0/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://10.1.2.3/',
+      'http://172.16.0.1/',
+      'http://192.168.1.100/admin',
+      'HTTPS://LOCALHOST/x',
+    ])('flags %s as internal', (url) => {
+      expect(isInternalUrl(url)).toBe(true);
+    });
+
+    it.each([
+      'https://dev.to/article',
+      'https://example.com/127.0.0.1', // path segment, not the host
+    ])('allows external URL %s', (url) => {
+      expect(isInternalUrl(url)).toBe(false);
+    });
+
+    it('over-blocks a public host whose label starts with a private pattern (fail-safe)', () => {
+      // 10.0.0.1.example.com is public, but the conservative pattern flags it —
+      // over-blocking is acceptable for SSRF defense.
+      expect(isInternalUrl('https://10.0.0.1.example.com/')).toBe(true);
     });
   });
 });

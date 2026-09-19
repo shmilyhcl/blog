@@ -717,6 +717,108 @@ const _subtaskTimeoutTimer = setInterval(() => {
 if (_subtaskTimeoutTimer.unref) _subtaskTimeoutTimer.unref();
 
 /**
+ * Generate .agent/design.md via an orchestrator-side LLM call.
+ * The claude-real path has the Claude subprocess write the design doc; in
+ * simulated mode there is no subprocess, so the orchestrator produces it.
+ */
+async function generateDesignDoc(runId: string, run: AgentRun): Promise<boolean> {
+  if (!run.workingDir) return false;
+  try {
+    const researchRaw = getSetting(`research_${runId}`, '');
+    let researchBlock = '';
+    try {
+      const r = researchRaw ? JSON.parse(researchRaw) : null;
+      if (r?.recommendations?.length) {
+        researchBlock = `\n\n【在线调研结论 — 供设计参考】\n共性行业功能：${(r.features || []).slice(0, 10).join('、')}\n常见设计模式：${(r.patterns || []).slice(0, 6).join('、')}\n建议实现的功能清单：\n${(r.recommendations || []).map((f: string) => `- ${f}`).join('\n')}`;
+      }
+    } catch { /* research block optional */ }
+
+    let reqBlock = '';
+    try {
+      const req = run.planDoc ? (JSON.parse(run.planDoc) as RequirementsAnalysis) : null;
+      if (req?.features?.length) {
+        reqBlock = `\n\n【已确认需求】\n项目类型：${req.projectType}\n核心功能：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}`;
+      }
+    } catch { /* requirements block optional */ }
+
+    const design = await callUnifiedLlm({
+      systemInstruction: '你是资深软件架构师。根据项目目标输出一份务实、可执行的架构设计文档（Markdown）。包含：技术选型及理由、目录结构、核心模块职责、数据模型、关键实现要点、验证方式。不要写客套话。',
+      prompt: `项目目标：${run.targetGoal}${reqBlock}${researchBlock}`,
+      model: selectModelForTask('coding'),
+      schema: {
+        type: Type.OBJECT,
+        properties: { design: { type: 'string', description: '完整的设计文档 Markdown 内容' } },
+        required: ['design']
+      }
+    });
+
+    let content = String(design);
+    try { const j = JSON.parse(design); if (j.design) content = String(j.design); } catch { /* raw text */ }
+
+    const designDir = path.join(run.workingDir, '.agent');
+    fs.mkdirSync(designDir, { recursive: true });
+    fs.writeFileSync(path.join(designDir, 'design.md'), content, 'utf8');
+    logHere(runId, 'agent_thought', `📐 架构设计文档已生成: .agent/design.md（${content.length} 字符）`);
+    return true;
+  } catch (e: any) {
+    logHere(runId, 'system', `⚠️ 设计文档生成失败（跳过，继续执行）: ${e?.message?.slice(0, 150) || e}`);
+    return false;
+  }
+}
+
+/**
+ * Preliminary pipeline shared semantics with the claude-real path:
+ * online research → requirements analysis (auto-confirmed) → design doc →
+ * task decomposition. Runs once per simulated run (idempotent via setting),
+ * so the default agentMode goes through the same five-phase flow that
+ * claude-real does instead of a bare tool loop.
+ */
+async function runPreliminaryPhases(runId: string, run: AgentRun): Promise<void> {
+  if (getSetting(`prelim_${runId}`, '')) return;
+
+  initTodoList(runId);
+  logHere(runId, 'agent_thought', '🚀 执行前置管线：在线调研 → 需求分析 → 架构设计 → 任务分解');
+
+  // Phase 1: online research
+  updateTodoItem(runId, 'research', 'in_progress');
+  const research = run.workingDir ? await conductOnlineResearch(runId, run) : null;
+  updateTodoItem(runId, 'research', research ? 'done' : 'skipped');
+
+  // Phase 2: requirements analysis — auto-confirmed in simulated mode
+  // (the human-confirmation flow stays a claude-real feature)
+  updateTodoItem(runId, 'requirements', 'in_progress');
+  const req = await reviewRequirements(run);
+  if (req) {
+    updateRun({ id: runId, planDoc: JSON.stringify(req) });
+    logHere(runId, 'agent_auth', `【已确认需求 — 自动确认】项目类型：${req.projectType}（确定性 ${req.certaintyScore}/100）\n核心功能：\n${(req.features || []).map(f => `- ${f}`).join('\n')}${req.ambiguities?.length ? `\n未确认的点（AI 将自行合理假设）：${req.ambiguities.join('、')}` : ''}`);
+  }
+  updateTodoItem(runId, 'requirements', 'done');
+
+  // Phase 3 + 4: design doc and decomposition (both need a workingDir)
+  if (run.workingDir) {
+    updateTodoItem(runId, 'design', 'in_progress');
+    const designOk = await generateDesignDoc(runId, run);
+    updateTodoItem(runId, 'design', designOk ? 'done' : 'skipped');
+    if (designOk) {
+      const review = await reviewDesignQuality(runId, run.workingDir);
+      logHere(runId, 'system', review.passed
+        ? `📐 设计评审通过：${review.summary || '设计合理'}`
+        : `📐 设计评审提示（继续执行，编码时注意）：${String(review.issues || '').slice(0, 200)}`);
+    }
+
+    updateTodoItem(runId, 'decompose', 'in_progress');
+    await decomposePlan(runId, run.workingDir);
+    updateTodoItem(runId, 'decompose', 'done');
+  } else {
+    logHere(runId, 'system', 'ℹ️ 未设置工作目录，跳过设计/分解阶段，直接进入执行循环');
+  }
+
+  updateTodoItem(runId, 'preauth', 'done');
+  updateTodoItem(runId, 'coding', 'in_progress');
+  setSetting(`prelim_${runId}`, new Date().toISOString());
+}
+
+/**
  * Main Orchestrated Loop for Agent 1 (Claude Developer Agent)
  */
 export async function runDeveloperAgentStep(runId: string): Promise<void> {
@@ -738,6 +840,13 @@ export async function runDeveloperAgentStep(runId: string): Promise<void> {
   if (run.currentTokens >= run.maxTokens) {
     concludeRun(runId, 'failed', `Terminated: Exceeded MAX token consumption cap (${run.maxTokens} tokens).`);
     return;
+  }
+
+  // Preliminary pipeline (research → requirements → design → decomposition),
+  // same phases the claude-real path runs. Once per run; with a workingDir
+  // the loop then works through the decomposed subtasks.
+  if (run.workingDir && !getSetting(`prelim_${runId}`, '')) {
+    await runPreliminaryPhases(runId, run);
   }
 
   const activeModel = getSetting('selectedModel', 'agnes-2.0-flash');
@@ -1040,9 +1149,11 @@ export async function runTaskAgentStep(runId: string): Promise<void> {
     return;
   }
 
-  // Requirements confirmation for Task Agent (first step only)
-  if (run.currentChats === 0 && !(run as any)._taskRequirementsChecked) {
-    (run as any)._taskRequirementsChecked = true;
+  // Requirements confirmation for Task Agent (first step only).
+  // Skipped when the user already confirmed a paused run — otherwise the
+  // fresh run object re-enters here after confirmation, re-analyzes the
+  // unchanged goal, and pauses again (infinite confirm loop).
+  if (run.currentChats === 0 && !getSetting(`reqConfirmed_${runId}`, '')) {
     const requirements = await reviewRequirements(run);
     if (requirements) {
       const reqSummary = formatRequirements(requirements);
@@ -1059,26 +1170,28 @@ export async function runTaskAgentStep(runId: string): Promise<void> {
     }
   }
 
-  // Resume from requirements confirmation (Task Agent)
-  if ((run as any).status === 'awaiting_requirements_confirm') {
-    try {
-      const req = JSON.parse(run.planDoc || '{}') as RequirementsAnalysis;
-      if (req.summary) {
-        const reqBlock = `\n\n【已确认的抓取需求】\n数据源：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n${req.ambiguities?.length > 0 ? '\n注意：' + req.ambiguities.join('、') : ''}`;
-          logHere(runId, 'system', `📋 [Task Agent] 需求已确认：${req.summary}`);
-      }
-    } catch {}
-    updateRun({ id: runId, status: 'running', currentChats: run.currentChats + 1 });
-  }
-
   const activeModel = getSetting('selectedModel', 'agnes-2.0-flash');
   const logs = getLogs(runId);
   const currentHistory = compressHistory(logs, runId);
+
+  // Inject user-confirmed requirements into the decision prompt (persisted
+  // via planDoc + the reqConfirmed flag set by the confirm endpoint).
+  let confirmedReqBlock = '';
+  if (getSetting(`reqConfirmed_${runId}`, '')) {
+    try {
+      const req = run.planDoc ? (JSON.parse(run.planDoc) as RequirementsAnalysis) : null;
+      if (req?.features?.length) {
+        confirmedReqBlock = `\n\n【已确认的抓取需求 — 必须遵守】\n数据源/功能：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}${req.ambiguities?.length ? `\n注意：${req.ambiguities.join('、')}` : ''}`;
+        logHere(runId, 'system', `📋 [Task Agent] 已注入用户确认的需求`);
+      }
+    } catch { /* planDoc malformed — skip injection */ }
+  }
 
   // Tell Gemini to break down the task, grab web content, and compose structured text
   const taskPrompt = `
 You are the "Task Automation Agent". You excel at decomposing research tasks and fetching resources using MCP tools.
 Your goal is: "${run.targetGoal}".
+${confirmedReqBlock}
 
 Current execution history:
 ${currentHistory}
@@ -3431,7 +3544,7 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
 
       // ─── 增量开发模式：分析现有项目结构 ──────────────────────────────
       let existingProjectContext = '';
-      if ((run as any).existingProject && run.workingDir) {
+      if (run.existingProject && run.workingDir) {
         try {
           const { execSync } = await import('child_process');
           const fileList = execSync(`find . -type f -not -path './node_modules/*' -not -path './.git/*' -not -path './.agent/*' -not -name 'package-lock.json' -not -name '*.db' | head -50`, {
@@ -3531,6 +3644,11 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
       // Analyze requirements and calculate certainty score.
       // High certainty (>= 75) → skip straight to design.
       // Low certainty (< 75) → pause for user review.
+      // Skipped entirely when the user already confirmed a paused run —
+      // re-analyzing the unchanged goal would pause again (infinite loop).
+      if (getSetting(`reqConfirmed_${runId}`, '')) {
+          logHere(runId, 'system', `📋 需求已由用户确认，跳过重复分析，继续调研与设计。`);
+      } else {
       logHere(runId, 'agent_thought', `📋 正在进行需求分析：评估确定性...`);
       updateTodoItem(runId, 'requirements', 'done'); updateTodoItem(runId, 'design', 'in_progress');
       const requirements = await reviewRequirements(run);
@@ -3551,6 +3669,7 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
           return;
         }
       }
+      } // end reqConfirmed-skip
 
       // ─── Phase 1.6: Online Research ───────────────────────────────────
       // Search for open-source solutions and best practices before designing.
@@ -3643,7 +3762,7 @@ ${(insights.recommendations || []).map((r: string, i: number) => `${i + 1}. ${r}
 
       // ----- Tech Stack Template Injection -----
       // If a tech template was selected, inject its tech requirements
-      const techTemplateId = (run as any).techTemplate;
+      const techTemplateId = run.techTemplate;
       if (techTemplateId && techTemplateId !== 'custom') {
         const { getTechTemplateByKey } = await import('./db/sqlite');
         const tpl = getTechTemplateByKey(techTemplateId);
@@ -3654,7 +3773,7 @@ ${(insights.recommendations || []).map((r: string, i: number) => `${i + 1}. ${r}
       }
 
       // ----- UI Style Injection -----
-      const uiStyle = (run as any).uiStyle;
+      const uiStyle = run.uiStyle;
       if (uiStyle) {
         const styleDescriptions: Record<string, string> = {
           glassmorphism: '【UI 风格 — 毛玻璃】使用 backdrop-filter: blur() 创建模糊背景效果，配合渐变背景和半透明卡片。卡片使用柔和阴影和圆角。整体现代感强。',
@@ -3746,7 +3865,7 @@ ${(insights.recommendations || []).map((r: string, i: number) => `${i + 1}. ${r}
         disallowedTools = [];
       }
       // Inject tech template if available
-      const techTemplateId = (run as any).techTemplate;
+      const techTemplateId = run.techTemplate;
       if (techTemplateId && techTemplateId !== 'custom') {
         const { getTechTemplateByKey } = await import('./db/sqlite');
         const tpl = getTechTemplateByKey(techTemplateId);
@@ -3832,11 +3951,29 @@ ${(insights.recommendations || []).map((r: string, i: number) => `${i + 1}. ${r}
       }
     }
 
-    // Inject confirmed requirements into Claude's prompt (set during resume)
-    const reqBlock = (run as any)._requirementsBlock;
-    if (reqBlock) {
-      promptForClaude = `${reqBlock}\n\n---\n\n${promptForClaude}`;
-      delete (run as any)._requirementsBlock;
+    // Inject user-confirmed requirements (persisted flag set by the confirm
+    // endpoint + planDoc). The previous in-memory `_requirementsBlock`
+    // mechanism was dead code: the resume block below never executed because
+    // the entry guard has already narrowed run.status to 'running'.
+    if (getSetting(`reqConfirmed_${runId}`, '')) {
+      try {
+        const req = run.planDoc ? (JSON.parse(run.planDoc) as RequirementsAnalysis) : null;
+        if (req?.features?.length) {
+          const reqBlock = `\n\n【已确认的需求 — 必须遵守】\n项目类型：${req.projectType}\n核心功能：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n预期交付：${req.deliverables.join('、')}${req.ambiguities?.length ? `\n注意：以下不明确的点尚未得到用户确认，请自行合理假设：${req.ambiguities.join('、')}` : ''}`;
+          promptForClaude = `${reqBlock}\n\n---\n\n${promptForClaude}`;
+            logHere(runId, 'system', `📋 已注入用户确认的需求到 Claude prompt`);
+        }
+      } catch { /* planDoc malformed — skip injection */ }
+      // Research results from the first pass are persisted in settings —
+      // re-inject them so the confirmed run still benefits from调研.
+      try {
+        const researchRaw = getSetting(`research_${runId}`, '');
+        const savedResearch = researchRaw ? JSON.parse(researchRaw) : null;
+        if (savedResearch?.recommendations?.length) {
+          const researchText = `【在线调研结论 — 供设计/编码参考】\n共性行业功能：${(savedResearch.features || []).slice(0, 10).join('、')}\n建议实现的功能清单：\n${(savedResearch.recommendations || []).map((f: string) => `- ${f}`).join('\n')}`;
+          promptForClaude = `${researchText}\n\n---\n\n${promptForClaude}`;
+        }
+      } catch { /* optional */ }
     }
 
     // Inject research results if available (set during resume from requirements)
@@ -3955,44 +4092,14 @@ ${topProjects.map((p: any) => `### ${p.name}
       }
     }
 
-    // Resume from requirements confirmation
-    if ((run as any).status === 'awaiting_requirements_confirm') {
-      // Parse requirements from planDoc and inject into Claude's prompt
-      try {
-        const req = JSON.parse(run.planDoc || '{}') as RequirementsAnalysis;
-        if (req.summary) {
-          // Inject confirmed requirements as a system directive for Claude
-          const reqBlock = `\n\n【已确认的需求 — 必须遵守】\n项目类型：${req.projectType}\n核心功能：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n预期交付：${req.deliverables.join('、')}\n${req.ambiguities?.length > 0 ? '\n注意：以下不明确的点尚未得到用户确认，请自行合理假设：' + req.ambiguities.join('、') : ''}\n${req.assumptions?.length > 0 ? '\n以下假设已被确认：' + req.assumptions.join('、') : ''}`;
-          // Store to be appended to promptForClaude after first-round processing
-          (run as any)._requirementsBlock = reqBlock;
-            logHere(runId, 'system', `📋 需求已确认，将注入到 Claude prompt 中。`);
-        }
-      } catch {
-          logHere(runId, 'system', `📋 需求确认恢复（无法读取历史需求分析，继续执行）`);
-      }
-      // Increment currentChats to skip the first-round block on resume (avoid re-running preauth + requirements)
-      updateRun({ id: runId, status: 'running', currentChats: run.currentChats + 1 });
-
-      // Run online research after requirements are confirmed (before design)
-      logHere(runId, 'agent_thought', `🔍 需求已确认，正在进行在线调研...`);
-      const researchResult = await conductOnlineResearch(runId, run);
-      if (researchResult) {
-          logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目`);
-        // Store research result to be injected into design prompt later
-        (run as any)._researchBlock = researchResult;
-      }
-    }
-
-    // Resume from design review
-    if (run.currentChats <= 1 && (run as any).status === 'awaiting_design_review') {
-      logHere(runId, 'system', `📐 设计审核通过，继续编码阶段。`);
-      if (run.workingDir && getSubTasks(runId).length === 0) {
-        await decomposePlan(runId, run.workingDir);
-      }
-    }
+    // (The former "Resume from requirements confirmation" block was dead
+    // code — the entry guard had already narrowed run.status to 'running',
+    // so the awaiting_requirements_confirm check never fired. Requirements
+    // injection now happens at the prompt assembly point above, keyed on
+    // the persisted `reqConfirmed_<runId>` flag.)
 
     // Resume from feature confirmation
-    if ((run as any).status === 'awaiting_feature_confirm') {
+    if (run.status === 'awaiting_feature_confirm') {
       const planDoc = JSON.parse(run.planDoc || '{}');
       const features = planDoc.features || [];
       logHere(runId, 'system', `✅ 功能清单已确认，开始按清单逐项实现。共 ${features.length} 个功能。`);
@@ -5216,7 +5323,13 @@ export async function runMultiAgentRound(runId: string, run: AgentRun): Promise<
   logHere(runId, 'agent_thought', `🚀 启动多 Agent 并行执行：${batchTasks.length} 个独立子任务同时运行`);
 
   const results = await Promise.allSettled(
-    batchTasks.map(task => executeSingleAgentTask(runId, run, task))
+    batchTasks.map(task => executeSingleAgentTask(runId, run, task).catch(async (firstErr: any) => {
+      // One automatic retry: transient Claude failures (network, spawn hiccup)
+      // shouldn't fail the whole run — executeSingleAgentTask rebuilds the
+      // sandbox copy from scratch, so a rerun is safe.
+      logHere(runId, 'system', `🔁 Agent "${task.title}" 首次执行失败（${String(firstErr?.message || firstErr).slice(0, 120)}），自动重试一次`);
+      return executeSingleAgentTask(runId, run, task);
+    }))
   );
 
   let completed = 0;
