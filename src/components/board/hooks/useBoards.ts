@@ -1,0 +1,91 @@
+import { useState, useEffect, useCallback } from 'react';
+import type { Board, BoardAgentType } from '../../../types';
+
+interface UseBoardsReturn {
+  boards: Board[];
+  activeBoard: Board | null;
+  activeBoardId: string | null;
+  setActiveBoardId: (id: string | null) => void;
+  createBoard: (input: { title: string; agent_type: BoardAgentType; description?: string }) => Promise<Board>;
+  updateBoard: (id: string, patch: { title?: string; description?: string; agent_type?: BoardAgentType }) => Promise<Board>;
+  deleteBoard: (id: string) => Promise<void>;
+  reorderBoards: (ids: string[]) => Promise<void>;
+  refresh: () => Promise<void>;
+  loading: boolean;
+}
+
+const safeJson = async (res: Response) => {
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+};
+
+export function useBoards(): UseBoardsReturn {
+  const [boards, setBoards] = useState<Board[]>([]);
+  const [activeBoardId, setActiveBoardIdRaw] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await fetch('/api/boards');
+      const data = await safeJson(res);
+      setBoards(data.boards || []);
+      setActiveBoardIdRaw(prev => {
+        // If current active is gone, fall back to first
+        if (prev && (data.boards || []).some((b: Board) => b.id === prev)) return prev;
+        return (data.boards?.[0]?.id) || null;
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  const setActiveBoardId = useCallback((id: string | null) => {
+    setActiveBoardIdRaw(id);
+    if (id) window.location.hash = `board-${id}`;
+  }, []);
+
+  const createBoard: UseBoardsReturn['createBoard'] = async (input) => {
+    const res = await fetch('/api/boards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input)
+    });
+    const data = await safeJson(res);
+    await refresh();
+    return data.board;
+  };
+
+  const updateBoard: UseBoardsReturn['updateBoard'] = async (id, patch) => {
+    const res = await fetch(`/api/boards/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    });
+    const data = await safeJson(res);
+    await refresh();
+    return data.board;
+  };
+
+  const deleteBoard: UseBoardsReturn['deleteBoard'] = async (id) => {
+    await fetch(`/api/boards/${id}`, { method: 'DELETE' });
+    await refresh();
+  };
+
+  const reorderBoards: UseBoardsReturn['reorderBoards'] = async (ids) => {
+    await fetch('/api/boards/reorder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids })
+    });
+    await refresh();
+  };
+
+  const activeBoard = boards.find(b => b.id === activeBoardId) || null;
+
+  return {
+    boards, activeBoard, activeBoardId, setActiveBoardId,
+    createBoard, updateBoard, deleteBoard, reorderBoards, refresh, loading
+  };
+}
