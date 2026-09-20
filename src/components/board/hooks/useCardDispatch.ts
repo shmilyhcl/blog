@@ -1,0 +1,53 @@
+import { useState, useEffect, useRef, useCallback } from 'react';
+import type { Card } from '../../../types';
+
+export function useCardDispatch(boardId: string | null, card: Card | null) {
+  const [agentStatus, setAgentStatus] = useState<'idle' | 'running' | 'completed' | 'failed'>('idle');
+  const [agentSummary, setAgentSummary] = useState<string | null>(null);
+  const [runId, setRunId] = useState<string | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Sync from card prop whenever it changes
+  useEffect(() => {
+    setAgentStatus(card?.agent_status ?? 'idle');
+    setAgentSummary(card?.agent_summary ?? null);
+    setRunId(card?.agent_run_id ?? null);
+  }, [card?.agent_status, card?.agent_summary, card?.agent_run_id, card?.id]);
+
+  // While running, periodically re-fetch the card to pick up server-side updates
+  useEffect(() => {
+    if (agentStatus !== 'running' || !card || !boardId) return;
+    refreshTimerRef.current = setInterval(async () => {
+      try {
+        const r = await fetch(`/api/boards/${boardId}/cards`);
+        if (!r.ok) return;
+        const data = await r.json();
+        const fresh = (data.cards as Card[]).find(c => c.id === card.id);
+        if (fresh && fresh.agent_status !== 'running') {
+          setAgentStatus(fresh.agent_status);
+          setAgentSummary(fresh.agent_summary);
+          setRunId(fresh.agent_run_id);
+        }
+      } catch {}
+    }, 2000);
+    return () => {
+      if (refreshTimerRef.current) clearInterval(refreshTimerRef.current);
+    };
+  }, [agentStatus, card?.id, boardId]);
+
+  const dispatch = useCallback(async () => {
+    if (!card || !boardId) return;
+    setAgentStatus('running');
+    setAgentSummary(null);
+    const r = await fetch(`/api/boards/${boardId}/cards/${card.id}/dispatch`, { method: 'POST' });
+    if (!r.ok) {
+      setAgentStatus('failed');
+      setAgentSummary('Dispatch failed');
+      return;
+    }
+    const data = await r.json();
+    setRunId(data.runId);
+  }, [boardId, card]);
+
+  return { dispatch, agentStatus, agentSummary, runId };
+}

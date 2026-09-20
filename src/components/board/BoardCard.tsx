@@ -1,6 +1,7 @@
 import React from 'react';
 import { Pencil, Trash2, GripHorizontal } from 'lucide-react';
 import type { Card } from '../../types';
+import AgentStatusChip from './AgentStatusChip';
 
 interface Props {
   card: Card;
@@ -31,6 +32,7 @@ export default function BoardCard({ card, onEdit, onDelete }: Props) {
       <div className="card-drag-handle flex items-center justify-between px-2 py-1 bg-slate-50 border-b border-slate-100 cursor-move">
         <GripHorizontal className="w-3.5 h-3.5 text-slate-400" />
         <div className="flex items-center gap-1">
+          <AgentStatusChip status={card.agent_status} runId={card.agent_run_id} />
           <button
             onClick={(e) => { e.stopPropagation(); onEdit(card); }}
             className="p-1 hover:bg-slate-200 rounded text-slate-500 hover:text-slate-800"
