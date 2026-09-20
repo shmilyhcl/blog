@@ -60,6 +60,11 @@ export default function BoardCard({ card, onEdit, onDelete }: Props) {
           <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${STATUS_STYLES[card.status]}`}>
             {card.status.replace('_', ' ')}
           </span>
+          {card.sprint_id && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
+              Sprint
+            </span>
+          )}
           {card.tags.slice(0, 3).map(t => (
             <span key={t} className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700">
               {t}

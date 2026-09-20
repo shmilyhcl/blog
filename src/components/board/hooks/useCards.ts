@@ -12,7 +12,7 @@ interface LayoutItem {
 interface UseCardsReturn {
   cards: Card[];
   loading: boolean;
-  createCard: (input: { title: string; description?: string }) => Promise<Card>;
+  createCard: (input: { title: string; description?: string; sprint_id?: string }) => Promise<Card>;
   updateCard: (id: string, patch: Partial<Card>) => Promise<Card>;
   deleteCard: (id: string) => Promise<void>;
   saveLayout: (items: LayoutItem[]) => void; // debounced

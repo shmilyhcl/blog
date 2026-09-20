@@ -1,24 +1,28 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useState, useMemo } from 'react';
 import { useBoards } from './hooks/useBoards';
 import { useCards } from './hooks/useCards';
+import { useSprints } from './hooks/useSprints';
 import BoardTabs from './BoardTabs';
 import BoardToolbar from './BoardToolbar';
 import BoardCanvas from './BoardCanvas';
+import SprintSidebar from './SprintSidebar';
 import type { BoardAgentType, Card } from '../../types';
 
 export default function BoardWorkspace() {
   const { boards, activeBoard, activeBoardId, setActiveBoardId,
           createBoard, updateBoard, deleteBoard, loading } = useBoards();
   const { cards, createCard, updateCard, deleteCard, saveLayout } = useCards(activeBoardId);
+  const { sprints } = useSprints(activeBoardId);
   const [editingCard, setEditingCard] = useState<Card | null>(null);
+  const [selectedSprintId, setSelectedSprintId] = useState<string | null>(null);
 
   const handleLayoutChange = useCallback((items: Array<{ id: string; grid_x: number; grid_y: number; grid_w: number; grid_h: number }>) => {
     saveLayout(items);
   }, [saveLayout]);
 
   const handleAddCard = useCallback(async (title: string) => {
-    await createCard({ title });
-  }, [createCard]);
+    await createCard({ title, sprint_id: selectedSprintId ?? undefined });
+  }, [createCard, selectedSprintId]);
 
   const handleCreateBoard = useCallback(async (input: { title: string; agent_type: BoardAgentType }) => {
     await createBoard(input);
@@ -37,6 +41,16 @@ export default function BoardWorkspace() {
     if (!activeBoard) return;
     await updateBoard(activeBoard.id, { agent_type });
   }, [activeBoard, updateBoard]);
+
+  // When the active board changes, clear sprint filter
+  React.useEffect(() => {
+    setSelectedSprintId(null);
+  }, [activeBoardId]);
+
+  const filteredCards = useMemo(() => {
+    if (selectedSprintId === null) return cards;
+    return cards.filter(c => c.sprint_id === selectedSprintId);
+  }, [cards, selectedSprintId]);
 
   if (loading) {
     return <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">加载中…</div>;
@@ -74,26 +88,39 @@ export default function BoardWorkspace() {
         onRenameBoard={handleRenameBoard}
         onChangeAgent={handleChangeAgent}
       />
-      <div className="flex-1 overflow-auto bg-slate-50 p-3">
-        <BoardCanvas
-          cards={cards}
-          onLayoutChange={handleLayoutChange}
-          onEditCard={setEditingCard}
-          onDeleteCard={deleteCard}
+      <div className="flex-1 flex min-h-0">
+        <div className="flex-1 overflow-auto bg-slate-50 p-3 min-w-0">
+          <BoardCanvas
+            cards={filteredCards}
+            onLayoutChange={handleLayoutChange}
+            onEditCard={setEditingCard}
+            onDeleteCard={deleteCard}
+          />
+        </div>
+        <SprintSidebar
+          boardId={activeBoard.id}
+          onSprintSelect={setSelectedSprintId}
+          selectedSprintId={selectedSprintId}
         />
       </div>
       {editingCard && (
-        <CardEditModal card={editingCard} onClose={() => setEditingCard(null)} onSave={async (patch) => {
-          await updateCard(editingCard.id, patch);
-          setEditingCard(null);
-        }} />
+        <CardEditModal
+          card={editingCard}
+          sprints={sprints}
+          onClose={() => setEditingCard(null)}
+          onSave={async (patch) => {
+            await updateCard(editingCard.id, patch);
+            setEditingCard(null);
+          }}
+        />
       )}
     </div>
   );
 }
 
-function CardEditModal({ card, onClose, onSave }: {
+function CardEditModal({ card, sprints, onClose, onSave }: {
   card: Card;
+  sprints: Array<{ id: string; title: string | null }>;
   onClose: () => void;
   onSave: (patch: Partial<Card>) => Promise<void>;
 }) {
@@ -102,6 +129,7 @@ function CardEditModal({ card, onClose, onSave }: {
   const [status, setStatus] = useState(card.status);
   const [priority, setPriority] = useState(card.priority);
   const [tagsText, setTagsText] = useState(card.tags.join(', '));
+  const [sprintId, setSprintId] = useState(card.sprint_id || '');
 
   const handleSave = async () => {
     await onSave({
@@ -109,6 +137,7 @@ function CardEditModal({ card, onClose, onSave }: {
       description,
       status,
       priority,
+      sprint_id: sprintId || null,
       tags: tagsText.split(',').map(t => t.trim()).filter(Boolean),
     });
   };
@@ -123,7 +152,7 @@ function CardEditModal({ card, onClose, onSave }: {
         <div className="p-4 flex flex-col gap-3">
           <div>
             <label className="text-xs text-slate-500">标题</label>
-            <input value={title} onChange={e => setTitle(e.target.value)} className="w mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full" />
+            <input value={title} onChange={e => setTitle(e.target.value)} className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full" />
           </div>
           <div>
             <label className="text-xs text-slate-500">描述（Markdown）</label>
@@ -144,6 +173,15 @@ function CardEditModal({ card, onClose, onSave }: {
               <label className="text-xs text-slate-500">优先级（0-4）</label>
               <input type="number" min={0} max={4} value={priority} onChange={e => setPriority(Number(e.target.value))} className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full" />
             </div>
+          </div>
+          <div>
+            <label className="text-xs text-slate-500">Sprint</label>
+            <select value={sprintId} onChange={e => setSprintId(e.target.value)} className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full">
+              <option value="">Backlog（无 Sprint）</option>
+              {sprints.map(s => (
+                <option key={s.id} value={s.id}>{s.title || '未命名'}</option>
+              ))}
+            </select>
           </div>
           <div>
             <label className="text-xs text-slate-500">标签（逗号分隔）</label>
