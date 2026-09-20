@@ -54,6 +54,7 @@ import { getRunCommitSha, getCommitDiff, getRecentCommits } from './src/projectT
 import { AgentRun } from './src/types';
 import storyRoutes from './src/routes/story';
 import knowledgeRoutes from './src/routes/knowledge';
+import boardRoutes from './src/routes/board';
 
 
 // Pre-initialize DB migrations
@@ -1331,6 +1332,9 @@ app.use(storyRoutes);
 
 // ─── Knowledge Base, RAG & Collector API (mounted from dedicated router) ───
 app.use('/api', knowledgeRoutes);
+
+// ─── Board Workspace API (mounted at /api/boards) ───
+app.use('/api/boards', boardRoutes);
 
 // -------------------------------------------------------------
 // Vite client-SPA integration handling
