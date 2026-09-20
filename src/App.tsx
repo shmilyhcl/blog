@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useState, useEffect } from 'react';
-import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library } from 'lucide-react';
+import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library, LayoutGrid } from 'lucide-react';
 import { ToastHost, ConfirmHost } from './components/feedback';
 
 // Code splitting: each panel loads on first visit, then stays mounted
@@ -11,10 +11,11 @@ const Agent3Panel = lazy(() => import('./components/Agent3Panel'));
 const ProjectsPanel = lazy(() => import('./components/ProjectsPanel'));
 const TechTemplatesPanel = lazy(() => import('./components/TechTemplatesPanel'));
 const KnowledgePanel = lazy(() => import('./components/KnowledgePanel'));
+const BoardWorkspace = lazy(() => import('./components/board/BoardWorkspace'));
 
-type TabKey = 'developer' | 'tasker' | 'story' | 'knowledge' | 'projects' | 'templates' | 'console';
+type TabKey = 'developer' | 'tasker' | 'story' | 'board' | 'knowledge' | 'projects' | 'templates' | 'console';
 
-const TAB_KEYS: TabKey[] = ['developer', 'tasker', 'story', 'knowledge', 'projects', 'templates', 'console'];
+const TAB_KEYS: TabKey[] = ['developer', 'tasker', 'story', 'board', 'knowledge', 'projects', 'templates', 'console'];
 
 function tabFromHash(): TabKey | null {
   const key = window.location.hash.replace(/^#/, '') as TabKey;
@@ -156,6 +157,20 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => openTab('board')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
+                activeTab === 'board'
+                  ? 'text-white bg-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>工作看板</span>
+              </div>
+            </button>
+
+            <button
               onClick={() => openTab('knowledge')}
               className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'knowledge'
@@ -263,6 +278,15 @@ export default function App() {
             <div className={activeTab === 'story' ? '' : 'hidden'}>
               <Suspense fallback={<PanelFallback />}>
                 <Agent3Panel />
+              </Suspense>
+            </div>
+          )}
+          {visitedTabs.has('board') && (
+            <div className={activeTab === 'board' ? '' : 'hidden'}>
+              <Suspense fallback={<PanelFallback />}>
+                <div className="flex-1 flex flex-col min-h-[calc(100vh-120px)]">
+                  <BoardWorkspace />
+                </div>
               </Suspense>
             </div>
           )}
