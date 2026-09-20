@@ -1,7 +1,10 @@
 import { useState } from 'react';
-import { X, Trash2, Rocket, Loader2, CheckCircle2, XCircle } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square } from 'lucide-react';
 import type { Board, Card, Sprint } from '../../types';
 import { useCardDispatch } from './hooks/useCardDispatch';
+import { useCardChecklist } from './hooks/useCardChecklist';
 
 interface Props {
   card: Card;
@@ -19,7 +22,10 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
   const [priority, setPriority] = useState(card.priority);
   const [tagsText, setTagsText] = useState(card.tags.join(', '));
   const [sprintId, setSprintId] = useState(card.sprint_id || '');
+  const [previewMode, setPreviewMode] = useState(false);
+  const [newItem, setNewItem] = useState('');
   const { dispatch, agentStatus, agentSummary } = useCardDispatch(board.id, card);
+  const { items, addItem, toggleItem, deleteItem } = useCardChecklist(board.id, card.id);
 
   const handleSave = async () => {
     await onSave({
@@ -33,10 +39,19 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
     onClose();
   };
 
+  const handleAddItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newItem.trim()) return;
+    await addItem(newItem.trim());
+    setNewItem('');
+  };
+
+  const doneCount = items.filter(i => i.done).length;
+
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={onClose}>
       <div
-        className="bg-white rounded-lg shadow-xl w-[600px] max-h-[85vh] overflow-auto flex flex-col"
+        className="bg-white rounded-lg shadow-xl w-[640px] max-h-[85vh] overflow-auto flex flex-col"
         onClick={e => e.stopPropagation()}
       >
         <header className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
@@ -59,15 +74,7 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
         </header>
 
         <div className="p-4 flex flex-col gap-3 overflow-y-auto">
-          <div>
-            <label className="text-xs text-slate-500">描述（Markdown）</label>
-            <textarea
-              value={description} onChange={e => setDescription(e.target.value)}
-              rows={6}
-              className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full font-mono"
-            />
-          </div>
-
+          {/* 元数据 */}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="text-xs text-slate-500">状态</label>
@@ -89,23 +96,93 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
             </div>
           </div>
 
-          <div>
-            <label className="text-xs text-slate-500">Sprint</label>
-            <select value={sprintId} onChange={e => setSprintId(e.target.value)} className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full">
-              <option value="">Backlog（无 Sprint）</option>
-              {sprints.map(s => (
-                <option key={s.id} value={s.id}>{s.title || '未命名'}</option>
-              ))}
-            </select>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-xs text-slate-500">Sprint</label>
+              <select value={sprintId} onChange={e => setSprintId(e.target.value)} className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full">
+                <option value="">Backlog（无 Sprint）</option>
+                {sprints.map(s => (
+                  <option key={s.id} value={s.id}>{s.title || '未命名'}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-slate-500">标签（逗号分隔）</label>
+              <input
+                value={tagsText} onChange={e => setTagsText(e.target.value)}
+                className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full"
+              />
+            </div>
           </div>
 
-          <div>
-            <label className="text-xs text-slate-500">标签（逗号分隔）</label>
-            <input
-              value={tagsText} onChange={e => setTagsText(e.target.value)}
-              className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full"
-            />
-          </div>
+          {/* 描述 + Markdown 预览 */}
+          <section>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-xs text-slate-500">描述（Markdown）</label>
+              <button
+                onClick={() => setPreviewMode(v => !v)}
+                className="text-[10px] text-slate-500 hover:text-slate-700 flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-100"
+              >
+                {previewMode ? <><Edit3 className="w-3 h-3" /> 编辑</> : <><Eye className="w-3 h-3" /> 预览</>}
+              </button>
+            </div>
+            {previewMode ? (
+              <div className="prose prose-sm max-w-none bg-slate-50 border border-slate-200 rounded p-3 min-h-[8rem] text-sm">
+                {description ? (
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{description}</ReactMarkdown>
+                ) : (
+                  <p className="text-slate-400 italic">（无描述）</p>
+                )}
+              </div>
+            ) : (
+              <textarea
+                value={description} onChange={e => setDescription(e.target.value)}
+                rows={6}
+                className="px-2 py-1.5 border border-slate-300 rounded text-sm w-full font-mono"
+                placeholder="支持 Markdown：标题、列表、代码块、表格…"
+              />
+            )}
+          </section>
+
+          {/* Checklist 子任务 */}
+          <section>
+            <label className="text-xs text-slate-500 mb-1 block">
+              子任务 ({doneCount}/{items.length})
+            </label>
+            <div className="space-y-1 mb-2">
+              {items.map(it => (
+                <div key={it.id} className="flex items-center gap-2 group">
+                  <button
+                    onClick={() => toggleItem(it.id, !it.done)}
+                    className="flex-shrink-0 text-slate-400 hover:text-slate-700"
+                  >
+                    {it.done
+                      ? <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      : <Square className="w-4 h-4" />}
+                  </button>
+                  <span className={`flex-1 text-sm ${it.done ? 'line-through text-slate-400' : 'text-slate-700'}`}>
+                    {it.title}
+                  </span>
+                  <button
+                    onClick={() => deleteItem(it.id)}
+                    className="opacity-0 group-hover:opacity-100 p-0.5 text-rose-500 hover:text-rose-700"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <form onSubmit={handleAddItem} className="flex gap-1">
+              <input
+                value={newItem} onChange={e => setNewItem(e.target.value)}
+                placeholder="添加子任务…"
+                className="flex-1 text-sm border border-slate-300 rounded px-2 py-1"
+              />
+              <button type="submit" className="px-2 py-1 bg-slate-900 text-white rounded hover:bg-slate-700">
+                <Plus className="w-3 h-3" />
+              </button>
+            </form>
+          </section>
 
           {/* Agent 区块 */}
           <section className="border-t border-slate-200 pt-3 mt-1">

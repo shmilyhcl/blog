@@ -1,12 +1,25 @@
 import React, { useState } from 'react';
-import { Plus, LayoutGrid } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
+
+export interface Filter {
+  query: string;
+  status: string;
+  priority: string;
+  tags: string;
+}
+
+export const EMPTY_FILTER: Filter = { query: '', status: '', priority: '', tags: '' };
 
 interface Props {
   board: Board;
   onAddCard: (title: string) => void;
   onRenameBoard: (title: string) => void;
   onChangeAgent: (agent: BoardAgentType) => void;
+  filter?: Filter;
+  onFilterChange?: (f: Filter) => void;
+  newCardInputRef?: React.Ref<HTMLInputElement>;
+  searchInputRef?: React.Ref<HTMLInputElement>;
 }
 
 const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
@@ -15,11 +28,15 @@ const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
   'story': { emoji: '📖', name: '小说创作' },
 };
 
-export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChangeAgent }: Props) {
+export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange, newCardInputRef, searchInputRef }: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(board.title);
   const [showNewCard, setShowNewCard] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
   const [newCardTitle, setNewCardTitle] = useState('');
+  const localFilter = filter ?? EMPTY_FILTER;
+  const setFilter = onFilterChange ?? (() => {});
+  const hasFilter = Boolean(localFilter.query || localFilter.status || localFilter.priority || localFilter.tags);
 
   const commitTitle = () => {
     if (titleDraft.trim() && titleDraft !== board.title) {
@@ -40,6 +57,7 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
   const agentInfo = AGENT_LABELS[board.agent_type];
 
   return (
+    <>
     <div className="flex items-center gap-3 px-4 py-2 border-b border-slate-200 bg-white">
       {isEditingTitle ? (
         <input
@@ -75,9 +93,43 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
 
       <div className="flex-1" />
 
+      {/* 搜索 + 筛选切换 */}
+      <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 border border-slate-300 rounded px-2 py-1 bg-white focus-within:border-indigo-400">
+          <Search className="w-3.5 h-3.5 text-slate-400" />
+          <input
+            ref={searchInputRef}
+            data-board-search
+            placeholder="搜索标题… (/)"
+            value={localFilter.query}
+            onChange={e => setFilter({ ...localFilter, query: e.target.value })}
+            className="text-sm bg-transparent outline-none w-40"
+          />
+          {localFilter.query && (
+            <button
+              onClick={() => setFilter({ ...localFilter, query: '' })}
+              className="text-slate-400 hover:text-slate-700"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+        <button
+          onClick={() => setShowFilters(v => !v)}
+          className={`flex items-center gap-1 text-xs px-2 py-1.5 rounded border ${
+            showFilters || hasFilter ? 'border-indigo-400 text-indigo-700 bg-indigo-50' : 'border-slate-300 text-slate-600 hover:bg-slate-50'
+          }`}
+          title="筛选"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" /> 筛选
+        </button>
+      </div>
+
       {showNewCard ? (
         <div className="flex items-center gap-1">
           <input
+            ref={newCardInputRef}
+            data-board-new-card
             autoFocus
             placeholder="卡片标题"
             value={newCardTitle}
@@ -97,10 +149,65 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
         <button
           onClick={() => setShowNewCard(true)}
           className="flex items-center gap-1 text-sm px-2 py-1 bg-indigo-600 text-white rounded hover:bg-indigo-700"
+          title="新建卡片 (n)"
         >
           <Plus className="w-3.5 h-3.5" /> 新卡片
         </button>
       )}
     </div>
+
+    {/* 筛选行 */}
+    {showFilters && (
+      <div className="flex items-center gap-3 px-4 py-2 border-t border-slate-200 bg-slate-50 text-xs">
+        <label className="flex items-center gap-1">
+          <span className="text-slate-500">状态</span>
+          <select
+            value={localFilter.status}
+            onChange={e => setFilter({ ...localFilter, status: e.target.value })}
+            className="border border-slate-300 rounded px-1.5 py-0.5 text-xs bg-white"
+          >
+            <option value="">全部</option>
+            <option value="backlog">backlog</option>
+            <option value="todo">todo</option>
+            <option value="in_progress">in_progress</option>
+            <option value="review">review</option>
+            <option value="done">done</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1">
+          <span className="text-slate-500">优先级</span>
+          <select
+            value={localFilter.priority}
+            onChange={e => setFilter({ ...localFilter, priority: e.target.value })}
+            className="border border-slate-300 rounded px-1.5 py-0.5 text-xs bg-white"
+          >
+            <option value="">全部</option>
+            <option value="0">0 - 无</option>
+            <option value="1">1 - 低</option>
+            <option value="2">2 - 中</option>
+            <option value="3">3 - 高</option>
+            <option value="4">4 - 紧急</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1">
+          <span className="text-slate-500">标签</span>
+          <input
+            value={localFilter.tags}
+            onChange={e => setFilter({ ...localFilter, tags: e.target.value })}
+            placeholder="逗号分隔，任一匹配"
+            className="border border-slate-300 rounded px-1.5 py-0.5 text-xs bg-white w-40"
+          />
+        </label>
+        {hasFilter && (
+          <button
+            onClick={() => setFilter(EMPTY_FILTER)}
+            className="text-rose-600 hover:text-rose-700 flex items-center gap-1"
+          >
+            <X className="w-3 h-3" /> 清除
+          </button>
+        )}
+      </div>
+    )}
+    </>
   );
 }
