@@ -8,7 +8,9 @@ export let db: any;
 export function initDb() {
   if (db) return db;
 
-  const dbPath = path.resolve(process.cwd(), 'data.db');
+  const dbPath = process.env.DB_PATH
+    ? path.resolve(process.cwd(), process.env.DB_PATH)
+    : path.resolve(process.cwd(), 'data.db');
   db = new Database(dbPath);
 
   // Enable WAL mode for better concurrency (readers don't block writers)
@@ -186,6 +188,40 @@ export function initDb() {
       model TEXT NOT NULL,
       dimensions INTEGER NOT NULL,
       createdAt TEXT NOT NULL
+    );
+
+    -- ─── Board Workspace Tables ────────────────────────────────────────
+    CREATE TABLE IF NOT EXISTS boards (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      description TEXT,
+      agent_type TEXT NOT NULL,
+      layout_mode TEXT DEFAULT 'free',
+      sort_index INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cards (
+      id TEXT PRIMARY KEY,
+      board_id TEXT NOT NULL,
+      sprint_id TEXT,
+      title TEXT NOT NULL,
+      description TEXT,
+      status TEXT DEFAULT 'backlog',
+      priority INTEGER DEFAULT 0,
+      tags TEXT DEFAULT '[]',
+      grid_x INTEGER DEFAULT 0,
+      grid_y INTEGER DEFAULT 0,
+      grid_w INTEGER DEFAULT 4,
+      grid_h INTEGER DEFAULT 2,
+      agent_run_id TEXT,
+      agent_status TEXT DEFAULT 'idle',
+      agent_summary TEXT,
+      order_index INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (board_id) REFERENCES boards(id) ON DELETE CASCADE
     );
 
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_docId ON doc_chunks(docId);
@@ -1087,4 +1123,125 @@ export function setCachedEmbedding(textHash: string, embedding: number[], provid
   `).run(
     textHash, textHash, JSON.stringify(embedding), provider, model, dimensions, new Date().toISOString()
   );
+}
+
+// ─── Board Workspace CRUD ────────────────────────────────────────────────────
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function parseTags(tags: string | null | undefined): string[] {
+  if (!tags) return [];
+  try { return JSON.parse(tags); } catch { return []; }
+}
+
+export function createBoard(input: { title: string; agent_type: string; description?: string }): string {
+  const localDb = initDb();
+  const id = makeId('board');
+  const now = new Date().toISOString();
+  const maxIdx = localDb.prepare('SELECT COALESCE(MAX(sort_index), -1) as m FROM boards').get() as { m: number };
+  localDb.prepare(
+    `INSERT INTO boards (id, title, description, agent_type, layout_mode, sort_index, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'free', ?, ?, ?)`
+  ).run(id, input.title, input.description || null, input.agent_type, maxIdx.m + 1, now, now);
+  return id;
+}
+
+export function listBoards(): any[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM boards ORDER BY sort_index ASC, created_at ASC').all();
+}
+
+export function updateBoard(id: string, patch: { title?: string; description?: string; agent_type?: string }): void {
+  const localDb = initDb();
+  const fields: string[] = [];
+  const values: any[] = [];
+  if (patch.title !== undefined) { fields.push('title = ?'); values.push(patch.title); }
+  if (patch.description !== undefined) { fields.push('description = ?'); values.push(patch.description); }
+  if (patch.agent_type !== undefined) { fields.push('agent_type = ?'); values.push(patch.agent_type); }
+  if (fields.length === 0) return;
+  fields.push('updated_at = ?');
+  values.push(new Date().toISOString());
+  values.push(id);
+  localDb.prepare(`UPDATE boards SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function deleteBoard(id: string): void {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM boards WHERE id = ?').run(id);
+}
+
+export function reorderBoards(orderedIds: string[]): void {
+  const localDb = initDb();
+  const tx = localDb.transaction((ids: string[]) => {
+    ids.forEach((id, idx) => {
+      localDb.prepare('UPDATE boards SET sort_index = ?, updated_at = ? WHERE id = ?')
+        .run(idx, new Date().toISOString(), id);
+    });
+  });
+  tx(orderedIds);
+}
+
+export function createCard(input: { board_id: string; title: string; description?: string; sprint_id?: string }): string {
+  const localDb = initDb();
+  const id = makeId('card');
+  const now = new Date().toISOString();
+  const maxIdx = localDb.prepare('SELECT COALESCE(MAX(order_index), -1) as m FROM cards WHERE board_id = ?').get(input.board_id) as { m: number };
+  localDb.prepare(
+    `INSERT INTO cards (id, board_id, sprint_id, title, description, status, priority, tags,
+                        grid_x, grid_y, grid_w, grid_h, agent_run_id, agent_status, agent_summary,
+                        order_index, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'backlog', 0, '[]', 0, 0, 4, 2, NULL, 'idle', NULL, ?, ?, ?)`
+  ).run(id, input.board_id, input.sprint_id || null, input.title, input.description || null, maxIdx.m + 1, now, now);
+  return id;
+}
+
+export function listCards(boardId: string): any[] {
+  const localDb = initDb();
+  const rows = localDb.prepare('SELECT * FROM cards WHERE board_id = ? ORDER BY order_index ASC, created_at ASC').all(boardId) as any[];
+  return rows.map(r => ({ ...r, tags: parseTags(r.tags) }));
+}
+
+export function updateCard(id: string, patch: {
+  title?: string; description?: string; status?: string; priority?: number;
+  tags?: string[]; sprint_id?: string | null;
+  grid_x?: number; grid_y?: number; grid_w?: number; grid_h?: number;
+  agent_run_id?: string | null; agent_status?: string; agent_summary?: string | null;
+}): void {
+  const localDb = initDb();
+  const fields: string[] = [];
+  const values: any[] = [];
+  const simpleString = ['title', 'description', 'status', 'agent_status', 'agent_summary', 'sprint_id', 'agent_run_id'];
+  const simpleNumber = ['priority', 'grid_x', 'grid_y', 'grid_w', 'grid_h'];
+  for (const k of simpleString) {
+    if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }
+  }
+  for (const k of simpleNumber) {
+    if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }
+  }
+  if (patch.tags !== undefined) { fields.push('tags = ?'); values.push(JSON.stringify(patch.tags)); }
+  if (fields.length === 0) return;
+  fields.push('updated_at = ?');
+  values.push(new Date().toISOString());
+  values.push(id);
+  localDb.prepare(`UPDATE cards SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function deleteCard(id: string): void {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM cards WHERE id = ?').run(id);
+}
+
+export function bulkUpdateCardsLayout(items: Array<{ id: string; grid_x: number; grid_y: number; grid_w: number; grid_h: number }>): void {
+  const localDb = initDb();
+  const tx = localDb.transaction((list: typeof items) => {
+    const now = new Date().toISOString();
+    for (const it of list) {
+      localDb.prepare(
+        'UPDATE cards SET grid_x = ?, grid_y = ?, grid_w = ?, grid_h = ?, updated_at = ? WHERE id = ?'
+      ).run(it.grid_x, it.grid_y, it.grid_w, it.grid_h, now, it.id);
+    }
+  });
+  tx(items);
 }
