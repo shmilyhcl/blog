@@ -216,3 +216,41 @@ export interface StoryNode {
   startedAt?: string;
   completedAt?: string;
 }
+
+// ─── Board Workspace Types ──────────────────────────────────────────────────
+
+export type BoardAgentType = 'claude-developer' | 'task-automation' | 'story';
+
+export interface Board {
+  id: string;
+  title: string;
+  description: string | null;
+  agent_type: BoardAgentType;
+  layout_mode: 'free';
+  sort_index: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type CardStatus = 'backlog' | 'todo' | 'in_progress' | 'review' | 'done';
+
+export interface Card {
+  id: string;
+  board_id: string;
+  sprint_id: string | null;          // iter 1 暂不使用，留字段
+  title: string;
+  description: string | null;
+  status: CardStatus;
+  priority: number;                  // 0-4
+  tags: string[];                    // DB 存 JSON string，应用层解析
+  grid_x: number;
+  grid_y: number;
+  grid_w: number;
+  grid_h: number;
+  agent_run_id: string | null;       // iter 1 不使用
+  agent_status: 'idle' | 'running' | 'completed' | 'failed';
+  agent_summary: string | null;
+  order_index: number;
+  created_at: string;
+  updated_at: string;
+}
