@@ -1,7 +1,10 @@
 import express from 'express';
 import {
   createBoard, listBoards, updateBoard, deleteBoard, reorderBoards,
-  createCard, listCards, updateCard, deleteCard, bulkUpdateCardsLayout
+  createCard, listCards, updateCard, deleteCard, bulkUpdateCardsLayout,
+  createSprint, listSprints, getSprint, updateSprint, deleteSprint,
+  activateSprint, completeSprint, getBoardStats,
+  createChecklistItem, listChecklistItems, updateChecklistItem, deleteChecklistItem,
 } from '../db/sqlite';
 
 const router = express.Router();
@@ -88,6 +91,92 @@ router.patch('/:boardId/cards/:id', (req, res) => {
 
 router.delete('/:boardId/cards/:id', (req, res) => {
   deleteCard(req.params.id);
+  res.status(204).end();
+});
+
+// ─── Sprints ─────────────────────────────────────────────────────────────
+
+router.get('/:boardId/sprints', (req, res) => {
+  const sprints = listSprints(req.params.boardId);
+  res.json({ sprints });
+});
+
+router.post('/:boardId/sprints', (req, res) => {
+  const { title, start_date, end_date, goal } = req.body || {};
+  const id = createSprint({
+    board_id: req.params.boardId, title, start_date, end_date, goal,
+  });
+  const sprint = getSprint(id);
+  res.status(201).json({ sprint });
+});
+
+router.patch('/:boardId/sprints/:id', (req, res) => {
+  const existing = getSprint(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Not found' });
+  updateSprint(req.params.id, req.body || {});
+  const sprint = getSprint(req.params.id);
+  res.json({ sprint });
+});
+
+router.delete('/:boardId/sprints/:id', (req, res) => {
+  deleteSprint(req.params.id);
+  res.status(204).end();
+});
+
+router.post('/:boardId/sprints/:id/activate', (req, res) => {
+  try {
+    activateSprint(req.params.id);
+    const sprint = getSprint(req.params.id);
+    res.json({ sprint });
+  } catch (e: any) {
+    res.status(404).json({ error: e.message });
+  }
+});
+
+router.post('/:boardId/sprints/:id/complete', (req, res) => {
+  const existing = getSprint(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Not found' });
+  completeSprint(req.params.id);
+  const sprint = getSprint(req.params.id);
+  res.json({ sprint });
+});
+
+// ─── Stats ───────────────────────────────────────────────────────────────
+
+router.get('/:boardId/stats', (req, res) => {
+  const stats = getBoardStats(req.params.boardId);
+  res.json({ stats });
+});
+
+// ─── Card Checklist ─────────────────────────────────────────────────────
+
+router.get('/:boardId/cards/:cardId/checklist', (req, res) => {
+  const items = listChecklistItems(req.params.cardId);
+  res.json({ items });
+});
+
+router.post('/:boardId/cards/:cardId/checklist', (req, res) => {
+  const { title, done, sort_index } = req.body || {};
+  if (!title || typeof title !== 'string') {
+    return res.status(400).json({ error: 'title is required' });
+  }
+  const id = createChecklistItem({ card_id: req.params.cardId, title, done, sort_index });
+  const items = listChecklistItems(req.params.cardId);
+  const item = items.find(i => i.id === id);
+  res.status(201).json({ item });
+});
+
+router.patch('/:boardId/cards/:cardId/checklist/:itemId', (req, res) => {
+  const existing = listChecklistItems(req.params.cardId).find((i: any) => i.id === req.params.itemId);
+  if (!existing) return res.status(404).json({ error: 'Not found' });
+  updateChecklistItem(req.params.itemId, req.body || {});
+  const items = listChecklistItems(req.params.cardId);
+  const item = items.find((i: any) => i.id === req.params.itemId);
+  res.json({ item });
+});
+
+router.delete('/:boardId/cards/:cardId/checklist/:itemId', (req, res) => {
+  deleteChecklistItem(req.params.itemId);
   res.status(204).end();
 });
 
