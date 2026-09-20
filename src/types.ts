@@ -237,7 +237,7 @@ export type CardStatus = 'backlog' | 'todo' | 'in_progress' | 'review' | 'done';
 export interface Card {
   id: string;
   board_id: string;
-  sprint_id: string | null;          // iter 1 暂不使用，留字段
+  sprint_id: string | null;
   title: string;
   description: string | null;
   status: CardStatus;
@@ -247,10 +247,40 @@ export interface Card {
   grid_y: number;
   grid_w: number;
   grid_h: number;
-  agent_run_id: string | null;       // iter 1 不使用
+  agent_run_id: string | null;
   agent_status: 'idle' | 'running' | 'completed' | 'failed';
   agent_summary: string | null;
   order_index: number;
   created_at: string;
   updated_at: string;
+}
+
+export type SprintStatus = 'planned' | 'active' | 'completed';
+
+export interface Sprint {
+  id: string;
+  board_id: string;
+  title: string | null;
+  start_date: string | null;
+  end_date: string | null;
+  goal: string | null;
+  status: SprintStatus;
+  sort_index: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChecklistItem {
+  id: string;
+  card_id: string;
+  title: string;
+  done: number;                      // 0/1 (SQLite boolean)
+  sort_index: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BoardStats {
+  byStatus: Record<CardStatus, number>;
+  sprints: Array<Sprint & { total: number; done: number; progress: number; remaining_days: number | null }>;
 }

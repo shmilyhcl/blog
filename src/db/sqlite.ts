@@ -224,6 +224,31 @@ export function initDb() {
       FOREIGN KEY (board_id) REFERENCES boards(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS sprints (
+      id TEXT PRIMARY KEY,
+      board_id TEXT NOT NULL,
+      title TEXT,
+      start_date TEXT,
+      end_date TEXT,
+      goal TEXT,
+      status TEXT DEFAULT 'planned',
+      sort_index INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (board_id) REFERENCES boards(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS card_checklist (
+      id TEXT PRIMARY KEY,
+      card_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      done INTEGER DEFAULT 0,
+      sort_index INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_docId ON doc_chunks(docId);
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_hasEmbedding ON doc_chunks(hasEmbedding);
     CREATE INDEX IF NOT EXISTS idx_knowledge_docs_status ON knowledge_docs(status);
@@ -1244,4 +1269,140 @@ export function bulkUpdateCardsLayout(items: Array<{ id: string; grid_x: number;
     }
   });
   tx(items);
+}
+
+// ─── Sprints ─────────────────────────────────────────────────────────────
+
+export function createSprint(input: {
+  id?: string; board_id: string; title?: string;
+  start_date?: string; end_date?: string; goal?: string;
+  status?: string; sort_index?: number;
+}): string {
+  const localDb = initDb();
+  const id = input.id || makeId('spr');
+  const now = new Date().toISOString();
+  const maxIdx = localDb.prepare('SELECT COALESCE(MAX(sort_index), -1) as m FROM sprints WHERE board_id = ?').get(input.board_id) as { m: number };
+  localDb.prepare(
+    `INSERT INTO sprints (id, board_id, title, start_date, end_date, goal, status, sort_index, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, input.board_id, input.title || null, input.start_date || null, input.end_date || null, input.goal || null, input.status || 'planned', input.sort_index ?? (maxIdx.m + 1), now, now);
+  return id;
+}
+
+export function listSprints(board_id: string): any[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM sprints WHERE board_id = ? ORDER BY sort_index ASC, created_at ASC').all(board_id);
+}
+
+export function getSprint(id: string): any {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM sprints WHERE id = ?').get(id) || null;
+}
+
+export function updateSprint(id: string, patch: { title?: string; start_date?: string; end_date?: string; goal?: string; status?: string; sort_index?: number }): void {
+  const localDb = initDb();
+  const fields: string[] = [];
+  const values: any[] = [];
+  const stringKeys = ['title', 'start_date', 'end_date', 'goal', 'status'];
+  for (const k of stringKeys) {
+    if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }
+  }
+  if (patch.sort_index !== undefined) { fields.push('sort_index = ?'); values.push(patch.sort_index); }
+  if (fields.length === 0) return;
+  fields.push('updated_at = ?');
+  values.push(new Date().toISOString());
+  values.push(id);
+  localDb.prepare(`UPDATE sprints SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function deleteSprint(id: string): void {
+  const localDb = initDb();
+  // Null out cards.sprint_id first (since FK is SET NULL by spec, but we don't have it declared)
+  localDb.prepare('UPDATE cards SET sprint_id = NULL, updated_at = ? WHERE sprint_id = ?').run(new Date().toISOString(), id);
+  localDb.prepare('DELETE FROM sprints WHERE id = ?').run(id);
+}
+
+export function activateSprint(id: string): void {
+  const localDb = initDb();
+  const sprint = getSprint(id);
+  if (!sprint) throw new Error('sprint not found');
+  const now = new Date().toISOString();
+  const tx = localDb.transaction(() => {
+    localDb.prepare('UPDATE sprints SET status = ?, updated_at = ? WHERE board_id = ? AND id != ? AND status != ?')
+      .run('planned', now, sprint.board_id, id, 'completed');
+    localDb.prepare('UPDATE sprints SET status = ?, updated_at = ? WHERE id = ?')
+      .run('active', now, id);
+  });
+  tx();
+}
+
+export function completeSprint(id: string): void {
+  updateSprint(id, { status: 'completed' });
+}
+
+export function getBoardStats(board_id: string): any {
+  const localDb = initDb();
+  const statusRows = localDb.prepare(
+    'SELECT status, COUNT(*) as count FROM cards WHERE board_id = ? GROUP BY status'
+  ).all(board_id) as any[];
+  const byStatus: Record<string, number> = { backlog: 0, todo: 0, in_progress: 0, review: 0, done: 0 };
+  for (const r of statusRows) byStatus[r.status] = r.count;
+  const sprints = listSprints(board_id);
+  const sprintStats = sprints.map((s: any) => {
+    const total = (localDb.prepare('SELECT COUNT(*) as c FROM cards WHERE sprint_id = ?').get(s.id) as any).c;
+    const done = (localDb.prepare('SELECT COUNT(*) as c FROM cards WHERE sprint_id = ? AND status = ?').get(s.id, 'done') as any).c;
+    const progress = total === 0 ? 0 : done / total;
+    const remaining_days = s.end_date ? Math.max(0, Math.ceil((new Date(s.end_date).getTime() - Date.now()) / 86400000)) : null;
+    return { ...s, total, done, progress, remaining_days };
+  });
+  return { byStatus, sprints: sprintStats };
+}
+
+// ─── Card Checklist ─────────────────────────────────────────────────────
+
+export function createChecklistItem(input: { id?: string; card_id: string; title: string; done?: number; sort_index?: number }): string {
+  const localDb = initDb();
+  const id = input.id || makeId('chk');
+  const now = new Date().toISOString();
+  const maxIdx = localDb.prepare('SELECT COALESCE(MAX(sort_index), -1) as m FROM card_checklist WHERE card_id = ?').get(input.card_id) as { m: number };
+  localDb.prepare(
+    `INSERT INTO card_checklist (id, card_id, title, done, sort_index, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, input.card_id, input.title, input.done ?? 0, input.sort_index ?? (maxIdx.m + 1), now, now);
+  return id;
+}
+
+export function listChecklistItems(card_id: string): any[] {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM card_checklist WHERE card_id = ? ORDER BY sort_index ASC, created_at ASC').all(card_id);
+}
+
+export function getChecklistItem(id: string): any {
+  const localDb = initDb();
+  return localDb.prepare('SELECT * FROM card_checklist WHERE id = ?').get(id) || null;
+}
+
+export function updateChecklistItem(id: string, patch: { title?: string; done?: number; sort_index?: number }): void {
+  const localDb = initDb();
+  const fields: string[] = [];
+  const values: any[] = [];
+  if (patch.title !== undefined) { fields.push('title = ?'); values.push(patch.title); }
+  if (patch.done !== undefined) { fields.push('done = ?'); values.push(patch.done ? 1 : 0); }
+  if (patch.sort_index !== undefined) { fields.push('sort_index = ?'); values.push(patch.sort_index); }
+  if (fields.length === 0) return;
+  fields.push('updated_at = ?');
+  values.push(new Date().toISOString());
+  values.push(id);
+  localDb.prepare(`UPDATE card_checklist SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function deleteChecklistItem(id: string): void {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM card_checklist WHERE id = ?').run(id);
+}
+
+// ─── Card Agent ─────────────────────────────────────────────────────────
+
+export function updateCardAgent(id: string, patch: { agent_run_id?: string | null; agent_status?: string; agent_summary?: string | null }): void {
+  updateCard(id, patch);
 }
