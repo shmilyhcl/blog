@@ -5,11 +5,39 @@ import {
   createSprint, listSprints, getSprint, updateSprint, deleteSprint,
   activateSprint, completeSprint, getBoardStats,
   createChecklistItem, listChecklistItems, updateChecklistItem, deleteChecklistItem,
+  getRun, getLogs, updateCardAgent,
 } from '../db/sqlite';
+import { buildTargetGoal, extractSummary, extractErrorMessage } from '../services/boardDispatch';
 
 const router = express.Router();
 
 const VALID_AGENT_TYPES = ['claude-developer', 'task-automation', 'story'];
+
+// ─── Dispatch watcher (in-process polling) ─────────────────────────────
+
+const watchers = new Map<string, NodeJS.Timeout>();
+
+function startDispatchWatcher(runId: string, cardId: string) {
+  if (watchers.has(runId)) return;
+  const timer = setInterval(() => {
+    const run = getRun(runId);
+    if (!run) return;
+    if (run.status === 'completed') {
+      clearInterval(timer);
+      watchers.delete(runId);
+      const logs = getLogs(runId);
+      const summary = extractSummary(logs);
+      updateCardAgent(cardId, { agent_status: 'completed', agent_summary: summary });
+    } else if (run.status === 'failed') {
+      clearInterval(timer);
+      watchers.delete(runId);
+      const logs = getLogs(runId);
+      const summary = extractErrorMessage(logs);
+      updateCardAgent(cardId, { agent_status: 'failed', agent_summary: summary });
+    }
+  }, 2000);
+  watchers.set(runId, timer);
+}
 
 // ─── Boards ────────────────────────────────────────────────────────────────
 
@@ -178,6 +206,44 @@ router.patch('/:boardId/cards/:cardId/checklist/:itemId', (req, res) => {
 router.delete('/:boardId/cards/:cardId/checklist/:itemId', (req, res) => {
   deleteChecklistItem(req.params.itemId);
   res.status(204).end();
+});
+
+// ─── Card → Agent Dispatch ───────────────────────────────────────────────
+
+router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
+  const boards = listBoards();
+  const board = boards.find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+  const cards = listCards(req.params.boardId);
+  const card = cards.find(c => c.id === req.params.id);
+  if (!card) return res.status(404).json({ error: 'card not found' });
+
+  const targetGoal = buildTargetGoal(card);
+  const port = Number(process.env.PORT) || 3000;
+
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/api/agent/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agentType: board.agent_type,
+        targetGoal,
+      }),
+    });
+    if (!r.ok) {
+      const text = await r.text();
+      return res.status(502).json({ error: `agent run start failed: ${text}` });
+    }
+    const data = await r.json();
+    const runId = data.run.id;
+
+    updateCardAgent(card.id, { agent_run_id: runId, agent_status: 'running', agent_summary: null });
+    startDispatchWatcher(runId, card.id);
+
+    res.json({ runId });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 export default router;
