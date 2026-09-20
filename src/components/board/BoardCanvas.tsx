@@ -1,0 +1,89 @@
+import React, { useMemo } from 'react';
+import { ResponsiveGridLayout, useContainerWidth, verticalCompactor } from 'react-grid-layout';
+import 'react-grid-layout/css/styles.css';
+import 'react-resizable/css/styles.css';
+import BoardCard from './BoardCard';
+import type { Card } from '../../types';
+
+interface LayoutItem {
+  i: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface Props {
+  cards: Card[];
+  onLayoutChange: (items: Array<{ id: string; grid_x: number; grid_y: number; grid_w: number; grid_h: number }>) => void;
+  onEditCard: (card: Card) => void;
+  onDeleteCard: (id: string) => void;
+}
+
+export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDeleteCard }: Props) {
+  const { width, containerRef, mounted } = useContainerWidth();
+
+  const layout: LayoutItem[] = useMemo(() => cards.map(c => ({
+    i: c.id,
+    x: c.grid_x,
+    y: c.grid_y,
+    w: c.grid_w,
+    h: c.grid_h,
+  })), [cards]);
+
+  const cardMap = useMemo(() => {
+    const m = new Map<string, Card>();
+    cards.forEach(c => m.set(c.id, c));
+    return m;
+  }, [cards]);
+
+  const handleLayoutChange = (newLayout: readonly LayoutItem[]) => {
+    // Only fire on user-initiated change — filter out no-op callbacks
+    const items = newLayout.map(l => {
+      const c = cardMap.get(l.i);
+      if (!c) return null;
+      // Only submit if something actually changed
+      if (c.grid_x === l.x && c.grid_y === l.y && c.grid_w === l.w && c.grid_h === l.h) return null;
+      return { id: l.i, grid_x: l.x, grid_y: l.y, grid_w: l.w, grid_h: l.h };
+    }).filter(Boolean) as Array<{ id: string; grid_x: number; grid_y: number; grid_w: number; grid_h: number }>;
+    if (items.length > 0) onLayoutChange(items);
+  };
+
+  if (cards.length === 0) {
+    return (
+      <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">
+        还没有卡片，点击工具栏「+ 新卡片」开始
+      </div>
+    );
+  }
+
+  return (
+    <div ref={containerRef} className="board-canvas flex-1">
+      {mounted && (
+        <ResponsiveGridLayout
+          className="board-canvas-grid"
+          width={width}
+          layouts={{ lg: layout }}
+          breakpoints={{ lg: 1200, md: 996, sm: 768, xs: 480, xxs: 0 }}
+          cols={{ lg: 12, md: 10, sm: 6, xs: 4, xxs: 2 }}
+          rowHeight={80}
+          dragConfig={{ enabled: true, handle: '.card-drag-handle', bounded: false, threshold: 3 }}
+          resizeConfig={{ enabled: true, handles: ['se'] }}
+          compactor={verticalCompactor}
+          margin={[12, 12]}
+          onLayoutChange={handleLayoutChange}
+        >
+          {cards.map(card => (
+            <div key={card.id}>
+              <BoardCard
+                card={card}
+                onEdit={onEditCard}
+                onDelete={onDeleteCard}
+              />
+            </div>
+          ))}
+        </ResponsiveGridLayout>
+      )}
+    </div>
+  );
+}
