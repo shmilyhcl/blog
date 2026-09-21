@@ -3,6 +3,7 @@ import { Play, FileText, CheckCircle, HelpCircle, Loader2, RefreshCw, XCircle, T
 import { AgentRun, AgentLog, CollectedItem } from '../types';
 import WorkingDirInput from './WorkingDirInput';
 import { confirmDialog, showToast } from './feedback';
+import PushToBoardButton from './board/PushToBoardButton';
 
 interface Agent2PanelProps {
   onRefreshStatus: () => void;
@@ -337,6 +338,12 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
                       >
                         ▶ 继续
                       </button>
+                    )}
+
+                    {(r.status === 'completed' || r.status === 'failed') && (
+                      <div onClick={(e) => e.stopPropagation()}>
+                        <PushToBoardButton runId={r.id} title={r.targetGoal} />
+                      </div>
                     )}
 
                     <button

@@ -49,5 +49,17 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     setRunId(data.runId);
   }, [boardId, card]);
 
-  return { dispatch, agentStatus, agentSummary, runId };
+  const fetchLogs = useCallback(async (): Promise<Array<{ sender?: string; message?: string; timestamp?: string }> | null> => {
+    if (!runId) return null;
+    try {
+      const r = await fetch(`/api/agent/runs/${runId}`);
+      if (!r.ok) return null;
+      const data = await r.json();
+      return data.logs || null;
+    } catch {
+      return null;
+    }
+  }, [runId]);
+
+  return { dispatch, agentStatus, agentSummary, runId, fetchLogs };
 }

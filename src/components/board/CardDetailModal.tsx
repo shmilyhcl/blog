@@ -6,6 +6,34 @@ import type { Board, Card, Sprint } from '../../types';
 import { useCardDispatch } from './hooks/useCardDispatch';
 import { useCardChecklist } from './hooks/useCardChecklist';
 
+const SENDER_TONES: Record<string, string> = {
+  result: 'text-emerald-700',
+  error: 'text-rose-700',
+  system: 'text-slate-500',
+  user: 'text-indigo-700',
+  assistant: 'text-slate-800',
+};
+
+function LogList({ logs, tone }: { logs: Array<{ sender?: string; message?: string; timestamp?: string }>; tone?: 'error' }) {
+  if (logs.length === 0) {
+    return <div className="mt-2 text-slate-400 italic text-[11px]">（无日志）</div>;
+  }
+  return (
+    <div className="mt-2 max-h-64 overflow-auto bg-slate-900 text-slate-100 rounded p-2 font-mono text-[11px] leading-snug">
+      {logs.map((l, i) => {
+        const sender = l.sender ?? '';
+        const color = tone === 'error' && sender === 'error' ? 'text-rose-400' : (SENDER_TONES[sender] ?? 'text-slate-300');
+        return (
+          <div key={i} className="flex gap-2">
+            <span className="text-slate-500 w-16 flex-shrink-0">{sender || '—'}</span>
+            <span className={`${color} whitespace-pre-wrap break-all flex-1`}>{l.message ?? ''}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 interface Props {
   card: Card;
   board: Board;
@@ -24,7 +52,9 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
   const [sprintId, setSprintId] = useState(card.sprint_id || '');
   const [previewMode, setPreviewMode] = useState(false);
   const [newItem, setNewItem] = useState('');
-  const { dispatch, agentStatus, agentSummary } = useCardDispatch(board.id, card);
+  const [logs, setLogs] = useState<Array<{ sender?: string; message?: string; timestamp?: string }> | null>(null);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const { dispatch, agentStatus, agentSummary, fetchLogs } = useCardDispatch(board.id, card);
   const { items, addItem, toggleItem, deleteItem } = useCardChecklist(board.id, card.id);
 
   const handleSave = async () => {
@@ -44,6 +74,15 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
     if (!newItem.trim()) return;
     await addItem(newItem.trim());
     setNewItem('');
+  };
+
+  const handleToggleLogs = async (open: boolean) => {
+    if (open && logs === null && !logsLoading) {
+      setLogsLoading(true);
+      const result = await fetchLogs();
+      setLogs(result ?? []);
+      setLogsLoading(false);
+    }
   };
 
   const doneCount = items.filter(i => i.done).length;
@@ -214,6 +253,14 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
                     {agentSummary}
                   </div>
                 )}
+                <details onToggle={e => handleToggleLogs((e.target as HTMLDetailsElement).open)} className="group">
+                  <summary className="cursor-pointer text-indigo-600 hover:text-indigo-800 select-none">
+                    {logsLoading ? '加载日志…' : '查看完整日志'}
+                  </summary>
+                  {logs !== null && (
+                    <LogList logs={logs} />
+                  )}
+                </details>
                 <button onClick={dispatch} className="text-indigo-600 hover:underline">再次执行</button>
               </div>
             )}
@@ -227,6 +274,14 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
                     {agentSummary}
                   </div>
                 )}
+                <details onToggle={e => handleToggleLogs((e.target as HTMLDetailsElement).open)} className="group">
+                  <summary className="cursor-pointer text-rose-600 hover:text-rose-800 select-none">
+                    {logsLoading ? '加载日志…' : '查看完整日志'}
+                  </summary>
+                  {logs !== null && (
+                    <LogList logs={logs} tone="error" />
+                  )}
+                </details>
                 <button onClick={dispatch} className="text-indigo-600 hover:underline">重试</button>
               </div>
             )}
