@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
-import { MessageSquare, X, Send, Trash2, Loader2, ChevronDown, ChevronUp } from 'lucide-react';
+import { MessageSquare, X, Send, Trash2, Loader2, ChevronDown, ChevronUp, Plus } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useBoardChat, type ChatMessage } from './hooks/useBoardChat';
@@ -14,7 +14,7 @@ export default function BoardChatDrawer({ boardId }: Props) {
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const { messages, isRunning, send, clear } = useBoardChat(boardId);
+  const { messages, sessionId, isRunning, send, clear, newSession } = useBoardChat(boardId);
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
@@ -81,13 +81,29 @@ export default function BoardChatDrawer({ boardId }: Props) {
             <div className="flex items-center gap-2">
               <MessageSquare className="w-4 h-4" />
               <h3 className="text-sm font-semibold">开发助手</h3>
-              {isRunning && (
+              {isRunning ? (
                 <span className="flex items-center gap-1 text-[10px] bg-white/20 px-1.5 py-0.5 rounded">
                   <Loader2 className="w-3 h-3 animate-spin" /> 运行中
+                </span>
+              ) : sessionId ? (
+                <span className="text-[10px] bg-white/20 px-1.5 py-0.5 rounded" title={`sessionId: ${sessionId.slice(0, 12)}…`}>
+                  连续会话
+                </span>
+              ) : (
+                <span className="text-[10px] bg-white/20 px-1.5 py-0.5 rounded">
+                  新会话
                 </span>
               )}
             </div>
             <div className="flex items-center gap-1">
+              <button
+                onClick={() => { if (!isRunning) newSession(); }}
+                disabled={isRunning}
+                className="p-1 hover:bg-white/20 rounded disabled:opacity-40"
+                title="开启新会话（保留历史，但 Claude 下次回复不带之前上下文）"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
               {messages.length > 0 && (
                 <button
                   onClick={() => { if (confirm('清空对话历史？')) clear(); }}
@@ -115,17 +131,31 @@ export default function BoardChatDrawer({ boardId }: Props) {
                 <div>
                   <p className="font-medium text-slate-600">连续对话开发助手</p>
                   <p className="mt-1">发送消息驱动 Claude 开发助手；同一会话内助手会记住之前的上下文。</p>
+                  <p className="mt-2 text-slate-500">点右上角 <span className="inline-flex items-center gap-0.5 bg-slate-200 text-slate-700 rounded px-1"><Plus className="w-3 h-3" /> +</span> 可开启新会话（清空上下文，历史保留）。</p>
                 </div>
               </div>
             ) : (
-              messages.map(m => (
-                <MessageBubble
-                  key={m.id}
-                  message={m}
-                  expanded={!!expandedLogs[m.id]}
-                  onToggleLogs={() => toggleLogs(m.id)}
-                />
-              ))
+              messages.map(m => {
+                if (m.role === 'divider') {
+                  return (
+                    <div key={m.id} className="flex items-center gap-2 py-1">
+                      <div className="flex-1 border-t border-dashed border-slate-300" />
+                      <span className="text-[10px] text-slate-400 px-1 whitespace-nowrap">
+                        {m.content}
+                      </span>
+                      <div className="flex-1 border-t border-dashed border-slate-300" />
+                    </div>
+                  );
+                }
+                return (
+                  <MessageBubble
+                    key={m.id}
+                    message={m}
+                    expanded={!!expandedLogs[m.id]}
+                    onToggleLogs={() => toggleLogs(m.id)}
+                  />
+                );
+              })
             )}
           </div>
 

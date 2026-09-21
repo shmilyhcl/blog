@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 
 export interface ChatMessage {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'divider';
   content: string;
   runId?: string;
   status: 'sending' | 'running' | 'completed' | 'failed';
@@ -186,7 +186,21 @@ export function useBoardChat(boardId: string | null) {
     }
   }, [boardId, stopPolling]);
 
-  return { messages, sessionId, isRunning, send, clear };
+  const newSession = useCallback(() => {
+    if (isRunning) return;
+    const divider: ChatMessage = {
+      id: `d_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      role: 'divider',
+      content: '新会话开始 — Claude 将不携带之前的上下文',
+      status: 'completed',
+      logs: [],
+      createdAt: new Date().toISOString(),
+    };
+    setMessages(prev => [...prev, divider]);
+    setSessionId(null);
+  }, [isRunning]);
+
+  return { messages, sessionId, isRunning, send, clear, newSession };
 }
 
 function extractAssistantContent(logs: Array<{ sender: string; message: string }>): string {
