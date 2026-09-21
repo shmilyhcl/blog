@@ -9,6 +9,7 @@ import BoardCanvas from './BoardCanvas';
 import SprintSidebar from './SprintSidebar';
 import SprintTimeline from './SprintTimeline';
 import CardDetailModal from './CardDetailModal';
+import BoardChatDrawer from './BoardChatDrawer';
 import type { BoardAgentType, Card } from '../../types';
 
 export default function BoardWorkspace() {
@@ -193,6 +194,7 @@ export default function BoardWorkspace() {
           }}
         />
       )}
+      <BoardChatDrawer boardId={activeBoard?.id ?? null} />
     </div>
   );
 }
