@@ -12,6 +12,36 @@ describe('buildTargetGoal', () => {
   it('handles empty description', () => {
     expect(buildTargetGoal({ title: 'Fix bug', description: '' })).toBe('Fix bug');
   });
+  it('appends checklist and acceptance blocks', () => {
+    const goal = buildTargetGoal({
+      title: '实现登录', description: null,
+      checklist: [{ title: '写路由' }, { title: '写测试' }],
+      acceptance: ['支持登录'],
+    });
+    expect(goal).toContain('【待办清单】');
+    expect(goal).toContain('1. 写路由');
+    expect(goal).toContain('【验收标准');
+    expect(goal).toContain('1. 支持登录');
+  });
+  it('injects unmet criteria from the previous acceptance round', () => {
+    const goal = buildTargetGoal({
+      title: '实现登录', description: null,
+      acceptance_results: [
+        { criterion: '支持登录', passed: true },
+        { criterion: '支持登出', passed: false, reason: '未实现' },
+      ],
+    });
+    expect(goal).toContain('【上一轮验收未通过');
+    expect(goal).toContain('支持登出（未实现）');
+    expect(goal).not.toContain('支持登录');
+  });
+  it('omits the failed-criteria block when all passed', () => {
+    const goal = buildTargetGoal({
+      title: '实现登录', description: null,
+      acceptance_results: [{ criterion: '支持登录', passed: true }],
+    });
+    expect(goal).not.toContain('上一轮验收未通过');
+  });
 });
 
 describe('extractSummary', () => {

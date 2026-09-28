@@ -10,12 +10,15 @@ import SprintSidebar from './SprintSidebar';
 import SprintTimeline from './SprintTimeline';
 import CardDetailModal from './CardDetailModal';
 import BoardChatDrawer from './BoardChatDrawer';
-import type { BoardAgentType, Card } from '../../types';
+import SourcesModal from './SourcesModal';
+import ShortcutsHelp from './ShortcutsHelp';
+import { showToast } from '../feedback';
+import type { BoardAgentType, Card, CardStatus } from '../../types';
 
 export default function BoardWorkspace() {
   const { boards, activeBoard, activeBoardId, setActiveBoardId,
           createBoard, updateBoard, deleteBoard, loading } = useBoards();
-  const { cards, createCard, updateCard, deleteCard, saveLayout } = useCards(activeBoardId);
+  const { cards, createCard, updateCard, deleteCard, saveLayout, refresh } = useCards(activeBoardId);
   const { sprints } = useSprints(activeBoardId);
   const { stats } = useBoardStats(activeBoardId);
   const [editingCard, setEditingCard] = useState<Card | null>(null);
@@ -23,6 +26,8 @@ export default function BoardWorkspace() {
   const [filter, setFilter] = useState<Filter>(EMPTY_FILTER);
   const [showSidebar, setShowSidebar] = useState(true);
   const [showTimeline, setShowTimeline] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [showSources, setShowSources] = useState(false);
   const newCardInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const newCardButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -32,26 +37,71 @@ export default function BoardWorkspace() {
   }, [saveLayout]);
 
   const handleAddCard = useCallback(async (title: string) => {
-    await createCard({ title, sprint_id: selectedSprintId ?? undefined });
+    try {
+      await createCard({ title, sprint_id: selectedSprintId ?? undefined });
+      showToast('卡片已创建', 'success');
+    } catch (err: any) {
+      showToast(`创建卡片失败：${err?.message || err}`, 'error');
+    }
   }, [createCard, selectedSprintId]);
 
+  const handleCardStatus = useCallback(async (card: Card, status: CardStatus) => {
+    if (card.status === status) return;
+    try {
+      await updateCard(card.id, { status });
+    } catch (err: any) {
+      showToast(`状态更新失败：${err?.message || err}`, 'error');
+    }
+  }, [updateCard]);
+
   const handleCreateBoard = useCallback(async (input: { title: string; agent_type: BoardAgentType }) => {
-    await createBoard(input);
+    try {
+      await createBoard(input);
+    } catch (err: any) {
+      showToast(`创建项目失败：${err?.message || err}`, 'error');
+    }
   }, [createBoard]);
 
   const handleDeleteBoard = useCallback(async (id: string) => {
-    await deleteBoard(id);
+    try {
+      await deleteBoard(id);
+      showToast('项目已删除', 'success');
+    } catch (err: any) {
+      showToast(`删除项目失败：${err?.message || err}`, 'error');
+    }
   }, [deleteBoard]);
 
   const handleRenameBoard = useCallback(async (title: string) => {
     if (!activeBoard) return;
-    await updateBoard(activeBoard.id, { title });
+    try {
+      await updateBoard(activeBoard.id, { title });
+    } catch (err: any) {
+      showToast(`重命名失败：${err?.message || err}`, 'error');
+    }
   }, [activeBoard, updateBoard]);
 
   const handleChangeAgent = useCallback(async (agent_type: BoardAgentType) => {
     if (!activeBoard) return;
-    await updateBoard(activeBoard.id, { agent_type });
+    try {
+      await updateBoard(activeBoard.id, { agent_type });
+    } catch (err: any) {
+      showToast(`切换 Agent 失败：${err?.message || err}`, 'error');
+    }
   }, [activeBoard, updateBoard]);
+
+  const clearAllFilters = useCallback(() => {
+    setFilter(EMPTY_FILTER);
+    setSelectedSprintId(null);
+  }, []);
+
+  // Open the new-card input (or click the toggle button when the input is not mounted)
+  const focusNewCard = useCallback(() => {
+    if (newCardInputRef.current) {
+      newCardInputRef.current.focus();
+    } else {
+      newCardButtonRef.current?.click();
+    }
+  }, []);
 
   // When the active board changes, clear filters
   useEffect(() => {
@@ -78,12 +128,23 @@ export default function BoardWorkspace() {
     });
   }, [cards, selectedSprintId, filter]);
 
+  const isFiltered = selectedSprintId !== null
+    || Boolean(filter.query.trim() || filter.status || filter.priority !== '' || filter.tags.trim());
+
   // Keyboard shortcuts
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isInput = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || (target?.getAttribute('contenteditable') === 'true');
       if (isInput) return;
+
+      if (showHelp) {
+        if (e.key === 'Escape' || e.key === '?') {
+          e.preventDefault();
+          setShowHelp(false);
+        }
+        return;
+      }
 
       if (editingCard) {
         if (e.key === 'Escape') {
@@ -93,13 +154,12 @@ export default function BoardWorkspace() {
         return;
       }
 
+      // Don't hijack browser/editor combos like Cmd+R, Cmd+S
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
       if (e.key === 'n') {
         e.preventDefault();
-        if (newCardInputRef.current) {
-          newCardInputRef.current.focus();
-        } else {
-          newCardButtonRef.current?.click();
-        }
+        focusNewCard();
       } else if (e.key === 's') {
         e.preventDefault();
         setShowSidebar(v => !v);
@@ -109,13 +169,14 @@ export default function BoardWorkspace() {
       } else if (e.key === '/') {
         e.preventDefault();
         searchInputRef.current?.focus();
-      } else if (e.key === '?' ) {
-        // no-op: placeholder for future help
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setShowHelp(true);
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [editingCard]);
+  }, [editingCard, showHelp, focusNewCard]);
 
   if (loading) {
     return <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">加载中…</div>;
@@ -155,7 +216,10 @@ export default function BoardWorkspace() {
         filter={filter}
         onFilterChange={setFilter}
         newCardInputRef={newCardInputRef}
+        newCardButtonRef={newCardButtonRef}
         searchInputRef={searchInputRef}
+        resultCount={{ shown: filteredCards.length, total: cards.length }}
+        onOpenSources={() => setShowSources(true)}
       />
       <div className="flex-1 flex min-h-0">
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -165,6 +229,10 @@ export default function BoardWorkspace() {
               onLayoutChange={handleLayoutChange}
               onEditCard={setEditingCard}
               onDeleteCard={deleteCard}
+              onStatusChange={handleCardStatus}
+              isFiltered={isFiltered}
+              onClearFilter={clearAllFilters}
+              onAddClick={focusNewCard}
             />
           </div>
           {showTimeline && (
@@ -192,7 +260,14 @@ export default function BoardWorkspace() {
           onDelete={async (id) => {
             await deleteCard(id);
           }}
+          onUpdateBoard={async (patch) => {
+            await updateBoard(activeBoard.id, patch);
+          }}
         />
+      )}
+      {showHelp && <ShortcutsHelp onClose={() => setShowHelp(false)} />}
+      {showSources && activeBoard && (
+        <SourcesModal boardId={activeBoard.id} onClose={() => setShowSources(false)} onImported={() => refresh()} />
       )}
       <BoardChatDrawer boardId={activeBoard?.id ?? null} />
     </div>

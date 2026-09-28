@@ -527,11 +527,23 @@ export default function StoryWorkflow({ runId, runTitle }: { runId: string; runT
       const data = await res.json();
       if (!res.ok || !data.jobId) throw new Error(data.error || '导出任务创建失败');
 
-      // Poll the background job — chapter generation takes minutes per chapter
+      // Poll the background job — chapter generation takes minutes per chapter.
+      // 404 exits the loop instead of spinning forever (job evicted/expired);
+      // the user can re-export — already-generated chapters are skipped.
+      let missedPolls = 0;
       for (;;) {
         await new Promise(r => setTimeout(r, 2000));
         const jobRes = await fetch(`/api/story/export-novel/${data.jobId}`);
-        if (!jobRes.ok) throw new Error('导出任务查询失败');
+        if (!jobRes.ok) {
+          missedPolls++;
+          if (jobRes.status === 404 || missedPolls >= 5) {
+            throw new Error(jobRes.status === 404
+              ? '导出任务已失效（可能因服务器重启），请重新导出——已生成的章节会自动跳过'
+              : '导出任务查询连续失败，请重新导出');
+          }
+          continue;
+        }
+        missedPolls = 0;
         const job = await jobRes.json();
 
         const progressText = job.status === 'running'

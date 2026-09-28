@@ -15,11 +15,24 @@ import {
   createStoryNode, getStoryNodes,
   getStoryWorkflow, createStoryWorkflow, updateStoryWorkflow, deleteStoryWorkflow,
   getTechTemplates, getTechTemplateByKey, createTechTemplate, updateTechTemplate, deleteTechTemplate,
-  getSetting
+  getSetting, setSetting
 } from '../db/sqlite';
 import { callUnifiedLlm } from '../llm';
 
 const router = express.Router();
+
+// All story file writes are contained to the assets root. Client-supplied
+// paths (save-chapter filename/workingDir, export-novel outputPath) are
+// untrusted — path.join would otherwise allow "../../" traversal.
+const STORY_OUTPUT_ROOT = path.resolve(process.cwd(), 'assets');
+
+function resolveStoryOutputPath(...segments: string[]): string | null {
+  const resolved = path.resolve(STORY_OUTPUT_ROOT, ...segments);
+  if (resolved !== STORY_OUTPUT_ROOT && !resolved.startsWith(STORY_OUTPUT_ROOT + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
 
 // ─── File Upload Setup ────────────────────────────────────────────────────
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
@@ -385,8 +398,14 @@ router.post('/api/story/save-chapter', async (req, res) => {
   if (!content || !filename) return res.status(400).json({ error: 'content and filename required' });
 
   try {
-    const dir = workingDir || 'assets';
-    const fullPath = path.join(process.cwd(), dir, filename);
+    // Basename the filename and contain the dir to STORY_OUTPUT_ROOT —
+    // both values are client-supplied.
+    const safeName = path.basename(String(filename));
+    if (!safeName || safeName === '.' || safeName === '..') {
+      return res.status(400).json({ error: 'invalid filename' });
+    }
+    const fullPath = resolveStoryOutputPath(workingDir || 'assets', safeName);
+    if (!fullPath) return res.status(400).json({ error: 'path escapes the story output root' });
     fs.mkdirSync(path.dirname(fullPath), { recursive: true });
     fs.writeFileSync(fullPath, content, 'utf8');
     res.json({ success: true, path: fullPath });
@@ -515,9 +534,24 @@ interface NovelExportJob {
 
 const novelExportJobs = new Map<string, NovelExportJob>();
 const MAX_NOVEL_EXPORT_JOBS = 20;
+const NOVEL_JOB_INDEX_KEY = 'novelJobIndex';
+
+function persistNovelJob(job: NovelExportJob): void {
+  try {
+    setSetting(`novelJob_${job.id}`, JSON.stringify(job));
+    const ids = JSON.parse(getSetting(NOVEL_JOB_INDEX_KEY, '[]')) as string[];
+    if (!ids.includes(job.id)) {
+      ids.push(job.id);
+      // Bound the index the same way the memory map is bounded.
+      while (ids.length > MAX_NOVEL_EXPORT_JOBS * 2) ids.shift();
+      setSetting(NOVEL_JOB_INDEX_KEY, JSON.stringify(ids));
+    }
+  } catch { /* persistence is best-effort */ }
+}
 
 function rememberNovelJob(job: NovelExportJob): void {
   novelExportJobs.set(job.id, job);
+  persistNovelJob(job);
   // Evict oldest finished jobs beyond the cap
   const finished = [...novelExportJobs.values()]
     .filter(j => j.status !== 'running')
@@ -527,6 +561,33 @@ function rememberNovelJob(job: NovelExportJob): void {
     if (oldest) novelExportJobs.delete(oldest.id);
   }
 }
+
+/**
+ * Hydrate jobs persisted by a previous process. Any job that was mid-run when
+ * the server died is marked failed — the export loop is gone — but the client
+ * sees a real terminal state instead of polling a 404 forever, and re-export
+ * skips already-generated chapters.
+ */
+function loadPersistedNovelJobs(): void {
+  try {
+    const ids = JSON.parse(getSetting(NOVEL_JOB_INDEX_KEY, '[]')) as string[];
+    for (const id of ids) {
+      const raw = getSetting(`novelJob_${id}`, '');
+      if (!raw) continue;
+      try {
+        const job = JSON.parse(raw) as NovelExportJob;
+        if (job.status === 'running') {
+          job.status = 'failed';
+          job.error = '服务器重启导致任务中断。重新导出会自动跳过已生成的章节。';
+          job.finishedAt = job.finishedAt || new Date().toISOString();
+          persistNovelJob(job);
+        }
+        novelExportJobs.set(job.id, job);
+      } catch { /* corrupt entry — skip */ }
+    }
+  } catch { /* no index yet */ }
+}
+loadPersistedNovelJobs();
 
 router.get('/api/story/export-novel/:jobId', (req, res) => {
   const job = novelExportJobs.get(req.params.jobId);
@@ -558,6 +619,7 @@ router.post('/api/story/export-novel', (req, res) => {
       job.status = 'failed';
       job.error = e?.message || String(e);
       job.finishedAt = new Date().toISOString();
+      persistNovelJob(job);
     });
 
   res.status(202).json({ jobId: job.id, status: job.status });
@@ -578,7 +640,16 @@ async function runNovelExport(job: NovelExportJob, params: NovelExportParams): P
   try {
     const model = getSetting('selectedModel', 'agnes-2.0-flash');
 
-    const fullDir = path.isAbsolute(outputPath) ? outputPath : path.join(process.cwd(), outputPath);
+    // The client echoes back a server-generated path; treat it as untrusted
+    // and contain it under the story output root regardless.
+    const fullDir = resolveStoryOutputPath(outputPath.startsWith('/') ? path.relative(STORY_OUTPUT_ROOT, outputPath) : outputPath);
+    if (!fullDir) {
+      job.status = 'failed';
+      job.error = 'outputPath escapes the story output root';
+      job.finishedAt = new Date().toISOString();
+      persistNovelJob(job);
+      return;
+    }
     fs.mkdirSync(fullDir, { recursive: true });
     job.outputPath = fullDir;
 
@@ -660,6 +731,7 @@ async function runNovelExport(job: NovelExportJob, params: NovelExportParams): P
         fs.writeFileSync(chapterPath, `# 第${ch.number}章 ${ch.title}\n\n${chapterContent}`, 'utf8');
         allContent += `\n\n# 第${ch.number}章 ${ch.title}\n\n${chapterContent}\n\n---\n`;
         job.generatedChapters.push(ch.number);
+        persistNovelJob(job); // per-chapter progress survives restarts
       } catch (e: any) {
         console.error(`[export-novel] Chapter ${ch.number} failed:`, e.message);
         // Continue with remaining chapters instead of failing entirely
@@ -673,10 +745,12 @@ async function runNovelExport(job: NovelExportJob, params: NovelExportParams): P
 
     job.status = 'completed';
     job.finishedAt = new Date().toISOString();
+    persistNovelJob(job);
   } catch (e: any) {
     job.status = 'failed';
     job.error = e?.message || String(e);
     job.finishedAt = new Date().toISOString();
+    persistNovelJob(job);
   }
 }
 

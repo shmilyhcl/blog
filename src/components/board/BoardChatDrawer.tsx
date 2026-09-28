@@ -1,11 +1,19 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
-import { MessageSquare, X, Send, Trash2, Loader2, ChevronDown, ChevronUp, Plus } from 'lucide-react';
+import { MessageSquare, X, Send, Trash2, Loader2, ChevronDown, ChevronUp, Plus, Bot, BookOpen, Save } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useBoardChat, type ChatMessage } from './hooks/useBoardChat';
+import { confirmDialog, showToast } from '../feedback';
 
 interface Props {
   boardId: string | null;
+}
+
+interface ModelMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  pending?: boolean;
 }
 
 export default function BoardChatDrawer({ boardId }: Props) {
@@ -14,14 +22,29 @@ export default function BoardChatDrawer({ boardId }: Props) {
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const { messages, sessionId, isRunning, send, clear, newSession } = useBoardChat(boardId);
+  // 'claude' → supervised CLI session; 'model' → stateless model-config chat
+  const [mode, setMode] = useState<'claude' | 'model'>('claude');
+  const [useKnowledge, setUseKnowledge] = useState(false);
+  const [modelMessages, setModelMessages] = useState<ModelMessage[]>([]);
+  const [modelBusy, setModelBusy] = useState(false);
 
-  // Auto-scroll to bottom on new messages
+  const busy = mode === 'claude' ? isRunning : modelBusy;
+
+  // Only auto-scroll when the user is already near the bottom, so reading
+  // history isn't interrupted by streaming updates
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  };
+
   useEffect(() => {
-    if (scrollRef.current) {
+    if (stickToBottomRef.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages]);
+  }, [messages, modelMessages]);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -31,9 +54,57 @@ export default function BoardChatDrawer({ boardId }: Props) {
     }
   }, [draft]);
 
+  const sendViaModel = async (text: string) => {
+    const userMsg: ModelMessage = { id: `u-${Date.now()}`, role: 'user', content: text };
+    const assistantMsg: ModelMessage = { id: `a-${Date.now()}`, role: 'assistant', content: '', pending: true };
+    const history = [...modelMessages, userMsg];
+    setModelMessages(history.concat(assistantMsg));
+    setModelBusy(true);
+    try {
+      const r = await fetch('/api/assistant/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: history.map(m => ({ role: m.role, content: m.content })),
+          useKnowledge,
+        }),
+      });
+      const d = await r.json();
+      assistantMsg.content = r.ok ? d.reply : `调用失败：${d.error || r.status}`;
+    } catch (e: any) {
+      assistantMsg.content = `调用失败：${e?.message || e}`;
+    } finally {
+      assistantMsg.pending = false;
+      setModelMessages(prev => prev.map(m => (m.id === assistantMsg.id ? assistantMsg : m)));
+      setModelBusy(false);
+    }
+  };
+
+  // Distill an assistant answer into a board card (title = first line).
+  const saveModelMessageAsCard = async (m: ModelMessage) => {
+    if (!boardId || !m.content) return;
+    const firstLine = m.content.split('\n').find(l => l.trim()) || '新任务';
+    const title = firstLine.replace(/^[#*\-\s]+/, '').slice(0, 60) || '新任务';
+    try {
+      const r = await fetch(`/api/boards/${boardId}/cards`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, description: m.content }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      showToast('已存为看板卡片', 'success');
+    } catch (e: any) {
+      showToast(`存为卡片失败：${e?.message || e}`, 'error');
+    }
+  };
+
   const handleSend = () => {
-    if (!draft.trim() || isRunning) return;
-    send(draft);
+    if (!draft.trim() || busy) return;
+    if (mode === 'claude') {
+      send(draft);
+    } else {
+      sendViaModel(draft.trim());
+    }
     setDraft('');
   };
 
@@ -48,9 +119,23 @@ export default function BoardChatDrawer({ boardId }: Props) {
     setExpandedLogs(prev => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const handleClear = async () => {
+    if (isRunning) return;
+    const ok = await confirmDialog({
+      title: '清空对话历史？',
+      message: '当前会话的消息记录将被移除。',
+      danger: true,
+      confirmText: '清空',
+    });
+    if (ok) clear();
+  };
+
   const pendingCount = useMemo(() =>
     messages.filter(m => m.status === 'running' || m.status === 'sending').length,
   [messages]);
+
+  // Rendered transcript depends on the active mode.
+  const renderedModelMessages = modelMessages;
 
   if (!boardId) return null;
 
@@ -80,34 +165,63 @@ export default function BoardChatDrawer({ boardId }: Props) {
           <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-gradient-to-r from-indigo-600 to-indigo-500 text-white rounded-tl-xl">
             <div className="flex items-center gap-2">
               <MessageSquare className="w-4 h-4" />
-              <h3 className="text-sm font-semibold">开发助手</h3>
-              {isRunning ? (
-                <span className="flex items-center gap-1 text-[10px] bg-white/20 px-1.5 py-0.5 rounded">
-                  <Loader2 className="w-3 h-3 animate-spin" /> 运行中
-                </span>
-              ) : sessionId ? (
-                <span className="text-[10px] bg-white/20 px-1.5 py-0.5 rounded" title={`sessionId: ${sessionId.slice(0, 12)}…`}>
-                  连续会话
-                </span>
+              <select
+                value={mode}
+                onChange={e => setMode(e.target.value as 'claude' | 'model')}
+                className="text-xs font-semibold bg-transparent text-white outline-none cursor-pointer [&>option]:text-slate-800"
+                title="选择会话模式"
+              >
+                <option value="claude">开发助手（Claude CLI 会话）</option>
+                <option value="model">AI 会话（模型配置）</option>
+              </select>
+              {mode === 'claude' ? (
+                isRunning ? (
+                  <span className="flex items-center gap-1 text-[10px] bg-white/20 px-1.5 py-0.5 rounded">
+                    <Loader2 className="w-3 h-3 animate-spin" /> 运行中
+                  </span>
+                ) : sessionId ? (
+                  <span className="text-[10px] bg-white/20 px-1.5 py-0.5 rounded" title={`sessionId: ${sessionId.slice(0, 12)}…`}>
+                    连续会话
+                  </span>
+                ) : (
+                  <span className="text-[10px] bg-white/20 px-1.5 py-0.5 rounded">新会话</span>
+                )
               ) : (
-                <span className="text-[10px] bg-white/20 px-1.5 py-0.5 rounded">
-                  新会话
-                </span>
+                <button
+                  onClick={() => setUseKnowledge(v => !v)}
+                  className={`flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded ${useKnowledge ? 'bg-white text-indigo-600' : 'bg-white/20'}`}
+                  title="开启后先检索外部知识库（MetaRag），把相关内容注入回答"
+                >
+                  <BookOpen className="w-3 h-3" /> 知识库{useKnowledge ? '开' : '关'}
+                </button>
               )}
             </div>
             <div className="flex items-center gap-1">
-              <button
-                onClick={() => { if (!isRunning) newSession(); }}
-                disabled={isRunning}
-                className="p-1 hover:bg-white/20 rounded disabled:opacity-40"
-                title="开启新会话（保留历史，但 Claude 下次回复不带之前上下文）"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-              {messages.length > 0 && (
+              {mode === 'claude' && (
                 <button
-                  onClick={() => { if (confirm('清空对话历史？')) clear(); }}
-                  className="p-1 hover:bg-white/20 rounded"
+                  onClick={() => { if (!isRunning) newSession(); }}
+                  disabled={isRunning}
+                  className="p-1 hover:bg-white/20 rounded disabled:opacity-40"
+                  title="开启新会话（保留历史，但 Claude 下次回复不带之前上下文）"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {mode === 'model' && modelMessages.length > 0 && (
+                <button
+                  onClick={() => setModelMessages([])}
+                  disabled={modelBusy}
+                  className="p-1 hover:bg-white/20 rounded disabled:opacity-40"
+                  title="清空模型会话"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {mode === 'claude' && messages.length > 0 && (
+                <button
+                  onClick={handleClear}
+                  disabled={isRunning}
+                  className="p-1 hover:bg-white/20 rounded disabled:opacity-40"
                   title="清空历史"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -124,8 +238,48 @@ export default function BoardChatDrawer({ boardId }: Props) {
           </div>
 
           {/* Messages */}
-          <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 py-3 space-y-3 bg-slate-50">
-            {messages.length === 0 ? (
+          <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto px-3 py-3 space-y-3 bg-slate-50">
+            {mode === 'model' ? (
+              renderedModelMessages.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-slate-400 text-xs text-center px-6 gap-3">
+                  <Bot className="w-10 h-10 text-slate-300" />
+                  <div>
+                    <p className="font-medium text-slate-600">AI 会话（模型配置）</p>
+                    <p className="mt-1">直接使用系统设置里的 LLM 供应商对话，无副作用、不创建运行。</p>
+                    <p className="mt-2 text-slate-500">开启「知识库」后会先检索 MetaRag 外部知识库再回答。</p>
+                  </div>
+                </div>
+              ) : (
+                renderedModelMessages.map(m => (
+                  <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                    <div className={`max-w-[85%] ${m.role === 'user' ? 'order-2' : ''}`}>
+                      <div className={`rounded-lg px-3 py-2 text-sm ${
+                        m.role === 'user' ? 'bg-indigo-600 text-white' : 'bg-white border border-slate-200 text-slate-800'
+                      }`}>
+                        {m.role === 'user' ? (
+                          <div className="whitespace-pre-wrap break-words">{m.content}</div>
+                        ) : m.pending ? (
+                          <div className="text-slate-400 italic flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> 思考中…</div>
+                        ) : (
+                          <div className="prose prose-sm max-w-none text-slate-800">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                          </div>
+                        )}
+                      </div>
+                      {m.role === 'assistant' && !m.pending && m.content && !m.content.startsWith('调用失败') && (
+                        <button
+                          onClick={() => saveModelMessageAsCard(m)}
+                          className="text-[10px] text-slate-500 hover:text-indigo-700 mt-1 px-1 flex items-center gap-0.5"
+                          title="把这条回答存为看板卡片（标题取首行）"
+                        >
+                          <Save className="w-3 h-3" /> 存为卡片
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )
+            ) : messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-slate-400 text-xs text-center px-6 gap-3">
                 <MessageSquare className="w-10 h-10 text-slate-300" />
                 <div>
@@ -167,8 +321,7 @@ export default function BoardChatDrawer({ boardId }: Props) {
                 value={draft}
                 onChange={e => setDraft(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder={isRunning ? '助手正在响应…' : '输入开发任务，Enter 发送 / Shift+Enter 换行'}
-                disabled={isRunning}
+                placeholder={busy ? '助手正在响应…可先输入下一条' : '输入消息，Enter 发送 / Shift+Enter 换行'}
                 rows={1}
                 className="flex-1 text-sm border border-slate-300 rounded-lg px-3 py-2 resize-none focus:outline-none focus:border-indigo-400 disabled:bg-slate-50 disabled:text-slate-400"
               />

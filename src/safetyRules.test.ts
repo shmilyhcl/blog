@@ -95,18 +95,17 @@ describe('evaluateToolSafety', () => {
       expect(verdict.decision).toBe('allow');
     });
 
-    it('allows node', () => {
-      const verdict = evaluateToolSafety('Bash', { command: 'node app.js' });
-      expect(verdict.decision).toBe('allow');
+    it('routes bare node/python/echo to uncertain (interpreter prefixes removed)', () => {
+      // Interpreters and echo/printf were dropped from the whitelist: they can
+      // execute arbitrary inline code or launder encoded payloads.
+      for (const cmd of ['node app.js', 'python3 train.py', 'echo hello']) {
+        const verdict = evaluateToolSafety('Bash', { command: cmd });
+        expect(verdict.decision).toBe('uncertain');
+      }
     });
 
-    it('allows python', () => {
-      const verdict = evaluateToolSafety('Bash', { command: 'python3 train.py' });
-      expect(verdict.decision).toBe('allow');
-    });
-
-    it('allows echo', () => {
-      const verdict = evaluateToolSafety('Bash', { command: 'echo hello' });
+    it('still allows pytest via python -m', () => {
+      const verdict = evaluateToolSafety('Bash', { command: 'python3 -m pytest -q' });
       expect(verdict.decision).toBe('allow');
     });
 

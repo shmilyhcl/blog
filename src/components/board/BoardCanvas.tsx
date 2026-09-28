@@ -1,9 +1,10 @@
 import React, { useMemo } from 'react';
+import { SearchX, Plus } from 'lucide-react';
 import { ResponsiveGridLayout, useContainerWidth, verticalCompactor } from 'react-grid-layout';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import BoardCard from './BoardCard';
-import type { Card } from '../../types';
+import type { Card, CardStatus } from '../../types';
 
 interface LayoutItem {
   i: string;
@@ -17,10 +18,15 @@ interface Props {
   cards: Card[];
   onLayoutChange: (items: Array<{ id: string; grid_x: number; grid_y: number; grid_w: number; grid_h: number }>) => void;
   onEditCard: (card: Card) => void;
-  onDeleteCard: (id: string) => void;
+  onDeleteCard: (id: string) => Promise<void> | void;
+  onStatusChange?: (card: Card, status: CardStatus) => void;
+  /** 筛选条件生效中：空结果应提示“无匹配”而不是“没有卡片” */
+  isFiltered?: boolean;
+  onClearFilter?: () => void;
+  onAddClick?: () => void;
 }
 
-export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDeleteCard }: Props) {
+export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDeleteCard, onStatusChange, isFiltered, onClearFilter, onAddClick }: Props) {
   const { width, containerRef, mounted } = useContainerWidth();
 
   const layout: LayoutItem[] = useMemo(() => cards.map(c => ({
@@ -50,9 +56,33 @@ export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDelet
   };
 
   if (cards.length === 0) {
+    if (isFiltered) {
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-sm gap-3">
+          <SearchX className="w-10 h-10 text-slate-300" />
+          <span>没有匹配的卡片，试试调整筛选条件</span>
+          {onClearFilter && (
+            <button
+              onClick={onClearFilter}
+              className="text-xs text-indigo-600 hover:text-indigo-800 border border-indigo-200 hover:border-indigo-300 bg-indigo-50 rounded px-3 py-1.5"
+            >
+              清除筛选
+            </button>
+          )}
+        </div>
+      );
+    }
     return (
-      <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">
-        还没有卡片，点击工具栏「+ 新卡片」开始
+      <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-sm gap-3">
+        <span>还没有卡片</span>
+        {onAddClick && (
+          <button
+            onClick={onAddClick}
+            className="flex items-center gap-1 text-sm bg-indigo-600 text-white rounded px-3 py-1.5 hover:bg-indigo-700"
+          >
+            <Plus className="w-3.5 h-3.5" /> 新卡片
+          </button>
+        )}
       </div>
     );
   }
@@ -79,6 +109,7 @@ export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDelet
                 card={card}
                 onEdit={onEditCard}
                 onDelete={onDeleteCard}
+                onStatusChange={onStatusChange}
               />
             </div>
           ))}

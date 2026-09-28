@@ -12,7 +12,7 @@ import { ensureGitRepo, commitRunChanges, generateVerificationCommand, runVerifi
 import {
   callUnifiedLlm, selectModelForTask, getGenAi,
   safeJsonParse, extractJsonFromLlm, getFallbackProvider,
-  llmFailureCount, MAX_LLM_FAILURES_BEFORE_FALLBACK
+  handleLlmFailure, MAX_LLM_FAILURES_BEFORE_FALLBACK
 } from './llm';
 // Canonical metrics / todo modules
 import { trackApiCall, trackTokens, trackCost, trackRunOutcome, trackPoolHit, trackPoolMiss, trackRoundDuration, getMetrics } from './agent/metrics';
@@ -535,16 +535,19 @@ function safePath(baseDir: string, filePath: string): string | null {
   return resolved;
 }
 
-/**
- * Check if a source→dest copy is safe (both within baseDir).
- * Returns { src, dest } if valid, or null if either path escapes.
- */
-function safeCopy(baseDir: string, srcPath: string, destPath: string): { src: string; dest: string } | null {
-  // src might be in a temp dir, so only validate dest
-  const safeDest = safePath(baseDir, destPath);
-  if (!safeDest) return null;
-  // src should exist - if it's outside baseDir (temp dir), that's ok for reading
-  return { src: path.resolve(srcPath), dest: safeDest };
+// ─── Parallel merge mutex ────────────────────────────────────────────────────
+// All parallel sub-task agents merge into the same main repo. A module-level
+// promise chain serializes each `git apply + commit` critical section so
+// concurrent agents can't race on the git index.
+let mergeChain: Promise<void> = Promise.resolve();
+
+function withMergeLock<T>(fn: () => Promise<T>): Promise<T> {
+  const result = mergeChain.then(fn, fn);
+  mergeChain = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
 }
 
 /** Generate a compact summary of old log entries */
@@ -627,51 +630,12 @@ export function unregisterMonitoredRun(runId: string): void {
   _monitoredRuns.delete(runId);
 }
 
-// ─── Generic Agent Step Helpers (Reduce Duplicate Code) ──────────────────────
+// ─── Generic Agent Step Helpers ──────────────────────────────────────────────
 
-/** Result of a limits check — null means "continue", string means "concluded with reason" */
-interface LimitsResult {
-  shouldStop: boolean;
-  reason?: string;
-  status?: 'completed' | 'failed';
-}
-
-/**
- * Check time/chat/token limits for a run. Returns shouldStop=true if limits exceeded.
- */
-function checkLimits(run: AgentRun): LimitsResult {
-  const elapsed = (Date.now() - new Date(run.createdAt).getTime()) / 1000;
-  if (elapsed >= run.maxTime) {
-    return { shouldStop: true, status: 'failed', reason: `MAX execution time limit of ${run.maxTime}s exceeded.` };
-  }
-  if (run.currentChats >= run.maxChats) {
-    // 动态轮次：如果还有子任务待完成，自动增加 maxChats
-    const subTasks = getSubTasks(run.id);
-    const pendingCount = subTasks.filter(t => t.status === 'pending' || t.status === 'in_progress').length;
-    if (pendingCount > 0) {
-      const newMax = run.maxChats + Math.max(pendingCount + 2, 5);
-      updateRun({ id: run.id, maxChats: newMax });
-      return { shouldStop: false }; // 不终止，继续执行
-    }
-    return { shouldStop: true, status: 'failed', reason: `Failed: Reached MAX chat execution limit (${run.maxChats} iterations) — goal not confirmed within limits.` };
-  }
-  if (run.currentTokens >= run.maxTokens) {
-    return { shouldStop: true, status: 'failed', reason: `Terminated: Exceeded MAX token consumption cap (${run.maxTokens} tokens).` };
-  }
-  return { shouldStop: false };
-}
-
-/**
- * Check limits and conclude if exceeded. Returns true if the run should stop.
- */
-export function checkAndConcludeLimits(runId: string, run: AgentRun): boolean {
-  const result = checkLimits(run);
-  if (result.shouldStop && result.reason) {
-    concludeRun(runId, result.status!, result.reason);
-    return true;
-  }
-  return false;
-}
+// NOTE: checkLimits/checkAndConcludeLimits (with the dynamic maxChats
+// expansion) were removed — no caller ever used them; every step loop checks
+// limits inline. If you re-introduce a shared check, wire it into all three
+// step loops, not just one.
 
 /**
  * Update chat/token counters and schedule the next step with a delay.
@@ -1088,33 +1052,24 @@ Formulate your decision in JSON.
   } catch (error: any) {
     console.error('Error during step execution:', error);
 
-    // Circuit breaker: track consecutive LLM failures
-    const isLlmError = error.message?.includes('HTTP Error') || error.message?.includes('fetch');
-    if (isLlmError) {
-      const count = (llmFailureCount.get(runId) || 0) + 1;
-      llmFailureCount.set(runId, count);
+    // Circuit breaker: any callUnifiedLlm failure counts toward provider
+    // failover (counting/recovery live in llm.handleLlmFailure).
+    const switchedTo = handleLlmFailure(getSetting('selectedProvider', 'google-gemini'));
+    if (switchedTo) {
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'system',
+        message: `🔄 LLM 熔断：连续 ${MAX_LLM_FAILURES_BEFORE_FALLBACK} 次调用失败。已自动切换至备用供应商: ${switchedTo}`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString()
+      });
 
-      if (count >= MAX_LLM_FAILURES_BEFORE_FALLBACK) {
-        const fallback = getFallbackProvider();
-        const oldProvider = getSetting('selectedProvider', 'google-gemini');
-        setSetting('selectedProvider', fallback);
-        llmFailureCount.set(runId, 0); // Reset counter
-
-        createLog({
-          id: Math.random().toString(36).substring(2, 9),
-          runId,
-          sender: 'system',
-          message: `🔄 LLM 熔断：连续 ${count} 次调用失败（${oldProvider}）。已自动切换至备用供应商: ${fallback}`,
-          isSafe: true,
-          requiresApproval: false,
-          isApproved: true,
-          timestamp: new Date().toISOString()
-        });
-
-        // Retry the step with the new provider
-        setTimeout(() => runDeveloperAgentStep(runId), 1000);
-        return;
-      }
+      // Retry the step with the new provider
+      setTimeout(() => runDeveloperAgentStep(runId), 1000);
+      return;
     }
 
     createLog({
@@ -1146,6 +1101,10 @@ export async function runTaskAgentStep(runId: string): Promise<void> {
   }
   if (run.currentChats >= run.maxChats) {
     concludeRun(runId, 'failed', `Failed: Reached MAX task steps limit (${run.maxChats}) — goal not confirmed within limits.`);
+    return;
+  }
+  if (run.currentTokens >= run.maxTokens) {
+    concludeRun(runId, 'failed', `Terminated: Exceeded MAX token consumption cap (${run.maxTokens} tokens).`);
     return;
   }
 
@@ -1357,30 +1316,21 @@ Formulate your thinking, declare which browser/news crawl tool parameters to inv
   } catch (error: any) {
     console.error('Task execution step error:', error);
 
-    // Circuit breaker for task agent too
-    const isLlmError = error.message?.includes('HTTP Error') || error.message?.includes('fetch');
-    if (isLlmError) {
-      const count = (llmFailureCount.get(runId) || 0) + 1;
-      llmFailureCount.set(runId, count);
-
-      if (count >= MAX_LLM_FAILURES_BEFORE_FALLBACK) {
-        const fallback = getFallbackProvider();
-        const oldProvider = getSetting('selectedProvider', 'google-gemini');
-        setSetting('selectedProvider', fallback);
-        llmFailureCount.set(runId, 0);
-        createLog({
-          id: Math.random().toString(36).substring(2, 9),
-          runId,
-          sender: 'system',
-          message: `🔄 LLM 熔断：连续 ${count} 次调用失败（${oldProvider}）。已自动切换至备用供应商: ${fallback}`,
-          isSafe: true,
-          requiresApproval: false,
-          isApproved: true,
-          timestamp: new Date().toISOString()
-        });
-        setTimeout(() => runTaskAgentStep(runId), 1000);
-        return;
-      }
+    // Circuit breaker for task agent too (shared per-provider logic in llm.ts)
+    const switchedTo = handleLlmFailure(getSetting('selectedProvider', 'google-gemini'));
+    if (switchedTo) {
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'system',
+        message: `🔄 LLM 熔断：连续 ${MAX_LLM_FAILURES_BEFORE_FALLBACK} 次调用失败。已自动切换至备用供应商: ${switchedTo}`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString()
+      });
+      setTimeout(() => runTaskAgentStep(runId), 1000);
+      return;
     }
 
     concludeRun(runId, 'failed', `Halted: ${error.message || error}`);
@@ -1764,9 +1714,10 @@ export function killChildrenForRun(runId: string): number {
   return killed;
 }
 
-// ─── Persistent Connection Pool ──────────────────────────────────────────────
-// Each run gets a long-lived Claude process that stays alive across rounds.
-// Eliminates per-round startup overhead (~2-5s per spawn).
+// ─── Claude Round Tracking (per-round process registry) ─────────────────────
+// Tracks the live one-shot Claude process per run / per parallel sub-task so
+// the status dashboard can observe it and teardown paths can kill it. Entries
+// are marked dead when their process exits — rounds are never reused.
 interface PersistentClaudeConn {
   runId: string;
   process: ChildProcessWithoutNullStreams;
@@ -1774,9 +1725,6 @@ interface PersistentClaudeConn {
   sessionId: string | null;
   state: 'idle' | 'busy' | 'dead';
   lastUsed: number;
-  // Promise settlement for the current round
-  _resolve: ((outcome: ClaudeRunOutcome) => void) | null;
-  _reject: ((err: Error) => void) | null;
   // Round-scoped accumulators
   _killedBySafety: boolean;
   _finalText: string;
@@ -1792,12 +1740,10 @@ interface PersistentClaudeConn {
 
 const claudeConnectionPool = new Map<string, PersistentClaudeConn>();
 
-// Idle timeout: kill pooled connections not used for 15 minutes
-const POOL_IDLE_TIMEOUT_MS = AGENT_CONFIG.poolIdleTimeoutMs;
+// Round tracking cleanup cadence (dead entries are swept periodically)
 const POOL_CLEANUP_INTERVAL_MS = AGENT_CONFIG.poolCleanupIntervalMs;
 
 const _poolCleanupTimer = setInterval(() => {
-  const now = Date.now();
   for (const [runId, conn] of claudeConnectionPool) {
     // Health check: if the process died unexpectedly, mark as dead
     if (conn.state !== 'dead' && conn.process.killed) {
@@ -1807,12 +1753,6 @@ const _poolCleanupTimer = setInterval(() => {
     // Clean up dead connections to prevent memory leak
     if (conn.state === 'dead') {
       console.log(`[pool] cleaning up dead connection for run ${runId}`);
-      _destroyConnection(runId);
-      continue;
-    }
-    // Idle timeout cleanup
-    if (conn.state === 'idle' && now - conn.lastUsed > POOL_IDLE_TIMEOUT_MS) {
-      console.log(`[pool] idle timeout: killing connection for run ${runId}`);
       _destroyConnection(runId);
     }
   }
@@ -1867,9 +1807,13 @@ async function verifySubTaskCompletion(runId: string, workingDir: string | undef
         return false;
       }
 
-      // Check for test failures
-      const failed = testOutput.includes('FAIL') || testOutput.includes('failed') ||
-                     (testOutput.includes('Tests:') && !testOutput.includes('100%'));
+      // npm test exited 0 (the catch above returns false otherwise) — trust the
+      // exit code but double-check summaries for explicitly counted failures.
+      // The previous heuristic (`includes('failed')`, or `Tests:` without `100%`)
+      // misjudged passing Jest runs ("Tests: 5 passed, 5 total") as failures.
+      const failedCountMatch = testOutput.match(/(\d+)\s+failed/i);
+      const failed = (failedCountMatch ? parseInt(failedCountMatch[1], 10) > 0 : false)
+                     || /^FAIL\s/m.test(testOutput);
 
       if (failed) {
         const summary = testOutput.split('\n').filter(l =>
@@ -2277,12 +2221,6 @@ ${designContent.slice(0, 10000)}
 function _destroyConnection(runId: string): void {
   const conn = claudeConnectionPool.get(runId);
   if (conn) {
-    // Reject any pending Promise to prevent unhandled rejections
-    if (conn._reject) {
-      conn._reject(new Error(`Connection destroyed for run ${runId}`));
-      conn._reject = null;
-      conn._resolve = null;
-    }
     if (conn._timeoutId) clearTimeout(conn._timeoutId);
     conn.rl.close();
     if (!conn.process.killed) conn.process.kill('SIGTERM');
@@ -2290,28 +2228,13 @@ function _destroyConnection(runId: string): void {
   }
 }
 
-/** Graceful shutdown: kill all pooled connections on process exit */
+/** Graceful shutdown: kill all tracked Claude processes on process exit. */
 export function shutdownPool(): void {
-  // Phase 1: Mark all connections as dead (no new requests accepted)
-  for (const conn of claudeConnectionPool.values()) {
-    conn.state = 'dead';
-  }
-
-  // Phase 2: Give busy connections 10s to finish, then force kill
-  const busyConns = [...claudeConnectionPool.entries()].filter(([, c]) => c.state !== 'idle');
-  if (busyConns.length > 0) {
-    console.log(`[shutdownPool] Waiting for ${busyConns.length} busy connection(s) to finish...`);
-    setTimeout(() => {
-      // Phase 3: Force kill any remaining connections
-      for (const runId of Array.from(claudeConnectionPool.keys())) {
-        _destroyConnection(runId);
-      }
-    }, 10000);
-  } else {
-    // No busy connections — immediate cleanup
-    for (const runId of Array.from(claudeConnectionPool.keys())) {
-      _destroyConnection(runId);
-    }
+  // Round processes are one-shot; there is no async "finish" to wait for —
+  // (the old 10s grace timeout could never fire because process.exit follows
+  // synchronously) — so tear everything down immediately.
+  for (const runId of Array.from(claudeConnectionPool.keys())) {
+    _destroyConnection(runId);
   }
 }
 
@@ -2852,9 +2775,12 @@ async function reviewInFlightToolUse(toolName: string, args: any, workingDir?: s
       reason: `🔮 LLM 兜底评审: ${String(parsed.reason || '(无说明)')}`
     };
   } catch (e: any) {
+    // Fail CLOSED: an unreviewable tool call must not auto-pass just because
+    // the reviewer is unreachable. The run pauses for a human decision —
+    // fail-open here turned every LLM/network outage into blanket approval.
     return {
-      isSafe: true,
-      reason: `⚠️ LLM 兜底评审失败 (${e?.message?.slice(0, 80) || e})，默认放行避免阻塞 Claude 执行。`
+      isSafe: false,
+      reason: `⛔ LLM 兜底评审不可用 (${e?.message?.slice(0, 80) || e})，已按安全策略挂起等待人工裁决。`
     };
   }
 }
@@ -3035,13 +2961,13 @@ interface ClaudeRunOutcome {
 }
 
 /**
- * Spawn the real Claude Code CLI (or reuse a persistent connection) and stream
- * its events back into our log tables. Returns when the child process exits
- * (either naturally or after a SIGTERM).
+ * Run one round of the real Claude Code CLI and stream its events into our
+ * log tables. Resolves when the child process exits (naturally or killed).
  *
- * Persistent connection mode: if a long-lived connection already exists for this
- * runId (from a prior round), we reuse it instead of spawning a new process.
- * The process is kept alive by NOT closing stdin after the first prompt.
+ * Every round is a one-shot spawn (`claude --print`); the connection pool map
+ * only tracks the live round for observability (status dashboard) and forced
+ * teardown — there is no cross-round process reuse (a `--print` process exits
+ * after its single prompt, so a persistent-connection fast path can never hit).
  */
 function runClaudeOneRound(
   run: AgentRun,
@@ -3055,73 +2981,12 @@ function runClaudeOneRound(
 ): Promise<ClaudeRunOutcome> {
   const poolKey = poolKeyOverride || run.id;
 
-  // ── Try to reuse an existing persistent connection ────────────────────────
-  const existingConn = claudeConnectionPool.get(poolKey);
-  if (existingConn && existingConn.state === 'idle' && !existingConn.process.killed) {
-    return _sendToPersistentConnection(existingConn, promptText, run);
-  }
-
-  // ── Fall back to one-shot spawn (backward compatible) ─────────────────────
-  if (existingConn) {
+  // Drop any stale pool entry for this key (previous round's dead record)
+  // before spawning the fresh one-shot process.
+  if (claudeConnectionPool.has(poolKey)) {
     _destroyConnection(poolKey);
   }
   return _spawnOneShotRound(run, promptText, allowedTools, disallowedTools, resumeSessionId, poolKey);
-}
-
-/**
- * Send a prompt to an already-running Claude process via its open stdin.
- * The process was spawned in a prior round and kept alive.
- */
-function _sendToPersistentConnection(
-  conn: PersistentClaudeConn,
-  promptText: string,
-  run: AgentRun
-): Promise<ClaudeRunOutcome> {
-  // Atomic CAS: only proceed if we successfully transition idle → busy
-  // This prevents race condition where multiple requests grab the same idle connection
-  if (conn.state !== 'idle') {
-    return _spawnOneShotRound(run, promptText, [], [], null, run.id);
-  }
-
-  // Reset round-scoped accumulators
-  conn._killedBySafety = false;
-  conn._finalText = '';
-  conn._usageTokens = 0;
-  conn._costUsd = 0;
-  conn._contextRatio = 0;
-  conn._budgetExhausted = false;
-  conn._stderrBuf = '';
-  conn._pendingEvents = [];
-  conn._draining = false;
-
-  const roundTimeoutMs = Math.min(AGENT_CONFIG.roundTimeoutMaxMs, Math.max(AGENT_CONFIG.roundTimeoutMinMs, Math.round((run.maxTime / Math.max(run.maxChats, 1)) * AGENT_CONFIG.roundTimeoutMultiplier)));
-
-  // Set timeout
-  conn._timeoutId = setTimeout(() => {
-    logHere(conn.runId, 'system', `⏰ 单轮执行超时（${Math.round(roundTimeoutMs / 1000)}s），终止 Claude 子进程`);
-    if (conn.process && !conn.process.killed) {
-      conn.process.kill('SIGTERM');
-    }
-  }, roundTimeoutMs);
-
-  // Send prompt via stdin (don't end — keep the stream open)
-  logHere(conn.runId, 'system', `🔄 复用长驻 Claude 进程 (run=${conn.runId})`);
-  const wrote = conn.process.stdin.write('\n' + promptText + '\n');
-  if (!wrote) {
-    // Buffer full — the process may be stuck or dead
-    logHere(conn.runId, 'system', `⚠️ stdin 缓冲区已满，进程可能已卡死`);
-    conn.state = 'dead';
-    // Fall back to spawning a new process
-    return _spawnOneShotRound(run, promptText, [], [], null, run.id);
-  }
-
-  conn.state = 'busy';
-  conn.lastUsed = Date.now();
-
-  return new Promise<ClaudeRunOutcome>((resolve, reject) => {
-    conn._resolve = resolve;
-    conn._reject = reject;
-  });
 }
 
 /**
@@ -3245,13 +3110,20 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
     // Key by poolKey (not runId) so parallel sub-agents each own their process
     activeClaudeChildren.set(poolKey, child);
 
-    // Per-round timeout: kill child if it runs longer than expected
-    // Default: maxTime / maxChats * 1.5, minimum 120s, maximum 600s
+    // Per-round timeout: kill child if it runs longer than expected.
+    // SIGTERM first; if the process ignores it, escalate to SIGKILL so the
+    // round promise still settles.
     const roundTimeoutMs = Math.min(AGENT_CONFIG.roundTimeoutMaxMs, Math.max(AGENT_CONFIG.roundTimeoutMinMs, Math.round((run.maxTime / Math.max(run.maxChats, 1)) * AGENT_CONFIG.roundTimeoutMultiplier)));
     const timeoutId = setTimeout(() => {
       logHere(runId, 'system', `⏰ 单轮执行超时（${Math.round(roundTimeoutMs / 1000)}s），终止 Claude 子进程`);
-      if (child && !child.killed) {
+      if (child && !child.killed && child.exitCode === null) {
         child.kill('SIGTERM');
+        setTimeout(() => {
+          if (child.exitCode === null) {
+            logHere(runId, 'system', '⚠️ 子进程未响应 SIGTERM，升级为 SIGKILL');
+            child.kill('SIGKILL');
+          }
+        }, 10_000).unref?.();
       }
     }, roundTimeoutMs);
 
@@ -3259,7 +3131,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
     child.stdin.write(promptText);
     child.stdin.end();
 
-    // ── Register as persistent connection for reuse ─────────────────────────
+    // ── Register the live round in the tracking map ─────────────────────────
     const rl = readline.createInterface({ input: child.stdout });
     const conn: PersistentClaudeConn = {
       runId,
@@ -3268,8 +3140,6 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
       sessionId: null,
       state: 'busy',
       lastUsed: Date.now(),
-      _resolve: null,
-      _reject: null,
       _killedBySafety: false,
       _finalText: '',
       _usageTokens: 0,
@@ -3426,8 +3296,28 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
       stderrBuf += chunk.toString();
     });
 
+    let settled = false;
+    const settleRound = (payload: {
+      exitCode: number | null; killedBySafety: boolean; capturedSessionId: string | null;
+      finalText: string; usageTokensThisRound: number; costUsdThisRound: number;
+      contextUsageRatio: number; budgetExhausted: boolean;
+    }) => {
+      if (settled) return;
+      settled = true;
+      resolve(payload);
+    };
+
+    // spawn() can fail asynchronously (ENOENT — claude not installed is the
+    // common case). 'error' alone never fires 'exit', so resolve here too or
+    // the round promise hangs forever.
     child.on('error', (err) => {
       logHere(runId, 'system', `claude 子进程错误: ${err.message}`, { isSafe: false });
+      clearTimeout(timeoutId);
+      activeClaudeChildren.delete(poolKey);
+      settleRound({
+        exitCode: -1, killedBySafety, capturedSessionId: null, finalText: '',
+        usageTokensThisRound: 0, costUsdThisRound: 0, contextUsageRatio: 0, budgetExhausted: false
+      });
     });
 
     child.on('exit', async (code) => {
@@ -3450,7 +3340,7 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
         pConn._timeoutId = null;
       }
 
-      resolve({
+      settleRound({
         exitCode: code,
         killedBySafety,
         capturedSessionId,
@@ -3467,6 +3357,796 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
 /**
  * Main supervised loop for the "claude-real" agent mode.
  */
+
+// ═══ runClaudeRealAgentStep — extracted phases ══════════════════════════════
+// The step function is split into stage helpers so each pipeline phase is
+// readable and testable on its own. Conventions:
+//   - Preparers return a PreparedRound, or null when the run was paused /
+//     concluded inside the phase (caller must simply return).
+//   - Post-round phases return `true` to continue to the next phase, `false`
+//     when the invocation must end (run concluded, paused, or re-scheduled —
+//     the phase itself owns whichever of those applies).
+
+interface PreparedRound {
+  promptForClaude: string;
+  allowedTools: string[];
+  disallowedTools: string[];
+}
+
+const DESIGN_FIRST_DIRECTIVE = `
+【架构设计阶段 — 请先完成设计，再开始编码】
+
+在开始实现之前，请先为这个项目输出一份技术方案。你的设计应该包括：
+1. **项目概述**：一句话说明要做什么
+2. **技术选型**：用什么语言、框架、工具
+3. **文件结构**：列出你计划创建的所有文件及其职责
+4. **模块划分**：各模块之间的依赖关系和通信方式
+5. **实现步骤**：按什么顺序做，每步的验收标准
+
+请将设计文档写入工作目录下的 \`.agent/design.md\` 文件（先创建 .agent 目录）。
+设计完成后，在消息中简要说明你的设计思路，然后开始编码实现。
+
+注意：如果目标只是一个简单的单文件脚本（如"写个 hello world"），可以跳过设计阶段直接开始。
+`;
+
+const ENHANCED_DESIGN_DIRECTIVE = `
+【架构设计阶段 — 请先完成完整的技术设计，再开始编码】
+
+在开始实现之前，请先为这个项目输出一份完整的技术方案。你的设计文档必须包括：
+
+## 1. 项目概述
+- 一句话说明要做什么
+
+## 2. 技术选型
+- 前端/后端框架、数据库、关键依赖
+
+## 3. API 契约
+- 所有 RESTful 端点（方法、路径、请求体、响应体）
+
+## 4. 数据库设计
+- 表结构、字段、关系
+
+## 5. 组件/模块结构
+- 前端组件树、后端模块划分
+
+## 6. 用户流程
+- 典型用户的操作步骤
+
+## 7. 实现步骤
+- 分阶段实现，每阶段的验收标准
+
+请将设计文档写入工作目录下的 \`.agent/design.md\` 文件。
+设计必须完整，不要只做前端展示，要包含完整的前后端架构。`;
+
+const UI_STYLE_DESCRIPTIONS: Record<string, string> = {
+  glassmorphism: '【UI 风格 — 毛玻璃】使用 backdrop-filter: blur() 创建模糊背景效果，配合渐变背景和半透明卡片。卡片使用柔和阴影和圆角。整体现代感强。',
+  minimal: '【UI 风格 — 极简】白底黑字，细边框（1px solid #e5e7eb），大量留白（padding 24px+），无装饰性元素，字体使用 sans-serif，克制使用色彩。',
+  neomorphism: '【UI 风格 — 新拟态】使用柔和阴影创建内凹/外凸效果。背景为浅灰色（#e0e5ec），阴影使用 box-shadow: 8px 8px 16px #b8b9be, -8px -8px 16px #ffffff。圆角较大（16px+）。',
+  brutalism: '【UI 风格 — 粗野主义】粗边框（3px solid black），无圆角，高对比度，大胆使用纯黑和亮色，字体使用 monospace 或粗体 sans-serif。',
+  enterprise: '【UI 风格 — 企业级】标准后台布局：左侧导航栏 + 顶部面包屑 + 内容区。数据使用表格展示，配色保守（蓝/灰为主），强调可读性和信息密度。',
+  playful: '【UI 风格 — 活泼】大圆角（12px+），emoji 作为图标，渐变色背景，丰富的 CSS 动画（bounce、pulse、spin），色彩鲜艳。',
+};
+
+/**
+ * First round: pre-authorization review, requirements analysis, online
+ * research, feature-confirmation pause, tech-template and UI-style injection.
+ * Returns null when the run was paused or concluded inside the phase.
+ */
+async function prepareFirstRoundPrompt(run: AgentRun, runId: string): Promise<PreparedRound | null> {
+  initTodoList(runId);
+
+  // ─── 增量学习：读取历史教训 ──────────────────────────────────────
+  const historicalLessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
+  if (historicalLessons) {
+      logHere(runId, 'agent_thought', `📖 发现历史教训：${historicalLessons.length > 100 ? historicalLessons.slice(0, 100) + '...' : historicalLessons}`);
+  }
+
+  // ─── 增量开发模式：分析现有项目结构 ──────────────────────────────
+  let existingProjectContext = '';
+  if (run.existingProject && run.workingDir) {
+    try {
+      const { execSync } = await import('child_process');
+      const fileList = execSync(`find . -type f -not -path './node_modules/*' -not -path './.git/*' -not -path './.agent/*' -not -name 'package-lock.json' -not -name '*.db' | head -50`, {
+        cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+      const pkgJson = execSync('cat package.json 2>/dev/null || echo ""', {
+        cwd: run.workingDir, encoding: 'utf8', timeout: 5000
+      }).trim();
+
+      existingProjectContext = `
+【现有项目分析 — 你将在已有项目基础上添加功能】
+已有文件结构:
+${fileList}
+
+${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
+
+请在设计时考虑现有代码结构，不要覆盖已有文件。新功能应该与现有代码集成。`;
+          logHere(runId, 'agent_thought', `📁 检测到现有项目，将基于现有结构添加功能`);
+    } catch { /* ignore */ }
+  }
+
+  // ─── 上下文增强：自动提取项目约定 ────────────────────────────────
+  let projectContext = '';
+  if (run.workingDir) {
+    projectContext = extractProjectContext(run.workingDir);
+    if (projectContext) {
+        logHere(runId, 'agent_thought', `📋 已提取项目上下文（技术栈、规范、文件结构）`);
+    }
+  }
+
+  // ─── TDD 要求 — 开发过程中自动编写测试 ───────────────────────────
+  logHere(runId, 'agent_thought', `🧪 已注入 TDD 要求（每个功能必须配套单元测试）`);
+
+  logHere(runId, 'agent_thought', `🧠 启动前预授权评审中：评估目标安全性并起草初始 prompt...`);
+  let decision: PreauthDecision;
+  try {
+    decision = await reviewPreauthorization(run);
+  } catch (e: any) {
+    concludeRun(runId, 'failed', `预授权评审失败: ${e?.message || e}`);
+    return null;
+  }
+  if (!decision.isSafe) {
+      logHere(
+      runId,
+      'agent_auth',
+      `🚫 预授权拒绝: ${decision.reason}\n该目标在 AGENT 看来涉及高风险操作，已挂起，等待用户决策。`,
+      { isSafe: false, requiresApproval: true, isApproved: false }
+    );
+    updateRun({ id: runId, status: 'awaiting_approval' });
+    return null;
+  }
+  logHere(
+    runId,
+    'agent_auth',
+    `🛡️ 预授权通过。\n原因: ${decision.reason}\n允许工具: ${decision.allowedTools.join(', ') || '(默认)'}\n禁止工具: ${decision.disallowedTools.join(', ') || '(无)'}`
+  );
+  updateTodoItem(runId, 'preauth', 'done');
+  updateTodoItem(runId, 'requirements', 'in_progress');
+  // ✅ 首次评审后保存工具权限到数据库，供恢复时复用
+  updateRun({
+    id: runId,
+    allowedTools: JSON.stringify(decision.allowedTools),
+    disallowedTools: JSON.stringify(decision.disallowedTools)
+  });
+  let promptForClaude = decision.promptForClaude;
+  // Inject cross-session project memory into the first-round prompt so
+  // Claude has the prior context (tech stack / conventions / progress).
+  const memoryBlock = buildMemoryContextBlock(run.workingDir);
+  if (memoryBlock) {
+    promptForClaude = `${memoryBlock}\n\n---\n\n${promptForClaude}`;
+      logHere(runId, 'agent_thought', `🧠 已注入项目历史记忆到首轮 prompt（${memoryBlock.length} 字）`);
+  }
+
+  // Inject historical lessons to avoid repeating past mistakes
+  const lessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
+  if (lessons) {
+    const lessonsBlock = `【历史教训 — 以下是之前犯过的错误，这次务必避免】\n${lessons}`;
+    promptForClaude = `${lessonsBlock}\n\n---\n\n${promptForClaude}`;
+  }
+
+  // ----- Phase 1.5: Requirements Confirmation -----
+  // Skipped when the user already confirmed a paused run — re-analyzing the
+  // unchanged goal would pause again (infinite loop).
+  if (getSetting(`reqConfirmed_${runId}`, '')) {
+      logHere(runId, 'system', `📋 需求已由用户确认，跳过重复分析，继续调研与设计。`);
+  } else {
+  logHere(runId, 'agent_thought', `📋 正在进行需求分析：评估确定性...`);
+  updateTodoItem(runId, 'requirements', 'done'); updateTodoItem(runId, 'design', 'in_progress');
+  const requirements = await reviewRequirements(run);
+  if (requirements) {
+    const reqSummary = formatRequirements(requirements);
+      logHere(runId, 'system', reqSummary);
+
+    // Store requirements in planDoc for later resume
+    const reqJson = JSON.stringify(requirements, null, 2);
+
+    if (requirements.certaintyScore >= REQUIREMENTS_CERTAINTY_THRESHOLD) {
+      // High certainty → continue to design phase directly
+        logHere(runId, 'system', `🟢 确定性 ${requirements.certaintyScore} 分（≥ ${REQUIREMENTS_CERTAINTY_THRESHOLD}），直接进入设计阶段。`);
+    } else {
+      // Low certainty → pause for user review
+      updateRun({ id: runId, status: 'awaiting_requirements_confirm', planDoc: reqJson });
+        logHere(runId, 'system', `🔴 确定性 ${requirements.certaintyScore} 分（< ${REQUIREMENTS_CERTAINTY_THRESHOLD}），暂停等待确认。`);
+      return null;
+    }
+  }
+  } // end reqConfirmed-skip
+
+  // ─── Phase 1.6: Online Research ───────────────────────────────────
+  logHere(runId, 'agent_thought', `🔍 正在进行在线调研：搜索开源方案和最佳实践...`);
+  updateTodoItem(runId, 'requirements', 'done');
+  const researchResult = await conductOnlineResearch(runId, run);
+
+  if (researchResult) {
+      logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目，已保存到 .agent/research/`);
+  }
+  updateTodoItem(runId, 'design', 'in_progress');
+
+  promptForClaude = `${ENHANCED_DESIGN_DIRECTIVE}\n\n---\n\n${promptForClaude}`;
+  logHere(runId, 'agent_thought', `🧠 已注入增强版架构设计指令（要求完整的技术设计：API + 数据库 + 组件）`);
+
+
+  // ─── 功能清单确认 — 开发前让用户确认 ──────────────────────────────
+  const researchRaw = getSetting(`research_${runId}`, null);
+  if (researchRaw) {
+    try {
+      const insights = JSON.parse(researchRaw);
+      const featureList = (insights.recommendations || insights.features || []).slice(0, 20);
+      if (featureList.length > 0) {
+        const featureBlock = `
+【建议功能清单 — 请确认后回复"确认"开始开发】
+${featureList.map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
+
+回复"确认"后，Agent 将按此清单逐项实现。如需增删功能，请直接回复修改意见。`;
+        logHere(runId, 'system', featureBlock);
+        updateRun({ id: runId, status: 'awaiting_feature_confirm', planDoc: JSON.stringify({ features: featureList }) });
+        logHere(runId, 'agent_thought', `⏸️ 等待用户确认功能清单...`);
+        return null;
+      }
+    } catch { /* ignore parse errors */ }
+  }
+
+  // Inject research insights into prompt for Claude (if no confirmation needed)
+  if (researchRaw) {
+    try {
+      const insights = JSON.parse(researchRaw);
+      const researchBlock = `
+【开源项目调研结果 — 请在设计时参考】
+
+## 常见功能清单
+${(insights.features || []).map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
+
+## 常见设计模式
+${(insights.patterns || []).map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}
+
+## 典型用户操作流程
+${(insights.flows || []).map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
+
+## 建议实现的功能清单
+${(insights.recommendations || []).map((r: string, i: number) => `${i + 1}. ${r}`).join('\n')}
+
+请在架构设计和编码时，参考上述开源项目的功能清单、设计模式和用户流程。确保你的应用具备完整的功能集和良好的用户体验。`;
+      promptForClaude = `${promptForClaude}\n\n---\n\n${researchBlock}`;
+      logHere(runId, 'agent_thought', `📚 已注入开源调研结果（${insights.features?.length || 0} 个功能、${insights.patterns?.length || 0} 个设计模式）`);
+    } catch { /* ignore parse errors */ }
+  }
+
+  // ----- Tech Stack Template Injection -----
+  const techTemplateId = run.techTemplate;
+  if (techTemplateId && techTemplateId !== 'custom') {
+    const { getTechTemplateByKey } = await import('./db/sqlite');
+    const tpl = getTechTemplateByKey(techTemplateId);
+    if (tpl) {
+      promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${tpl.prompt}`;
+        logHere(runId, 'agent_thought', `🛠️ 已注入技术路线模板: ${tpl.name} (${techTemplateId})`);
+    }
+  }
+
+  // ----- UI Style Injection -----
+  const uiStyle = (run as any).uiStyle;
+  if (uiStyle) {
+    const styleDesc = UI_STYLE_DESCRIPTIONS[uiStyle] || UI_STYLE_DESCRIPTIONS.glassmorphism;
+    promptForClaude = `${promptForClaude}\n\n---\n\n${styleDesc}`;
+      logHere(runId, 'agent_thought', `🎨 已注入 UI 风格: ${uiStyle}`);
+  }
+
+  return {
+    promptForClaude,
+    allowedTools: decision.allowedTools,
+    disallowedTools: decision.disallowedTools
+  };
+}
+
+/**
+ * Resume after interrupt: pre-auth is done but the first Claude round never
+ * produced output. Re-analyzes supplements, re-runs research if needed,
+ * restores saved tool permissions. Never pauses — always returns a round.
+ */
+async function prepareResumeRoundPrompt(run: AgentRun, runId: string, allLogs: AgentLog[]): Promise<PreparedRound> {
+  // Check for new supplement and analyze impact
+  const latestSupplement = [...allLogs].reverse().find(l => l.sender === 'user' && l.message.includes('补充需求'));
+  const existingSubTasks = getSubTasks(runId);
+  let existingDesign: string | null = null;
+  const designPath = run.workingDir ? path.resolve(run.workingDir, '.agent/design.md') : null;
+  const hasDesign = designPath && fs.existsSync(designPath);
+
+  if (hasDesign) {
+    try { existingDesign = fs.readFileSync(designPath, 'utf8'); } catch { /* ignore */ }
+  }
+
+  let promptForClaude: string;
+  if (latestSupplement && (existingDesign || existingSubTasks.length > 0)) {
+    // Analyze impact of supplement on existing plan
+      logHere(runId, 'agent_thought', `📊 正在分析补充需求的影响范围...`);
+    const supplement = latestSupplement.message.replace('📋 补充需求: ', '');
+    const impact = await analyzeSupplementImpact(run, supplement, existingDesign, existingSubTasks, run.targetGoal);
+
+      logHere(runId, 'agent_thought', `📋 补充需求影响分析：\n${impact.adjustedPlan}`);
+
+    // Mark affected sub-tasks as pending for re-planning
+    if (impact.needsReSubTasks && impact.affectedSubTaskIds.length > 0) {
+      for (const taskId of impact.affectedSubTaskIds) {
+        const current = existingSubTasks.find(t => t.id === taskId);
+        if (current && (current.status === 'pending' || current.status === 'in_progress')) {
+          updateSubTask(taskId, { status: 'pending', output: `因补充需求重新规划：${impact.summary}` });
+        }
+      }
+    }
+
+    if (impact.needsReDesign || !hasDesign) {
+        logHere(runId, 'agent_thought', `🔄 需要重新设计架构，根据补充需求调整方案`);
+    }
+
+    promptForClaude = run.targetGoal;
+    if (!hasDesign || impact.needsReDesign) {
+      promptForClaude = `${DESIGN_FIRST_DIRECTIVE}\n\n---\n\n补充需求：${supplement}\n\n请结合原始目标和补充需求，重新完善设计文档。`;
+    } else {
+      promptForClaude = `用户补充了需求：${supplement}\n\n已有设计文档无需大改，请根据补充内容调整后续实现方案。`;
+    }
+  } else {
+    promptForClaude = run.targetGoal;
+    if (!hasDesign) {
+      promptForClaude = `${DESIGN_FIRST_DIRECTIVE}\n\n---\n\n${promptForClaude}`;
+        logHere(runId, 'agent_thought', `🧠 恢复执行：design.md 不存在，注入架构设计指令`);
+    } else {
+        logHere(runId, 'agent_thought', `📄 design.md 已存在，跳过设计阶段，直接进入编码`);
+    }
+  }
+
+  // ─── Online Research (also run on resume if not already done) ────
+  const existingResearch = run.workingDir
+    ? path.join(run.workingDir, '.agent', 'research', 'open-source-research.md')
+    : null;
+  const hasResearch = existingResearch && fs.existsSync(existingResearch);
+  if (!hasResearch && run.workingDir) {
+      logHere(runId, 'agent_thought', `🔍 恢复执行：正在进行在线调研...`);
+    const researchResult = await conductOnlineResearch(runId, run);
+    if (researchResult) {
+        logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目`);
+      (run as any)._researchBlock = researchResult;
+    }
+  }
+
+  logHere(runId, 'agent_thought', `🔄 恢复执行：预授权和需求分析已完成，跳过评审阶段，直接进入 Claude 执行。`);
+  // Restore saved tool permissions
+  let allowedTools: string[];
+  let disallowedTools: string[];
+  try {
+    allowedTools = JSON.parse(run.allowedTools || '[]');
+    disallowedTools = JSON.parse(run.disallowedTools || '[]');
+  } catch {
+    allowedTools = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep'];
+    disallowedTools = [];
+  }
+  // Inject tech template if available
+  const techTemplateId = run.techTemplate;
+  if (techTemplateId && techTemplateId !== 'custom') {
+    const { getTechTemplateByKey } = await import('./db/sqlite');
+    const tpl = getTechTemplateByKey(techTemplateId);
+    if (tpl) {
+      promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${tpl.prompt}`;
+    }
+  }
+  return { promptForClaude, allowedTools, disallowedTools };
+}
+
+/**
+ * Subsequent rounds: evaluate the previous round, craft the next prompt with
+ * failure/code-review context, and restore tool permissions.
+ * Returns null when the round evaluator already concluded the task.
+ */
+async function prepareNextRoundPrompt(run: AgentRun, runId: string): Promise<PreparedRound | null> {
+  const logs = getLogs(runId);
+  const lastClaudeText =
+    [...logs].reverse().find((l) => l.sender === 'claude_text')?.message || '';
+
+  // Find current in-progress sub-task
+  const allTasks = getSubTasks(runId);
+  const currentTask = allTasks.find(t => t.status === 'in_progress') || null;
+
+  const followup = await reviewRoundOutcome(run, lastClaudeText, currentTask);
+  if (followup.isTaskFinished) {
+    concludeRun(runId, 'completed', `Task finished as judged by AGENT after ${run.currentChats} round(s). Reason: ${followup.reasoning}`);
+    return null;
+  }
+  logHere(runId, 'agent_thought', `🧠 第 ${run.currentChats + 1} 轮规划: ${followup.reasoning}`);
+  let promptForClaude = followup.nextPromptForClaude || `请继续推进目标: ${run.targetGoal}`;
+
+  // Inject failure context if there's a recent failure to recover from
+  const failureContext = getFailureContext(runId);
+  if (failureContext) {
+    promptForClaude = `${failureContext}\n\n---\n\n${promptForClaude}`;
+      logHere(runId, 'agent_thought', `🔧 已注入失败分析到下一轮 prompt`);
+  }
+
+  // Inject code review issues if there are issues to fix
+  const codeReviewIssues = getSetting(`code_review_${runId}`, '');
+  if (codeReviewIssues) {
+    const reviewBlock = `【代码审查意见 — 请修复以下问题】\n${codeReviewIssues}`;
+    promptForClaude = `${reviewBlock}\n\n---\n\n${promptForClaude}`;
+      logHere(runId, 'agent_thought', `🔍 已注入代码审查意见到下一轮 prompt`);
+  }
+  // ✅ 方案 A：完全恢复上次状态 — 复用数据库中保存的工具清单
+  // 避免每次恢复时重新运行 reviewPreauthorization 导致工具权限变更
+  let allowedTools: string[];
+  let disallowedTools: string[];
+  const savedAllowedTools = run.allowedTools || '[]';
+  const savedDisallowedTools = run.disallowedTools || '[]';
+  try {
+    allowedTools = JSON.parse(savedAllowedTools);
+    disallowedTools = JSON.parse(savedDisallowedTools);
+      logHere(runId, 'agent_thought', `🛠️ 复用历史工具清单: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
+  } catch {
+    // Fallback: 如果数据库中没有，重新评审一次并保存
+    try {
+      const reauth = await reviewPreauthorization(run);
+      allowedTools = reauth.allowedTools;
+      disallowedTools = reauth.disallowedTools;
+      // 保存到数据库供下次恢复使用
+      updateRun({
+        id: runId,
+        allowedTools: JSON.stringify(allowedTools),
+        disallowedTools: JSON.stringify(disallowedTools)
+      });
+        logHere(runId, 'agent_thought', `🛠️ 重新评审工具权限并保存: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
+    } catch {
+      allowedTools = [];
+      disallowedTools = [];
+        logHere(runId, 'agent_thought', `⚠️ 工具权限评审失败，使用默认空清单`);
+    }
+  }
+  return { promptForClaude, allowedTools, disallowedTools };
+}
+
+/** Shared post-assembly injections: confirmed requirements + research picks. */
+function injectSharedContext(run: AgentRun, runId: string, promptForClaude: string): string {
+  // Inject user-confirmed requirements (persisted flag set by the confirm
+  // endpoint + planDoc).
+  if (getSetting(`reqConfirmed_${runId}`, '')) {
+    try {
+      const req = run.planDoc ? (JSON.parse(run.planDoc) as RequirementsAnalysis) : null;
+      if (req?.features?.length) {
+        const reqBlock = `\n\n【已确认的需求 — 必须遵守】\n项目类型：${req.projectType}\n核心功能：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n预期交付：${req.deliverables.join('、')}${req.ambiguities?.length ? `\n注意：以下不明确的点尚未得到用户确认，请自行合理假设：${req.ambiguities.join('、')}` : ''}`;
+        promptForClaude = `${reqBlock}\n\n---\n\n${promptForClaude}`;
+          logHere(runId, 'system', `📋 已注入用户确认的需求到 Claude prompt`);
+      }
+    } catch { /* planDoc malformed — skip injection */ }
+    // Research results from the first pass are persisted in settings —
+    // re-inject them so the confirmed run still benefits from调研.
+    try {
+      const researchRaw = getSetting(`research_${runId}`, '');
+      const savedResearch = researchRaw ? JSON.parse(researchRaw) : null;
+      if (savedResearch?.recommendations?.length) {
+        const researchText = `【在线调研结论 — 供设计/编码参考】\n共性行业功能：${(savedResearch.features || []).slice(0, 10).join('、')}\n建议实现的功能清单：\n${(savedResearch.recommendations || []).map((f: string) => `- ${f}`).join('\n')}`;
+        promptForClaude = `${researchText}\n\n---\n\n${promptForClaude}`;
+      }
+    } catch { /* optional */ }
+  }
+
+  // Inject research results if available (set during resume from requirements)
+  const researchBlock = (run as any)._researchBlock;
+  if (researchBlock && researchBlock.projects?.length > 0) {
+    // 精选 2-3 个最有参考价值的项目
+    const topProjects = researchBlock.projects.slice(0, 3);
+    const refText = `【在线调研结果 — 精选参考方案（从 ${researchBlock.projects.length} 个项目中精选 ${topProjects.length} 个）】
+${topProjects.map((p: any) => `### ${p.name}
+- URL: ${p.url} (${p.stars})
+- 简介: ${p.summary}
+- 核心功能: ${p.keyFeatures?.join('、') || 'N/A'}
+- 参考价值: ${p.whyRelevant}
+`).join('\n')}
+
+请在架构设计时重点参考上述 ${topProjects.length} 个项目的设计思路。理解后重新实现，不要直接复制代码。`;
+    promptForClaude = `${refText}\n\n---\n\n${promptForClaude}`;
+    logHere(runId, 'agent_thought', `📚 已将调研结果精选为 ${topProjects.length} 个参考方案注入 Claude prompt（共 ${researchBlock.projects.length} 个项目）`);
+    delete (run as any)._researchBlock;
+  }
+  return promptForClaude;
+}
+
+/**
+ * Post-round quality supervision: TypeScript check (+failure retry accounting),
+ * project-structure hints. Returns false when the run was concluded inside
+ * (repeated compile failures).
+ */
+async function runPostRoundQualityChecks(runId: string, run: AgentRun): Promise<boolean> {
+  const qualityChecks: string[] = [];
+  let qualityPassed = true;
+
+  // 1. TypeScript 编译检查
+  const tscResult = await runTypeScriptCheck(runId, run.workingDir);
+  if (tscResult === 'has_errors') {
+    qualityChecks.push('❌ TypeScript 编译失败');
+    qualityPassed = false;
+    await recordFailure(runId, 'compilation', 'TypeScript 编译检查失败', run.workingDir);
+    if (!shouldRetry(runId)) {
+      logHere(runId, 'system', `🚫 编译多次失败，标记为失败。`);
+      concludeRun(runId, 'failed', `TypeScript 编译多次失败，达到最大重试次数。`);
+      return false;
+    }
+  } else if (tscResult === 'ok') {
+    qualityChecks.push('✅ TypeScript 编译通过');
+    clearFailureRecord(runId);
+    setSetting(`tsc_errors_${runId}`, '');
+  }
+
+  // 2. 代码结构检查（是否有 src/ 目录、是否有组件/路由分离）
+  try {
+    const { execSync } = await import('child_process');
+    const hasSrc = execSync('test -d src && echo yes || echo no', { cwd: run.workingDir, encoding: 'utf8' }).trim() === 'yes';
+    if (!hasSrc) qualityChecks.push('⚠️ 缺少 src/ 目录，建议规范项目结构');
+  } catch { /* ignore */ }
+
+  // 3. 依赖检查（是否有 package.json）
+  try {
+    const { execSync } = await import('child_process');
+    const hasPkg = execSync('test -f package.json && echo yes || echo no', { cwd: run.workingDir, encoding: 'utf8' }).trim() === 'yes';
+    if (!hasPkg) qualityChecks.push('⚠️ 缺少 package.json');
+  } catch { /* ignore */ }
+
+  if (qualityChecks.length > 0) {
+    logHere(runId, 'system', `🔍 代码质量检查:\n${qualityChecks.join('\n')}`);
+  }
+
+  if (!qualityPassed) {
+    // 质量不通过，注入修复指令到下一轮
+    logHere(runId, 'system', `❌ 代码质量不通过，将在下一轮修复。`);
+  }
+  return true;
+}
+
+/**
+ * First-round design supervision: capture design.md, run the design review,
+ * decompose into sub-tasks. Returns false when the invocation must end
+ * (review failed → re-design scheduled, or decomposition scheduled).
+ */
+async function processFirstRoundDesign(runId: string, run: AgentRun): Promise<boolean> {
+  if (run.currentChats !== 0 || !run.workingDir) return true;
+  const designPath = path.join(run.workingDir, '.agent', 'design.md');
+  const existingTasks = getSubTasks(runId);
+  if (!fs.existsSync(designPath) || existingTasks.length !== 0) return true;
+
+  // ─── 设计评审：自动审查 design.md 质量 ─────────────────────────
+  const designReview = await reviewDesignQuality(runId, run.workingDir);
+  if (!designReview.passed) {
+      logHere(runId, 'system', `🔍 设计评审未通过：\n${designReview.issues.slice(0, 500)}`);
+    // 注入评审意见，要求重新设计
+    setSetting(`design_review_${runId}`, designReview.issues);
+    // 继续当前轮次，让 Claude 重新设计
+    if (!getRun(runId)) return false;
+    setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+    return false;
+  }
+    logHere(runId, 'agent_thought', `🔍 设计评审通过：${designReview.summary || '设计合理'}`);
+  setSetting(`design_review_${runId}`, '');
+
+  // 自动通过设计审核，不再等人审
+  if (run.maxChats > 2) {
+      logHere(runId, 'system', `📐 设计文档已生成并通过自动评审，直接进入任务分解阶段。`);
+    await decomposePlan(runId, run.workingDir);
+    // Continue to next round
+    if (!getRun(runId)) return false;
+    setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+    return false;
+  }
+  await decomposePlan(runId, run.workingDir);
+  return true;
+}
+
+/**
+ * Phase 5: after decomposition, run independent sub-tasks in parallel.
+ * Returns false when the invocation must end (more rounds scheduled or the
+ * whole run concluded).
+ */
+async function runParallelSubTaskPhase(runId: string, run: AgentRun): Promise<boolean> {
+  const readyTasks = getReadySubTasks(runId);
+  if (readyTasks.length < 2) return true;
+
+  // Multiple independent tasks available — run them in parallel
+  const { completed, failed } = await runMultiAgentRound(runId, run);
+  if (completed > 0 || failed > 0) {
+      logHere(runId, 'agent_thought', `🤖 多 Agent 本轮完成 ${completed} 个，失败 ${failed} 个`);
+    // Re-check for more ready tasks (dependencies may have been satisfied)
+    const moreReady = getReadySubTasks(runId);
+    if (moreReady.length > 0) {
+      setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+      return false;
+    }
+    // Check if all tasks are done
+    const allDone = getSubTasks(runId).every(t => t.status === 'completed' || t.status === 'failed');
+    if (allDone) {
+      const failedCount = getSubTasks(runId).filter(t => t.status === 'failed').length;
+      if (failedCount > 0) {
+        concludeRun(runId, 'failed', `多 Agent 协作结束，但 ${failedCount} 个子任务失败，目标未完整达成。`);
+      } else {
+        concludeRun(runId, 'completed', `多 Agent 协作完成全部子任务`);
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Safety / budget / crash gates for the round outcome.
+ * Returns false when the invocation must end (paused, concluded, or a retry
+ * round has been scheduled).
+ */
+function handleRoundOutcomeGates(runId: string, run: AgentRun, outcome: ClaudeRunOutcome): boolean {
+  if (outcome.killedBySafety) {
+    // Already wrote agent_auth + status=awaiting_approval inside the round.
+    // Just stop here; resumeDeveloperAgentAfterApproval will re-enter once user decides.
+    return false;
+  }
+
+  if (outcome.budgetExhausted) {
+    concludeRun(
+      runId,
+      'failed',
+      `预算 $${(run.maxBudgetUsd ?? 0).toFixed(2)} 已耗尽（本轮花费 $${outcome.costUsdThisRound.toFixed(4)}）。Claude CLI 已自行终止。`
+    );
+    return false;
+  }
+
+  if (outcome.exitCode !== 0 && outcome.exitCode !== null) {
+    // Claude 子进程异常退出 — 自动重试而非直接失败
+    const retryCount = parseInt(getSetting(`retry_${runId}`, '0')) || 0;
+    const maxRetries = 3;
+
+    if (retryCount < maxRetries) {
+      const nextRetry = retryCount + 1;
+      setSetting(`retry_${runId}`, String(nextRetry));
+      logHere(runId, 'system', `⚠️ Claude 子进程异常退出 (exitCode=${outcome.exitCode})，自动重试第 ${nextRetry}/${maxRetries} 次...`);
+
+      // 简短延迟后重试当前轮次
+      setTimeout(() => runClaudeRealAgentStep(runId), 3000);
+      return false;
+    }
+
+    // 超过最大重试次数 — 标记失败
+    logHere(runId, 'system', `❌ Claude 子进程多次异常退出（已重试 ${maxRetries} 次），标记为失败。`);
+    concludeRun(runId, 'failed', `Claude 子进程异常退出: exitCode=${outcome.exitCode}，已重试 ${maxRetries} 次仍失败。`);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Generate a README for the finished project via the review model.
+ * Best-effort: failures are logged and ignored.
+ */
+async function generateProjectReadme(runId: string, workingDir: string): Promise<void> {
+  logHere(runId, 'agent_thought', `📝 正在生成项目文档...`);
+  try {
+    const { execSync } = await import('child_process');
+    const fileList = execSync(`find . -type f -name "*.ts" -o -name "*.tsx" -o -name "*.js" | grep -v node_modules | grep -v dist | sort`, {
+      cwd: workingDir, encoding: 'utf8', timeout: 5000
+    }).trim();
+
+    const docPrompt = `根据以下项目文件，生成完整的项目文档。
+
+项目文件：
+${fileList}
+
+请输出 Markdown 文档，包含：
+## 项目简介
+## 技术栈
+## 快速开始（安装、运行）
+## 功能列表
+## API 文档（所有端点）
+## 项目结构
+## 开发指南`;
+
+    const docResult = await callUnifiedLlm({
+      prompt: docPrompt,
+      model: selectModelForTask('review'),
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          content: { type: Type.STRING }
+        },
+        required: ['content']
+      }
+    });
+
+    const docParsed = extractJsonFromLlm(docResult, {}, 'generateDocs');
+    const docContent = typeof docParsed?.content === 'string' ? docParsed.content : '';
+    if (docContent) {
+      fs.writeFileSync(path.join(workingDir, 'README.md'), docContent, 'utf8');
+      logHere(runId, 'agent_thought', `📝 项目文档已生成: README.md`);
+    } else {
+      logHere(runId, 'system', `⚠️ 文档生成返回格式无效，跳过 README 写入`);
+    }
+  } catch (e: any) {
+    logHere(runId, 'system', `文档生成失败（忽略）: ${e?.message || e}`);
+  }
+}
+
+/**
+ * The round evaluator judged the task finished. Verify → code-review the
+ * current sub-task, advance to the next one, or run the finishing gates
+ * (README → quality gate → conclude / delivery gate). Every path terminates
+ * the step invocation; the caller returns right after awaiting this.
+ */
+async function completeSubTaskOrDeliver(runId: string, run: AgentRun, review: RoundReview, newChats: number): Promise<void> {
+  const allTasks = getSubTasks(runId);
+  const currentTask = allTasks.find(t => t.status === 'in_progress') || null;
+
+  if (currentTask) {
+    // ─── 渐进式验证：子任务完成后立即验证 ───────────────────────────
+    const verificationPassed = await verifySubTaskCompletion(runId, run.workingDir, currentTask);
+    if (!verificationPassed) {
+      // 验证失败 → 子任务需要修复，不标记 completed
+        logHere(runId, 'system', `⚠️ 子任务「${currentTask.title}」验证未通过，将在下一轮修复。`);
+      updateSubTask(currentTask.id, { status: 'in_progress', output: `验证未通过，需要修复后重新提交。` });
+      // 不进入下一个子任务，继续当前轮次
+      if (!getRun(runId)) return;
+      setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+      return;
+    }
+
+    // Mark current sub-task as completed
+    updateSubTask(currentTask.id, { status: 'completed', output: review.reasoning });
+      logHere(runId, 'agent_thought', `✅ 子任务完成: 「${currentTask.title}」(验证通过)`);
+
+    // ─── 代码审查：Claude B 审查 Claude A 的代码 ─────────────────
+    const reviewResult = await reviewCodeQuality(runId, run.workingDir, currentTask);
+    if (!reviewResult.passed) {
+        logHere(runId, 'system', `🔍 代码审查未通过：\n${reviewResult.issues.slice(0, 500)}`);
+      // 打回修复
+      updateSubTask(currentTask.id, { status: 'in_progress', output: `代码审查未通过，需要修复：\n${reviewResult.issues.slice(0, 300)}` });
+      // 注入审查意见到下一轮
+      setSetting(`code_review_${runId}`, reviewResult.issues);
+      if (!getRun(runId)) return;
+      setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+      return;
+    }
+      logHere(runId, 'agent_thought', `🔍 代码审查通过：${reviewResult.summary || '代码质量良好'}`);
+    setSetting(`code_review_${runId}`, '');
+
+    // Find next ready sub-task — same dependency resolver as the parallel
+    // path (getReadySubTasks), so sequential and parallel scheduling agree.
+    const nextTask = getReadySubTasks(runId)[0];
+
+    if (nextTask) {
+      // Start next sub-task
+      updateSubTask(nextTask.id, { status: 'in_progress' });
+        logHere(runId, 'agent_thought', `🚀 开始下一子任务: 「${nextTask.title}」`);
+      // Continue to next round instead of delivery gate
+      if (!getRun(runId)) return;
+      setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+      return;
+    }
+
+    // No ready sub-task left — fail if any work is unfinished instead of
+    // declaring success over failed/blocked sub-tasks
+    const failedTasks = allTasks.filter(t => t.status === 'failed');
+    const pendingTasks = allTasks.filter(t => t.status === 'pending');
+    if (failedTasks.length > 0 || pendingTasks.length > 0) {
+      concludeRun(runId, 'failed', `${failedTasks.length} 个子任务失败、${pendingTasks.length} 个子任务未执行，目标未完整达成。`);
+      return;
+    }
+
+    // No more sub-tasks — all done, run quality gate and generate docs before concluding
+    await generateProjectReadme(runId, run.workingDir!);
+
+    const qualityGate = await runQualityGate(runId, run.workingDir);
+    if (!qualityGate.passed) {
+        logHere(runId, 'system', `🔍 质量门禁未通过：\n${qualityGate.issues.slice(0, 500)}`);
+      updateSubTask(allTasks[allTasks.length - 1].id, { status: 'in_progress', output: `质量门禁未通过，需要修复：\n${qualityGate.issues.slice(0, 300)}` });
+      if (!getRun(runId)) return;
+      setTimeout(() => runClaudeRealAgentStep(runId), 2000);
+      return;
+    }
+      logHere(runId, 'system', `🔍 质量门禁通过：评分 ${qualityGate.score}/100\n${qualityGate.summary}`);
+    concludeRun(runId, 'completed', `全部 ${allTasks.length} 个子任务已完成。${review.reasoning} 质量评分: ${qualityGate.score}/100`);
+    return;
+  }
+
+  // No sub-tasks — deliver directly
+  await runDeliveryGate(runId, run, review.reasoning, newChats);
+}
+
 export async function runClaudeRealAgentStep(runId: string): Promise<void> {
   let run = getRun(runId);
   if (!run || run.status !== 'running') return;
@@ -3506,23 +4186,6 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
   }
 
   try {
-    // Shared: design-first directive for multi-file projects
-    const designDirective = `
-【架构设计阶段 — 请先完成设计，再开始编码】
-
-在开始实现之前，请先为这个项目输出一份技术方案。你的设计应该包括：
-1. **项目概述**：一句话说明要做什么
-2. **技术选型**：用什么语言、框架、工具
-3. **文件结构**：列出你计划创建的所有文件及其职责
-4. **模块划分**：各模块之间的依赖关系和通信方式
-5. **实现步骤**：按什么顺序做，每步的验收标准
-
-请将设计文档写入工作目录下的 \`.agent/design.md\` 文件（先创建 .agent 目录）。
-设计完成后，在消息中简要说明你的设计思路，然后开始编码实现。
-
-注意：如果目标只是一个简单的单文件脚本（如"写个 hello world"），可以跳过设计阶段直接开始。
-`;
-
     let promptForClaude: string;
     let allowedTools: string[] = [];
     let disallowedTools: string[] = [];
@@ -3533,406 +4196,24 @@ export async function runClaudeRealAgentStep(runId: string): Promise<void> {
     const hasClaudeOutput = allLogs.some(l => l.sender === 'claude_text');
 
     if (run.currentChats === 0 && !hasPriorPreauth) {
-      // ----- First round: pre-authorization review -----
-      initTodoList(runId);
-
-      // ─── 增量学习：读取历史教训 ──────────────────────────────────────
-      const historicalLessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
-      if (historicalLessons) {
-          logHere(runId, 'agent_thought', `📖 发现历史教训：${historicalLessons.length > 100 ? historicalLessons.slice(0, 100) + '...' : historicalLessons}`);
-      }
-
-      // ─── 增量开发模式：分析现有项目结构 ──────────────────────────────
-      let existingProjectContext = '';
-      if (run.existingProject && run.workingDir) {
-        try {
-          const { execSync } = await import('child_process');
-          const fileList = execSync(`find . -type f -not -path './node_modules/*' -not -path './.git/*' -not -path './.agent/*' -not -name 'package-lock.json' -not -name '*.db' | head -50`, {
-            cwd: run.workingDir, encoding: 'utf8', timeout: 5000
-          }).trim();
-          const pkgJson = execSync('cat package.json 2>/dev/null || echo ""', {
-            cwd: run.workingDir, encoding: 'utf8', timeout: 5000
-          }).trim();
-
-          existingProjectContext = `
-【现有项目分析 — 你将在已有项目基础上添加功能】
-已有文件结构:
-${fileList}
-
-${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
-
-请在设计时考虑现有代码结构，不要覆盖已有文件。新功能应该与现有代码集成。`;
-            logHere(runId, 'agent_thought', `📁 检测到现有项目，将基于现有结构添加功能`);
-        } catch { /* ignore */ }
-      }
-
-      // ─── 上下文增强：自动提取项目约定 ────────────────────────────────
-      let projectContext = '';
-      if (run.workingDir) {
-        projectContext = extractProjectContext(run.workingDir);
-        if (projectContext) {
-            logHere(runId, 'agent_thought', `📋 已提取项目上下文（技术栈、规范、文件结构）`);
-        }
-      }
-
-      // ─── TDD 要求 — 开发过程中自动编写测试 ───────────────────────────
-      const tddDirective = `
-【测试驱动开发要求 — 必须遵守】
-1. 每个新功能/模块必须配套编写单元测试
-2. 测试文件放在 test/ 或 __tests__/ 目录，命名为 *.test.ts 或 *.spec.ts
-3. 测试覆盖: 主流程、边界条件、错误处理
-4. 先写测试，再写实现，确保测试通过
-5. 使用 vitest 或 jest 作为测试框架
-6. 最终测试覆盖率应 >= 70%
-
-示例:
-- 实现用户认证 → 写 auth.test.ts（登录成功/失败/令牌过期）
-- 实现文章 CRUD → 写 posts.test.ts（增/删/改/查/权限）
-- 实现搜索功能 → 写 search.test.ts（关键词匹配/空结果/分页）`;
-
-      // Inject TDD directive into the preauth prompt for Claude
-      logHere(runId, 'agent_thought', `🧪 已注入 TDD 要求（每个功能必须配套单元测试）`);
-
-      logHere(runId, 'agent_thought', `🧠 启动前预授权评审中：评估目标安全性并起草初始 prompt...`);
-      let decision: PreauthDecision;
-      try {
-        decision = await reviewPreauthorization(run);
-      } catch (e: any) {
-        concludeRun(runId, 'failed', `预授权评审失败: ${e?.message || e}`);
-        return;
-      }
-      if (!decision.isSafe) {
-          logHere(
-          runId,
-          'agent_auth',
-          `🚫 预授权拒绝: ${decision.reason}\n该目标在 AGENT 看来涉及高风险操作，已挂起，等待用户决策。`,
-          { isSafe: false, requiresApproval: true, isApproved: false }
-        );
-        updateRun({ id: runId, status: 'awaiting_approval' });
-        return;
-      }
-      logHere(
-        runId,
-        'agent_auth',
-        `🛡️ 预授权通过。\n原因: ${decision.reason}\n允许工具: ${decision.allowedTools.join(', ') || '(默认)'}\n禁止工具: ${decision.disallowedTools.join(', ') || '(无)'}`
-      );
-      updateTodoItem(runId, 'preauth', 'done');
-      updateTodoItem(runId, 'requirements', 'in_progress');
-      // ✅ 首次评审后保存工具权限到数据库，供恢复时复用
-      updateRun({
-        id: runId,
-        allowedTools: JSON.stringify(decision.allowedTools),
-        disallowedTools: JSON.stringify(decision.disallowedTools)
-      });
-      promptForClaude = decision.promptForClaude;
-      // Inject cross-session project memory into the first-round prompt so
-      // Claude has the prior context (tech stack / conventions / progress).
-      const memoryBlock = buildMemoryContextBlock(run.workingDir);
-      if (memoryBlock) {
-        promptForClaude = `${memoryBlock}\n\n---\n\n${promptForClaude}`;
-          logHere(runId, 'agent_thought', `🧠 已注入项目历史记忆到首轮 prompt（${memoryBlock.length} 字）`);
-      }
-
-      // Inject historical lessons to avoid repeating past mistakes
-      const lessons = loadHistoricalLessons(run.workingDir, run.targetGoal);
-      if (lessons) {
-        const lessonsBlock = `【历史教训 — 以下是之前犯过的错误，这次务必避免】\n${lessons}`;
-        promptForClaude = `${lessonsBlock}\n\n---\n\n${promptForClaude}`;
-      }
-
-      // ----- Phase 1.5: Requirements Confirmation -----
-      // Analyze requirements and calculate certainty score.
-      // High certainty (>= 75) → skip straight to design.
-      // Low certainty (< 75) → pause for user review.
-      // Skipped entirely when the user already confirmed a paused run —
-      // re-analyzing the unchanged goal would pause again (infinite loop).
-      if (getSetting(`reqConfirmed_${runId}`, '')) {
-          logHere(runId, 'system', `📋 需求已由用户确认，跳过重复分析，继续调研与设计。`);
-      } else {
-      logHere(runId, 'agent_thought', `📋 正在进行需求分析：评估确定性...`);
-      updateTodoItem(runId, 'requirements', 'done'); updateTodoItem(runId, 'design', 'in_progress');
-      const requirements = await reviewRequirements(run);
-      if (requirements) {
-        const reqSummary = formatRequirements(requirements);
-          logHere(runId, 'system', reqSummary);
-
-        // Store requirements in planDoc for later resume
-        const reqJson = JSON.stringify(requirements, null, 2);
-
-        if (requirements.certaintyScore >= REQUIREMENTS_CERTAINTY_THRESHOLD) {
-          // High certainty → continue to design phase directly
-            logHere(runId, 'system', `🟢 确定性 ${requirements.certaintyScore} 分（≥ ${REQUIREMENTS_CERTAINTY_THRESHOLD}），直接进入设计阶段。`);
-        } else {
-          // Low certainty → pause for user review
-          updateRun({ id: runId, status: 'awaiting_requirements_confirm', planDoc: reqJson });
-            logHere(runId, 'system', `🔴 确定性 ${requirements.certaintyScore} 分（< ${REQUIREMENTS_CERTAINTY_THRESHOLD}），暂停等待确认。`);
-          return;
-        }
-      }
-      } // end reqConfirmed-skip
-
-      // ─── Phase 1.6: Online Research ───────────────────────────────────
-      // Search for open-source solutions and best practices before designing.
-      logHere(runId, 'agent_thought', `🔍 正在进行在线调研：搜索开源方案和最佳实践...`);
-      updateTodoItem(runId, 'requirements', 'done');
-      const researchResult = await conductOnlineResearch(runId, run);
-
-      if (researchResult) {
-          logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目，已保存到 .agent/research/`);
-      }
-      updateTodoItem(runId, 'design', 'in_progress');
-
-      // Inject design-first directive (defined above, shared across branches)
-      const enhancedDesignDirective = `
-【架构设计阶段 — 请先完成完整的技术设计，再开始编码】
-
-在开始实现之前，请先为这个项目输出一份完整的技术方案。你的设计文档必须包括：
-
-## 1. 项目概述
-- 一句话说明要做什么
-
-## 2. 技术选型
-- 前端/后端框架、数据库、关键依赖
-
-## 3. API 契约
-- 所有 RESTful 端点（方法、路径、请求体、响应体）
-
-## 4. 数据库设计
-- 表结构、字段、关系
-
-## 5. 组件/模块结构
-- 前端组件树、后端模块划分
-
-## 6. 用户流程
-- 典型用户的操作步骤
-
-## 7. 实现步骤
-- 分阶段实现，每阶段的验收标准
-
-请将设计文档写入工作目录下的 \`.agent/design.md\` 文件。
-设计必须完整，不要只做前端展示，要包含完整的前后端架构。`;
-      promptForClaude = `${enhancedDesignDirective}\n\n---\n\n${promptForClaude}`;
-      logHere(runId, 'agent_thought', `🧠 已注入增强版架构设计指令（要求完整的技术设计：API + 数据库 + 组件）`);
-
-
-      // ─── 功能清单确认 — 开发前让用户确认 ──────────────────────────────
-      const researchRaw = getSetting(`research_${runId}`, null);
-      if (researchRaw) {
-        try {
-          const insights = JSON.parse(researchRaw);
-          const featureList = (insights.recommendations || insights.features || []).slice(0, 20);
-          if (featureList.length > 0) {
-            const featureBlock = `
-【建议功能清单 — 请确认后回复"确认"开始开发】
-${featureList.map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
-
-回复"确认"后，Agent 将按此清单逐项实现。如需增删功能，请直接回复修改意见。`;
-            logHere(runId, 'system', featureBlock);
-            updateRun({ id: runId, status: 'awaiting_feature_confirm', planDoc: JSON.stringify({ features: featureList }) });
-            logHere(runId, 'agent_thought', `⏸️ 等待用户确认功能清单...`);
-            return;
-          }
-        } catch { /* ignore parse errors */ }
-      }
-
-      // Inject research insights into prompt for Claude (if no confirmation needed)
-      if (researchRaw) {
-        try {
-          const insights = JSON.parse(researchRaw);
-          const researchBlock = `
-【开源项目调研结果 — 请在设计时参考】
-
-## 常见功能清单
-${(insights.features || []).map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
-
-## 常见设计模式
-${(insights.patterns || []).map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}
-
-## 典型用户操作流程
-${(insights.flows || []).map((f: string, i: number) => `${i + 1}. ${f}`).join('\n')}
-
-## 建议实现的功能清单
-${(insights.recommendations || []).map((r: string, i: number) => `${i + 1}. ${r}`).join('\n')}
-
-请在架构设计和编码时，参考上述开源项目的功能清单、设计模式和用户流程。确保你的应用具备完整的功能集和良好的用户体验。`;
-          promptForClaude = `${promptForClaude}\n\n---\n\n${researchBlock}`;
-          logHere(runId, 'agent_thought', `📚 已注入开源调研结果（${insights.features?.length || 0} 个功能、${insights.patterns?.length || 0} 个设计模式）`);
-        } catch { /* ignore parse errors */ }
-      }
-
-      // ----- Tech Stack Template Injection -----
-      // If a tech template was selected, inject its tech requirements
-      const techTemplateId = run.techTemplate;
-      if (techTemplateId && techTemplateId !== 'custom') {
-        const { getTechTemplateByKey } = await import('./db/sqlite');
-        const tpl = getTechTemplateByKey(techTemplateId);
-        if (tpl) {
-          promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${tpl.prompt}`;
-            logHere(runId, 'agent_thought', `🛠️ 已注入技术路线模板: ${tpl.name} (${techTemplateId})`);
-        }
-      }
-
-      // ----- UI Style Injection -----
-      const uiStyle = run.uiStyle;
-      if (uiStyle) {
-        const styleDescriptions: Record<string, string> = {
-          glassmorphism: '【UI 风格 — 毛玻璃】使用 backdrop-filter: blur() 创建模糊背景效果，配合渐变背景和半透明卡片。卡片使用柔和阴影和圆角。整体现代感强。',
-          minimal: '【UI 风格 — 极简】白底黑字，细边框（1px solid #e5e7eb），大量留白（padding 24px+），无装饰性元素，字体使用 sans-serif，克制使用色彩。',
-          neomorphism: '【UI 风格 — 新拟态】使用柔和阴影创建内凹/外凸效果。背景为浅灰色（#e0e5ec），阴影使用 box-shadow: 8px 8px 16px #b8b9be, -8px -8px 16px #ffffff。圆角较大（16px+）。',
-          brutalism: '【UI 风格 — 粗野主义】粗边框（3px solid black），无圆角，高对比度，大胆使用纯黑和亮色，字体使用 monospace 或粗体 sans-serif。',
-          enterprise: '【UI 风格 — 企业级】标准后台布局：左侧导航栏 + 顶部面包屑 + 内容区。数据使用表格展示，配色保守（蓝/灰为主），强调可读性和信息密度。',
-          playful: '【UI 风格 — 活泼】大圆角（12px+），emoji 作为图标，渐变色背景，丰富的 CSS 动画（bounce、pulse、spin），色彩鲜艳。',
-        };
-        const styleDesc = styleDescriptions[uiStyle] || styleDescriptions.glassmorphism;
-        promptForClaude = `${promptForClaude}\n\n---\n\n${styleDesc}`;
-          logHere(runId, 'agent_thought', `🎨 已注入 UI 风格: ${uiStyle}`);
-      }
-
-      allowedTools = decision.allowedTools;
-      disallowedTools = decision.disallowedTools;
+      // ----- First round: pre-authorization review + pipeline phases -----
+      const prepared = await prepareFirstRoundPrompt(run, runId);
+      if (!prepared) return;
+      promptForClaude = prepared.promptForClaude;
+      allowedTools = prepared.allowedTools;
+      disallowedTools = prepared.disallowedTools;
     } else if (run.currentChats === 0 && hasPriorPreauth && !hasClaudeOutput) {
-      // ----- Resume after interrupt: pre-auth done but first Claude round didn't complete -----
-      // Check for new supplement and analyze impact
-      const latestSupplement = [...allLogs].reverse().find(l => l.sender === 'user' && l.message.includes('补充需求'));
-      const existingSubTasks = getSubTasks(runId);
-      let existingDesign: string | null = null;
-      const designPath = run.workingDir ? path.resolve(run.workingDir, '.agent/design.md') : null;
-      const hasDesign = designPath && fs.existsSync(designPath);
-
-      if (hasDesign) {
-        try { existingDesign = fs.readFileSync(designPath, 'utf8'); } catch { /* ignore */ }
-      }
-
-      if (latestSupplement && (existingDesign || existingSubTasks.length > 0)) {
-        // Analyze impact of supplement on existing plan
-          logHere(runId, 'agent_thought', `📊 正在分析补充需求的影响范围...`);
-        const supplement = latestSupplement.message.replace('📋 补充需求: ', '');
-        const impact = await analyzeSupplementImpact(run, supplement, existingDesign, existingSubTasks, run.targetGoal);
-
-          logHere(runId, 'agent_thought', `📋 补充需求影响分析：\n${impact.adjustedPlan}`);
-
-        // Mark affected sub-tasks as pending for re-planning
-        if (impact.needsReSubTasks && impact.affectedSubTaskIds.length > 0) {
-          for (const taskId of impact.affectedSubTaskIds) {
-            const current = existingSubTasks.find(t => t.id === taskId);
-            if (current && (current.status === 'pending' || current.status === 'in_progress')) {
-              updateSubTask(taskId, { status: 'pending', output: `因补充需求重新规划：${impact.summary}` });
-            }
-          }
-        }
-
-        if (impact.needsReDesign || !hasDesign) {
-            logHere(runId, 'agent_thought', `🔄 需要重新设计架构，根据补充需求调整方案`);
-        }
-
-        promptForClaude = run.targetGoal;
-        if (!hasDesign || impact.needsReDesign) {
-          promptForClaude = `${designDirective}\n\n---\n\n补充需求：${supplement}\n\n请结合原始目标和补充需求，重新完善设计文档。`;
-        } else {
-          promptForClaude = `用户补充了需求：${supplement}\n\n已有设计文档无需大改，请根据补充内容调整后续实现方案。`;
-        }
-      } else {
-        promptForClaude = run.targetGoal;
-        if (!hasDesign) {
-          promptForClaude = `${designDirective}\n\n---\n\n${promptForClaude}`;
-            logHere(runId, 'agent_thought', `🧠 恢复执行：design.md 不存在，注入架构设计指令`);
-        } else {
-            logHere(runId, 'agent_thought', `📄 design.md 已存在，跳过设计阶段，直接进入编码`);
-        }
-      }
-
-      // ─── Online Research (also run on resume if not already done) ────
-      const existingResearch = run.workingDir
-        ? path.join(run.workingDir, '.agent', 'research', 'open-source-research.md')
-        : null;
-      const hasResearch = existingResearch && fs.existsSync(existingResearch);
-      if (!hasResearch && run.workingDir) {
-          logHere(runId, 'agent_thought', `🔍 恢复执行：正在进行在线调研...`);
-        const researchResult = await conductOnlineResearch(runId, run);
-        if (researchResult) {
-            logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目`);
-          (run as any)._researchBlock = researchResult;
-        }
-      }
-
-      logHere(runId, 'agent_thought', `🔄 恢复执行：预授权和需求分析已完成，跳过评审阶段，直接进入 Claude 执行。`);
-      // Restore saved tool permissions
-      try {
-        allowedTools = JSON.parse(run.allowedTools || '[]');
-        disallowedTools = JSON.parse(run.disallowedTools || '[]');
-      } catch {
-        allowedTools = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep'];
-        disallowedTools = [];
-      }
-      // Inject tech template if available
-      const techTemplateId = run.techTemplate;
-      if (techTemplateId && techTemplateId !== 'custom') {
-        const { getTechTemplateByKey } = await import('./db/sqlite');
-        const tpl = getTechTemplateByKey(techTemplateId);
-        if (tpl) {
-          promptForClaude = `${promptForClaude}\n\n---\n\n【技术路线约束 — 必须遵守以下技术选型】\n${tpl.prompt}`;
-        }
-      }
+      const preparedResume = await prepareResumeRoundPrompt(run, runId, allLogs);
+      promptForClaude = preparedResume.promptForClaude;
+      allowedTools = preparedResume.allowedTools;
+      disallowedTools = preparedResume.disallowedTools;
     } else {
       // ----- Subsequent rounds: AGENT-crafted next prompt from previous review -----
-      // We stored the next prompt in the previous round's agent_thought; re-derive from the last claude_text + goal
-      const logs = getLogs(runId);
-      const lastClaudeText =
-        [...logs].reverse().find((l) => l.sender === 'claude_text')?.message || '';
-
-      // Find current in-progress sub-task
-      const allTasks = getSubTasks(runId);
-      const currentTask = allTasks.find(t => t.status === 'in_progress') || null;
-
-      const followup = await reviewRoundOutcome(run, lastClaudeText, currentTask);
-      if (followup.isTaskFinished) {
-        concludeRun(runId, 'completed', `Task finished as judged by AGENT after ${run.currentChats} round(s). Reason: ${followup.reasoning}`);
-        return;
-      }
-      logHere(runId, 'agent_thought', `🧠 第 ${run.currentChats + 1} 轮规划: ${followup.reasoning}`);
-      promptForClaude = followup.nextPromptForClaude || `请继续推进目标: ${run.targetGoal}`;
-
-      // Inject failure context if there's a recent failure to recover from
-      const failureContext = getFailureContext(runId);
-      if (failureContext) {
-        promptForClaude = `${failureContext}\n\n---\n\n${promptForClaude}`;
-          logHere(runId, 'agent_thought', `🔧 已注入失败分析到下一轮 prompt`);
-      }
-
-      // Inject code review issues if there are issues to fix
-      const codeReviewIssues = getSetting(`code_review_${runId}`, '');
-      if (codeReviewIssues) {
-        const reviewBlock = `【代码审查意见 — 请修复以下问题】\n${codeReviewIssues}`;
-        promptForClaude = `${reviewBlock}\n\n---\n\n${promptForClaude}`;
-          logHere(runId, 'agent_thought', `🔍 已注入代码审查意见到下一轮 prompt`);
-      }
-      // ✅ 方案 A：完全恢复上次状态 — 复用数据库中保存的工具清单
-      // 避免每次恢复时重新运行 reviewPreauthorization 导致工具权限变更
-      const savedAllowedTools = run.allowedTools || '[]';
-      const savedDisallowedTools = run.disallowedTools || '[]';
-      try {
-        allowedTools = JSON.parse(savedAllowedTools);
-        disallowedTools = JSON.parse(savedDisallowedTools);
-          logHere(runId, 'agent_thought', `🛠️ 复用历史工具清单: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
-      } catch {
-        // Fallback: 如果数据库中没有，重新评审一次并保存
-        try {
-          const reauth = await reviewPreauthorization(run);
-          allowedTools = reauth.allowedTools;
-          disallowedTools = reauth.disallowedTools;
-          // 保存到数据库供下次恢复使用
-          updateRun({
-            id: runId,
-            allowedTools: JSON.stringify(allowedTools),
-            disallowedTools: JSON.stringify(disallowedTools)
-          });
-            logHere(runId, 'agent_thought', `🛠️ 重新评审工具权限并保存: 允许[${allowedTools.join(', ')}] / 禁止[${disallowedTools.join(', ')}]`);
-        } catch {
-          allowedTools = [];
-          disallowedTools = [];
-            logHere(runId, 'agent_thought', `⚠️ 工具权限评审失败，使用默认空清单`);
-        }
-      }
+      const preparedNext = await prepareNextRoundPrompt(run, runId);
+      if (!preparedNext) return;
+      promptForClaude = preparedNext.promptForClaude;
+      allowedTools = preparedNext.allowedTools;
+      disallowedTools = preparedNext.disallowedTools;
     }
 
     // First round: scaffold the project as a git repo so we can track per-run changes.
@@ -3951,49 +4232,7 @@ ${(insights.recommendations || []).map((r: string, i: number) => `${i + 1}. ${r}
       }
     }
 
-    // Inject user-confirmed requirements (persisted flag set by the confirm
-    // endpoint + planDoc). The previous in-memory `_requirementsBlock`
-    // mechanism was dead code: the resume block below never executed because
-    // the entry guard has already narrowed run.status to 'running'.
-    if (getSetting(`reqConfirmed_${runId}`, '')) {
-      try {
-        const req = run.planDoc ? (JSON.parse(run.planDoc) as RequirementsAnalysis) : null;
-        if (req?.features?.length) {
-          const reqBlock = `\n\n【已确认的需求 — 必须遵守】\n项目类型：${req.projectType}\n核心功能：${req.features.join('、')}\n技术建议：${req.techStack || '自行选择'}\n预期交付：${req.deliverables.join('、')}${req.ambiguities?.length ? `\n注意：以下不明确的点尚未得到用户确认，请自行合理假设：${req.ambiguities.join('、')}` : ''}`;
-          promptForClaude = `${reqBlock}\n\n---\n\n${promptForClaude}`;
-            logHere(runId, 'system', `📋 已注入用户确认的需求到 Claude prompt`);
-        }
-      } catch { /* planDoc malformed — skip injection */ }
-      // Research results from the first pass are persisted in settings —
-      // re-inject them so the confirmed run still benefits from调研.
-      try {
-        const researchRaw = getSetting(`research_${runId}`, '');
-        const savedResearch = researchRaw ? JSON.parse(researchRaw) : null;
-        if (savedResearch?.recommendations?.length) {
-          const researchText = `【在线调研结论 — 供设计/编码参考】\n共性行业功能：${(savedResearch.features || []).slice(0, 10).join('、')}\n建议实现的功能清单：\n${(savedResearch.recommendations || []).map((f: string) => `- ${f}`).join('\n')}`;
-          promptForClaude = `${researchText}\n\n---\n\n${promptForClaude}`;
-        }
-      } catch { /* optional */ }
-    }
-
-    // Inject research results if available (set during resume from requirements)
-    const researchBlock = (run as any)._researchBlock;
-    if (researchBlock && researchBlock.projects?.length > 0) {
-      // 精选 2-3 个最有参考价值的项目
-      const topProjects = researchBlock.projects.slice(0, 3);
-      const refText = `【在线调研结果 — 精选参考方案（从 ${researchBlock.projects.length} 个项目中精选 ${topProjects.length} 个）】
-${topProjects.map((p: any) => `### ${p.name}
-- URL: ${p.url} (${p.stars})
-- 简介: ${p.summary}
-- 核心功能: ${p.keyFeatures?.join('、') || 'N/A'}
-- 参考价值: ${p.whyRelevant}
-`).join('\n')}
-
-请在架构设计时重点参考上述 ${topProjects.length} 个项目的设计思路。理解后重新实现，不要直接复制代码。`;
-      promptForClaude = `${refText}\n\n---\n\n${promptForClaude}`;
-      logHere(runId, 'agent_thought', `📚 已将调研结果精选为 ${topProjects.length} 个参考方案注入 Claude prompt（共 ${researchBlock.projects.length} 个项目）`);
-      delete (run as any)._researchBlock;
-    }
+    promptForClaude = injectSharedContext(run, runId, promptForClaude);
 
     // Log the AGENT→Claude prompt verbatim
     logHere(runId, 'agent_to_claude', `📤 发送给 Claude:\n${promptForClaude}`);
@@ -4010,93 +4249,12 @@ ${topProjects.map((p: any) => `### ${p.name}
       updateRun({ id: runId, claudeSessionId: outcome.capturedSessionId });
     }
 
-    // ─── Agent 监督验证 + 代码质量检查 ──────────────────────────────────
-    // 每轮 Claude 完成后，Agent 进行代码质量检查
-    const qualityChecks: string[] = [];
-    let qualityPassed = true;
-
-    // 1. TypeScript 编译检查
-    const tscResult = await runTypeScriptCheck(runId, run.workingDir);
-    if (tscResult === 'has_errors') {
-      qualityChecks.push('❌ TypeScript 编译失败');
-      qualityPassed = false;
-      await recordFailure(runId, 'compilation', 'TypeScript 编译检查失败', run.workingDir);
-      if (!shouldRetry(runId)) {
-        logHere(runId, 'system', `🚫 编译多次失败，标记为失败。`);
-        concludeRun(runId, 'failed', `TypeScript 编译多次失败，达到最大重试次数。`);
-        return;
-      }
-    } else if (tscResult === 'ok') {
-      qualityChecks.push('✅ TypeScript 编译通过');
-      clearFailureRecord(runId);
-      setSetting(`tsc_errors_${runId}`, '');
-    }
-
-    // 2. 代码结构检查（是否有 src/ 目录、是否有组件/路由分离）
-    try {
-      const { execSync } = await import('child_process');
-      const hasSrc = execSync('test -d src && echo yes || echo no', { cwd: run.workingDir, encoding: 'utf8' }).trim() === 'yes';
-      if (!hasSrc) qualityChecks.push('⚠️ 缺少 src/ 目录，建议规范项目结构');
-    } catch { /* ignore */ }
-
-    // 3. 依赖检查（是否有 package.json）
-    try {
-      const { execSync } = await import('child_process');
-      const hasPkg = execSync('test -f package.json && echo yes || echo no', { cwd: run.workingDir, encoding: 'utf8' }).trim() === 'yes';
-      if (!hasPkg) qualityChecks.push('⚠️ 缺少 package.json');
-    } catch { /* ignore */ }
-
-    if (qualityChecks.length > 0) {
-      logHere(runId, 'system', `🔍 代码质量检查:\n${qualityChecks.join('\n')}`);
-    }
-
-    if (!qualityPassed) {
-      // 质量不通过，注入修复指令到下一轮
-      logHere(runId, 'system', `❌ 代码质量不通过，将在下一轮修复。`);
-    }
+    if (!(await runPostRoundQualityChecks(runId, run))) return;
 
     // Capture design document if Claude wrote one this round
     tryCaptureDesignDoc(runId, run.workingDir);
 
-    // After first round: if design doc was created, pause for review or decompose
-    if (run.currentChats === 0 && run.workingDir) {
-      const designPath = path.join(run.workingDir!, '.agent', 'design.md');
-      const existingTasks = getSubTasks(runId);
-      if (fs.existsSync(designPath) && existingTasks.length === 0) {
-        // ─── 设计评审：自动审查 design.md 质量 ─────────────────────────
-        const designReview = await reviewDesignQuality(runId, run.workingDir!);
-        if (!designReview.passed) {
-            logHere(runId, 'system', `🔍 设计评审未通过：\n${designReview.issues.slice(0, 500)}`);
-          // 注入评审意见，要求重新设计
-          setSetting(`design_review_${runId}`, designReview.issues);
-          // 继续当前轮次，让 Claude 重新设计
-          run = getRun(runId) as AgentRun;
-          if (!run) return;
-          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
-          return;
-        }
-          logHere(runId, 'agent_thought', `🔍 设计评审通过：${designReview.summary || '设计合理'}`);
-        setSetting(`design_review_${runId}`, '');
-
-        // 自动通过设计审核，不再等人审
-        if (run.maxChats > 2) {
-            logHere(runId, 'system', `📐 设计文档已生成并通过自动评审，直接进入任务分解阶段。`);
-          await decomposePlan(runId, run.workingDir);
-          // Continue to next round
-          run = getRun(runId) as AgentRun;
-          if (!run) return;
-          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
-          return;
-        }
-        await decomposePlan(runId, run.workingDir);
-      }
-    }
-
-    // (The former "Resume from requirements confirmation" block was dead
-    // code — the entry guard had already narrowed run.status to 'running',
-    // so the awaiting_requirements_confirm check never fired. Requirements
-    // injection now happens at the prompt assembly point above, keyed on
-    // the persisted `reqConfirmed_<runId>` flag.)
+    if (!(await processFirstRoundDesign(runId, run))) return;
 
     // Resume from feature confirmation
     if (run.status === 'awaiting_feature_confirm') {
@@ -4112,75 +4270,14 @@ ${topProjects.map((p: any) => `### ${p.name}
       logHere(runId, 'agent_thought', `🔧 设计需要修改：\n${designReviewIssues.slice(0, 300)}`);
     }
 
-    // Phase 5: After decomposition, try to run independent sub-tasks in parallel
-    {
-      const readyTasks = getReadySubTasks(runId);
-      if (readyTasks.length >= 2) {
-        // Multiple independent tasks available — run them in parallel
-        const { completed, failed } = await runMultiAgentRound(runId, run);
-        if (completed > 0 || failed > 0) {
-            logHere(runId, 'agent_thought', `🤖 多 Agent 本轮完成 ${completed} 个，失败 ${failed} 个`);
-          // Re-check for more ready tasks (dependencies may have been satisfied)
-          const moreReady = getReadySubTasks(runId);
-          if (moreReady.length > 0) {
-            setTimeout(() => runClaudeRealAgentStep(runId), 2000);
-            return;
-          }
-          // Check if all tasks are done
-          const allDone = getSubTasks(runId).every(t => t.status === 'completed' || t.status === 'failed');
-          if (allDone) {
-            const failedCount = getSubTasks(runId).filter(t => t.status === 'failed').length;
-            if (failedCount > 0) {
-              concludeRun(runId, 'failed', `多 Agent 协作结束，但 ${failedCount} 个子任务失败，目标未完整达成。`);
-            } else {
-              concludeRun(runId, 'completed', `多 Agent 协作完成全部子任务`);
-            }
-            return;
-          }
-        }
-      }
-    }
+    if (!(await runParallelSubTaskPhase(runId, run))) return;
 
     // Update token + chat counters
     const newChats = run.currentChats + 1;
     const newTokens = run.currentTokens + outcome.usageTokensThisRound;
     updateRun({ id: runId, currentTokens: newTokens, currentChats: newChats });
 
-    if (outcome.killedBySafety) {
-      // Already wrote agent_auth + status=awaiting_approval inside the round.
-      // Just stop here; resumeDeveloperAgentAfterApproval will re-enter once user decides.
-      return;
-    }
-
-    if (outcome.budgetExhausted) {
-      concludeRun(
-        runId,
-        'failed',
-        `预算 $${(run.maxBudgetUsd ?? 0).toFixed(2)} 已耗尽（本轮花费 $${outcome.costUsdThisRound.toFixed(4)}）。Claude CLI 已自行终止。`
-      );
-      return;
-    }
-
-    if (outcome.exitCode !== 0 && outcome.exitCode !== null) {
-      // Claude 子进程异常退出 — 自动重试而非直接失败
-      const retryCount = parseInt(getSetting(`retry_${runId}`, '0')) || 0;
-      const maxRetries = 3;
-
-      if (retryCount < maxRetries) {
-        const nextRetry = retryCount + 1;
-        setSetting(`retry_${runId}`, String(nextRetry));
-        logHere(runId, 'system', `⚠️ Claude 子进程异常退出 (exitCode=${outcome.exitCode})，自动重试第 ${nextRetry}/${maxRetries} 次...`);
-
-        // 简短延迟后重试当前轮次
-        setTimeout(() => runClaudeRealAgentStep(runId), 3000);
-        return;
-      }
-
-      // 超过最大重试次数 — 标记失败
-      logHere(runId, 'system', `❌ Claude 子进程多次异常退出（已重试 ${maxRetries} 次），标记为失败。`);
-      concludeRun(runId, 'failed', `Claude 子进程异常退出: exitCode=${outcome.exitCode}，已重试 ${maxRetries} 次仍失败。`);
-      return;
-    }
+    if (!handleRoundOutcomeGates(runId, run, outcome)) return;
 
     // Evaluate whether the goal is achieved
     let review: RoundReview;
@@ -4192,130 +4289,9 @@ ${topProjects.map((p: any) => `### ${p.name}
     }
     logHere(runId, 'agent_thought', `🧠 轮次评估: ${review.reasoning}${review.isTaskFinished ? ' (任务已完成)' : ''}`);
     if (review.isTaskFinished) {
-      // Check if there are remaining sub-tasks
-      const allTasks = getSubTasks(runId);
-      const currentTask = allTasks.find(t => t.status === 'in_progress') || null;
-
-      if (currentTask) {
-        // ─── 渐进式验证：子任务完成后立即验证 ───────────────────────────
-        const verificationPassed = await verifySubTaskCompletion(runId, run.workingDir, currentTask);
-        if (!verificationPassed) {
-          // 验证失败 → 子任务需要修复，不标记 completed
-            logHere(runId, 'system', `⚠️ 子任务「${currentTask.title}」验证未通过，将在下一轮修复。`);
-          updateSubTask(currentTask.id, { status: 'in_progress', output: `验证未通过，需要修复后重新提交。` });
-          // 不进入下一个子任务，继续当前轮次
-          run = getRun(runId) as AgentRun;
-          if (!run) return;
-          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
-          return;
-        }
-
-        // Mark current sub-task as completed
-        updateSubTask(currentTask.id, { status: 'completed', output: review.reasoning });
-          logHere(runId, 'agent_thought', `✅ 子任务完成: 「${currentTask.title}」(验证通过)`);
-
-        // ─── 代码审查：Claude B 审查 Claude A 的代码 ─────────────────
-        const reviewResult = await reviewCodeQuality(runId, run.workingDir, currentTask);
-        if (!reviewResult.passed) {
-            logHere(runId, 'system', `🔍 代码审查未通过：\n${reviewResult.issues.slice(0, 500)}`);
-          // 打回修复
-          updateSubTask(currentTask.id, { status: 'in_progress', output: `代码审查未通过，需要修复：\n${reviewResult.issues.slice(0, 300)}` });
-          // 注入审查意见到下一轮
-          setSetting(`code_review_${runId}`, reviewResult.issues);
-          run = getRun(runId) as AgentRun;
-          if (!run) return;
-          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
-          return;
-        }
-          logHere(runId, 'agent_thought', `🔍 代码审查通过：${reviewResult.summary || '代码质量良好'}`);
-        setSetting(`code_review_${runId}`, '');
-
-        // Find next ready sub-task — same dependency resolver as the parallel
-        // path (getReadySubTasks), so sequential and parallel scheduling agree.
-        const nextTask = getReadySubTasks(runId)[0];
-
-        if (nextTask) {
-          // Start next sub-task
-          updateSubTask(nextTask.id, { status: 'in_progress' });
-            logHere(runId, 'agent_thought', `🚀 开始下一子任务: 「${nextTask.title}」`);
-          // Continue to next round instead of delivery gate
-          run = getRun(runId) as AgentRun;
-          if (!run) return;
-          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
-          return;
-        }
-
-        // No ready sub-task left — fail if any work is unfinished instead of
-        // declaring success over failed/blocked sub-tasks
-        const failedTasks = allTasks.filter(t => t.status === 'failed');
-        const pendingTasks = allTasks.filter(t => t.status === 'pending');
-        if (failedTasks.length > 0 || pendingTasks.length > 0) {
-          concludeRun(runId, 'failed', `${failedTasks.length} 个子任务失败、${pendingTasks.length} 个子任务未执行，目标未完整达成。`);
-          return;
-        }
-
-        // No more sub-tasks — all done, run quality gate and generate docs before concluding
-        logHere(runId, 'agent_thought', `📝 正在生成项目文档...`);
-        try {
-          const { execSync } = await import('child_process');
-          const fileList = execSync(`find . -type f -name "*.ts" -o -name "*.tsx" -o -name "*.js" | grep -v node_modules | grep -v dist | sort`, {
-            cwd: run.workingDir, encoding: 'utf8', timeout: 5000
-          }).trim();
-
-          const docPrompt = `根据以下项目文件，生成完整的项目文档。
-
-项目文件：
-${fileList}
-
-请输出 Markdown 文档，包含：
-## 项目简介
-## 技术栈
-## 快速开始（安装、运行）
-## 功能列表
-## API 文档（所有端点）
-## 项目结构
-## 开发指南`;
-
-          const docResult = await callUnifiedLlm({
-            prompt: docPrompt,
-            model: selectModelForTask('review'),
-            schema: {
-              type: Type.OBJECT,
-              properties: {
-                content: { type: Type.STRING }
-              },
-              required: ['content']
-            }
-          });
-
-          const docParsed = extractJsonFromLlm(docResult, {}, 'generateDocs');
-          const docContent = typeof docParsed?.content === 'string' ? docParsed.content : '';
-          if (docContent) {
-            fs.writeFileSync(path.join(run.workingDir, 'README.md'), docContent, 'utf8');
-            logHere(runId, 'agent_thought', `📝 项目文档已生成: README.md`);
-          } else {
-            logHere(runId, 'system', `⚠️ 文档生成返回格式无效，跳过 README 写入`);
-          }
-        } catch (e: any) {
-          logHere(runId, 'system', `文档生成失败（忽略）: ${e?.message || e}`);
-        }
-
-        const qualityGate = await runQualityGate(runId, run.workingDir);
-        if (!qualityGate.passed) {
-            logHere(runId, 'system', `🔍 质量门禁未通过：\n${qualityGate.issues.slice(0, 500)}`);
-          updateSubTask(allTasks[allTasks.length - 1].id, { status: 'in_progress', output: `质量门禁未通过，需要修复：\n${qualityGate.issues.slice(0, 300)}` });
-          run = getRun(runId) as AgentRun;
-          if (!run) return;
-          setTimeout(() => runClaudeRealAgentStep(runId), 2000);
-          return;
-        }
-          logHere(runId, 'system', `🔍 质量门禁通过：评分 ${qualityGate.score}/100\n${qualityGate.summary}`);
-        concludeRun(runId, 'completed', `全部 ${allTasks.length} 个子任务已完成。${review.reasoning} 质量评分: ${qualityGate.score}/100`);
-        return;
-      }
-
-      // No sub-tasks — deliver directly
-      await runDeliveryGate(runId, run, review.reasoning, newChats);
+      // Verify/review the finished sub-task, advance, or run the delivery
+      // gates — every path inside ends this invocation.
+      await completeSubTaskOrDeliver(runId, run, review, newChats);
       return;
     }
 
@@ -5111,6 +5087,9 @@ ${designContent ? `设计文档：\n${designContent.slice(0, 4000)}` : '（暂�
           description: t.description,
           status: 'pending',
           dependsOn,
+          // Persist the declared file list — the parallel scheduler uses it
+          // to keep overlapping sub-tasks out of the same batch.
+          files: Array.isArray(t.files) ? t.files.filter(f => typeof f === 'string' && f.trim()) : undefined,
           orderIndex: i,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
@@ -5306,6 +5285,38 @@ function getReadySubTasks(runId: string): SubTask[] {
 }
 
 /**
+ * Pick the largest prefix-safe batch of ready tasks whose declared file lists
+ * do not overlap. Tasks with NO declared files are treated as wildcards —
+ * they may touch anything, so a wildcard always runs alone in a batch.
+ * Deferred tasks simply stay pending and are picked up in a later round.
+ */
+export function selectNonOverlappingBatch(readyTasks: SubTask[], maxParallel: number): { batch: SubTask[]; deferred: SubTask[] } {
+  const batch: SubTask[] = [];
+  const deferred: SubTask[] = [];
+  const claimedFiles = new Set<string>();
+  const filesOf = (t: SubTask): string[] =>
+    (t.files || []).map(f => f.trim().toLowerCase()).filter(Boolean);
+  let wildcardInBatch = false;
+
+  for (const task of readyTasks) {
+    if (batch.length >= maxParallel) break;
+    const files = filesOf(task);
+    const isWildcard = files.length === 0;
+    const conflicts = isWildcard
+      ? (batch.length > 0 || wildcardInBatch)
+      : (wildcardInBatch || files.some(f => claimedFiles.has(f)));
+    if (conflicts) {
+      deferred.push(task);
+      continue;
+    }
+    if (isWildcard) wildcardInBatch = true;
+    files.forEach(f => claimedFiles.add(f));
+    batch.push(task);
+  }
+  return { batch, deferred };
+}
+
+/**
  * Run multiple Claude agents in parallel for independent sub-tasks.
  * Each agent gets a copy of the project in a temp directory, works independently,
  * then changes are merged back via git.
@@ -5318,7 +5329,10 @@ export async function runMultiAgentRound(runId: string, run: AgentRun): Promise<
 
   // Limit concurrency to avoid resource exhaustion
   const maxParallel = Math.min(readyTasks.length, 3);
-  const batchTasks = readyTasks.slice(0, maxParallel);
+  const { batch: batchTasks, deferred } = selectNonOverlappingBatch(readyTasks, maxParallel);
+  if (deferred.length > 0) {
+    logHere(runId, 'agent_thought', `⏸️ ${deferred.length} 个子任务因声明文件与本批冲突被顺延（避免并行写冲突）：${deferred.map(t => `「${t.title}」`).join('、')}`);
+  }
 
   logHere(runId, 'agent_thought', `🚀 启动多 Agent 并行执行：${batchTasks.length} 个独立子任务同时运行`);
 
@@ -5428,13 +5442,11 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
   }
 
   // ── Merge changes back via safe git strategy ──────────────────────────────
-  // Previous approach (blind copyFileSync) caused silent overwrites when
-  // parallel agents modified the same file. New approach:
-  //   1. Init git in temp dir (if not already) → commit agent's state
-  //   2. Generate diff patch against original base
-  //   3. Apply patch to main working directory with conflict detection
-  //   4. If 3-way merge succeeds, git add + commit
-  //   5. If conflict → log warning, copy the file directly (last resort)
+  // Parallel agents work in isolated sandboxes; merges into the main repo are
+  // serialized through mergeChain so concurrent `git add/commit` calls can't
+  // race on the index. If the 3-way apply cannot reconcile the change (a
+  // file conflict), the merge FAILS LOUDLY: conflict markers stay in the
+  // working tree and the task is marked failed — never a silent overwrite.
   try {
     const mainDir = run.workingDir!;
 
@@ -5454,60 +5466,49 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
       const patchPath = path.join(os.tmpdir(), `patch-${runId}-${task.id}.diff`);
       fs.writeFileSync(patchPath, patch);
 
-      // Try 3-way merge apply
       try {
-        execSync(`git apply --3way "${patchPath}"`, {
-          cwd: mainDir, encoding: 'utf8', timeout: 10000
-        });
-          logHere(runId, 'system', `✅ Agent "${task.title}" 变更已合并（三方合并成功）`);
-      } catch (mergeErr: any) {
-        // 3-way merge failed — fall back to direct file copy with conflict warning
-          logHere(runId, 'system', `⚠️ Agent "${task.title}" 三方合并失败: ${mergeErr?.message || 'conflict'}，回退到直接复制`);
-        // Extract changed file list from the patch
-        const changedFiles = patch
-          .split('diff --git')
-          .filter(Boolean)
-          .map(chunk => {
-            const m = chunk.match(/--- a\/(.+)/);
-            return m ? m[1] : null;
-          })
-          .filter(Boolean);
-
-        for (const file of changedFiles) {
-          const src = path.join(tmpDir, file);
-          const copy = safeCopy(mainDir, src, file);
-          if (copy && fs.existsSync(copy.src)) {
-            await fs.promises.mkdir(path.dirname(copy.dest), { recursive: true });
-            await fs.promises.copyFile(copy.src, copy.dest);
-              logHere(runId, 'system', `  📄 覆盖文件: ${file}`);
-          } else if (!copy) {
-              logHere(runId, 'system', `  🚫 跳过不安全路径: ${file}`);
+        // Serialize the merge+commit critical section across parallel agents.
+        await withMergeLock(async () => {
+          try {
+            execSync(`git apply --3way "${patchPath}"`, {
+              cwd: mainDir, encoding: 'utf8', timeout: 10000
+            });
+            logHere(runId, 'system', `✅ Agent "${task.title}" 变更已合并（三方合并成功）`);
+          } catch (mergeErr: any) {
+            // 3-way apply failed — leave git's conflict markers in the working
+            // tree and fail the task; the old direct-copy fallback silently
+            // overwrote parallel agents' edits (last-writer-wins).
+            const changedFiles = patch
+              .split('diff --git')
+              .slice(1)
+              .map(chunk => chunk.match(/ b\/(.+?)\n/)?.[1] || chunk.match(/--- a\/(.+)/)?.[1])
+              .filter(Boolean);
+            logHere(runId, 'system', `⛔ Agent "${task.title}" 合并冲突: ${mergeErr?.message?.slice(0, 200) || 'conflict'}\n  冲突文件: ${changedFiles.slice(0, 10).join(', ')}\n  工作区已保留冲突标记，等待人工/下轮解决`);
+            throw new Error(`合并冲突（文件: ${changedFiles.slice(0, 5).join(', ') || '未知'}）— 未覆盖现有文件，需人工解决`);
           }
-        }
-      }
 
-      await fs.promises.unlink(patchPath);
-
-      // Commit merged changes (title is LLM-derived — neutralize double quotes)
-      try {
-        const safeTitle = task.title.replace(/"/g, "'");
-        execSync(`git add -A && git ${gitSelf} commit -q -m "Agent: ${safeTitle}"`, {
-          cwd: mainDir, encoding: 'utf8', timeout: 10000
+          // Commit merged changes (title is LLM-derived — neutralize double quotes)
+          try {
+            const safeTitle = task.title.replace(/"/g, "'");
+            execSync(`git add -A && git ${gitSelf} commit -q -m "Agent: ${safeTitle}"`, {
+              cwd: mainDir, encoding: 'utf8', timeout: 10000
+            });
+          } catch (e: any) {
+            const msg = String(e?.message || e?.stderr || '');
+            // Distinguish "no changes" from actual errors
+            if (!msg.includes('nothing to commit') && !msg.includes('no changes added')) {
+              logHere(runId, 'system', `⚠️ Agent "${task.title}" git commit 失败: ${msg.slice(0, 200)}`);
+            }
+          }
         });
-      } catch (e: any) {
-        const msg = String(e?.message || e?.stderr || '');
-        // Distinguish "no changes" from actual errors
-        if (msg.includes('nothing to commit') || msg.includes('no changes added')) {
-          // Expected — merge didn't produce new changes
-        } else {
-            logHere(runId, 'system', `⚠️ Agent "${task.title}" git commit 失败: ${msg.slice(0, 200)}`);
-        }
+      } finally {
+        await fs.promises.unlink(patchPath).catch(() => {});
       }
     }
   } catch (e: any) {
-    // Merge failure means the agent's work was lost — surface it as a task
-    // failure (runMultiAgentRound marks rejected tasks failed) instead of
-    // returning success over an empty merge.
+    // Merge failure (including conflicts) means the agent's work did NOT land
+    // cleanly — surface it as a task failure instead of returning success
+    // over a lost or conflicted merge.
     logHere(runId, 'system', `❌ Agent "${task.title}" 变更合并失败（任务判定为失败）: ${e?.message || e}`);
     throw new Error(`变更合并失败: ${e?.message || e}`);
   }
@@ -5536,12 +5537,4 @@ export function getConnectionPoolStatus(): { runId: string; state: string; sessi
     });
   }
   return result;
-}
-
-export function getSessionIdForRun(runId: string): string | null {
-  const conn = claudeConnectionPool.get(runId);
-  if (conn && conn.sessionId) return conn.sessionId;
-  // Fallback to DB-stored session ID
-  const run = getRun(runId);
-  return run?.claudeSessionId || null;
 }

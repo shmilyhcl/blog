@@ -1,13 +1,15 @@
 import express from 'express';
+import path from 'path';
 import {
   createBoard, listBoards, updateBoard, deleteBoard, reorderBoards,
-  createCard, listCards, updateCard, deleteCard, bulkUpdateCardsLayout,
+  createCard, listCards, getCard, updateCard, deleteCard, bulkUpdateCardsLayout,
   createSprint, listSprints, getSprint, updateSprint, deleteSprint,
   activateSprint, completeSprint, getBoardStats,
   createChecklistItem, listChecklistItems, updateChecklistItem, deleteChecklistItem,
   getRun, getLogs, updateCardAgent,
 } from '../db/sqlite';
-import { buildTargetGoal, extractSummary, extractErrorMessage } from '../services/boardDispatch';
+import { buildTargetGoal, extractErrorMessage } from '../services/boardDispatch';
+import { settleDispatchedCard } from '../integrations/pipeline';
 
 const router = express.Router();
 
@@ -15,28 +17,63 @@ const VALID_AGENT_TYPES = ['claude-developer', 'task-automation', 'story'];
 
 // ─── Dispatch watcher (in-process polling) ─────────────────────────────
 
+const WATCHER_INTERVAL_MS = 2000;
+// Safety cap: a run stuck in a non-terminal state (e.g. awaiting_approval)
+// would otherwise keep a timer alive forever. 6 hours at 2s per tick.
+const WATCHER_MAX_TICKS = 6 * 60 * 60 * (1000 / WATCHER_INTERVAL_MS);
+
 const watchers = new Map<string, NodeJS.Timeout>();
+
+function finishDispatch(runId: string, cardId: string, status: 'completed' | 'failed', summary: string) {
+  updateCardAgent(cardId, { agent_status: status, agent_summary: summary });
+}
 
 function startDispatchWatcher(runId: string, cardId: string) {
   if (watchers.has(runId)) return;
+  let ticks = 0;
   const timer = setInterval(() => {
+    ticks++;
     const run = getRun(runId);
-    if (!run) return;
-    if (run.status === 'completed') {
+    if (!run) {
+      // Run was deleted — stop watching instead of leaking the timer.
       clearInterval(timer);
       watchers.delete(runId);
-      const logs = getLogs(runId);
-      const summary = extractSummary(logs);
-      updateCardAgent(cardId, { agent_status: 'completed', agent_summary: summary });
-    } else if (run.status === 'failed') {
-      clearInterval(timer);
-      watchers.delete(runId);
-      const logs = getLogs(runId);
-      const summary = extractErrorMessage(logs);
-      updateCardAgent(cardId, { agent_status: 'failed', agent_summary: summary });
+      updateCardAgent(cardId, { agent_status: 'failed', agent_summary: '关联的 Agent run 已被删除' });
+      return;
     }
-  }, 2000);
+    if (run.status === 'completed' || run.status === 'failed') {
+      clearInterval(timer);
+      watchers.delete(runId);
+      // Acceptance gate + card settlement + external-source push-back.
+      // The watcher stays light: settle runs async and never throws.
+      void settleDispatchedCard(cardId, runId);
+    } else if (ticks >= WATCHER_MAX_TICKS) {
+      clearInterval(timer);
+      watchers.delete(runId);
+      finishDispatch(runId, cardId, 'failed', `watcher 超时：run 状态停留在 "${run.status}"`);
+    }
+  }, WATCHER_INTERVAL_MS);
+  timer.unref?.();
   watchers.set(runId, timer);
+}
+
+/**
+ * Re-arm watchers for cards that were mid-dispatch when the server restarted.
+ * The in-memory watcher map dies with the process; without this the cards
+ * would stay "running" forever. Call once after initDb().
+ */
+export function recoverDispatchWatchers() {
+  try {
+    for (const board of listBoards()) {
+      for (const card of listCards(board.id)) {
+        if (card.agent_status === 'running' && card.agent_run_id) {
+          startDispatchWatcher(card.agent_run_id, card.id);
+        }
+      }
+    }
+  } catch (e: any) {
+    console.warn('[board] dispatch watcher recovery failed:', e?.message || e);
+  }
 }
 
 // ─── Boards ────────────────────────────────────────────────────────────────
@@ -47,14 +84,14 @@ router.get('/', (_req, res) => {
 });
 
 router.post('/', (req, res) => {
-  const { title, agent_type, description } = req.body || {};
+  const { title, agent_type, description, working_dir } = req.body || {};
   if (!title || typeof title !== 'string') {
     return res.status(400).json({ error: 'title is required' });
   }
   if (!VALID_AGENT_TYPES.includes(agent_type)) {
     return res.status(400).json({ error: `agent_type must be one of: ${VALID_AGENT_TYPES.join(', ')}` });
   }
-  const id = createBoard({ title, agent_type, description });
+  const id = createBoard({ title, agent_type, description, working_dir });
   const boards = listBoards();
   const board = boards.find(b => b.id === id);
   res.status(201).json({ board });
@@ -68,11 +105,11 @@ router.post('/reorder', (req, res) => {
 });
 
 router.patch('/:id', (req, res) => {
-  const { title, description, agent_type } = req.body || {};
+  const { title, description, agent_type, working_dir } = req.body || {};
   if (agent_type !== undefined && !VALID_AGENT_TYPES.includes(agent_type)) {
     return res.status(400).json({ error: `agent_type must be one of: ${VALID_AGENT_TYPES.join(', ')}` });
   }
-  updateBoard(req.params.id, { title, description, agent_type });
+  updateBoard(req.params.id, { title, description, agent_type, working_dir });
   const boards = listBoards();
   const board = boards.find(b => b.id === req.params.id);
   if (!board) return res.status(404).json({ error: 'Not found' });
@@ -214,20 +251,45 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
   const boards = listBoards();
   const board = boards.find(b => b.id === req.params.boardId);
   if (!board) return res.status(404).json({ error: 'board not found' });
-  const cards = listCards(req.params.boardId);
-  const card = cards.find(c => c.id === req.params.id);
-  if (!card) return res.status(404).json({ error: 'card not found' });
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
 
-  const targetGoal = buildTargetGoal(card);
+  // Target goal carries the decomposed todos + acceptance criteria (and any
+  // unmet criteria from the previous acceptance round) so the agent works and
+  // self-checks against exactly what acceptance will judge.
+  const checklist = listChecklistItems(card.id);
+  const targetGoal = buildTargetGoal({ ...card, checklist });
+
+  // Executor: optional body param; defaults to 'claude' (deep pipeline).
+  const executor = ['claude', 'codex', 'pi'].includes(req.body?.executor) ? req.body.executor : 'claude';
+
+  // Working directory: explicit body override → board's project dir → the
+  // agent-projects sandbox root. Never leave it undefined: without a dir the
+  // spawned agent would run inside the orchestrator's own repository.
+  const assetsRoot = process.env.ASSETS_DIR
+    ? path.resolve(process.env.ASSETS_DIR)
+    : path.resolve(process.cwd(), 'agent-projects');
+  const workingDir = req.body?.workingDir || board.working_dir || assetsRoot;
+
   const port = Number(process.env.PORT) || 3000;
 
   try {
+    // The loopback call must satisfy this server's own AUTH_TOKEN middleware,
+    // otherwise dispatch breaks with 401 whenever a token is configured.
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (process.env.AUTH_TOKEN) {
+      headers['Authorization'] = `Bearer ${process.env.AUTH_TOKEN}`;
+    }
     const r = await fetch(`http://127.0.0.1:${port}/api/agent/runs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         agentType: board.agent_type,
         targetGoal,
+        executor,
+        workingDir,
       }),
     });
     if (!r.ok) {
@@ -238,11 +300,27 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
     const runId = data.run.id;
 
     updateCardAgent(card.id, { agent_run_id: runId, agent_status: 'running', agent_summary: null });
+    // Moving the card forward gives the pipeline a visual state machine:
+    // backlog/todo → in_progress (running) → review (needs acceptance) → done.
+    updateCard(card.id, { status: 'in_progress' });
     startDispatchWatcher(runId, card.id);
 
-    res.json({ runId });
+    res.json({ runId, executor });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
+  }
+});
+
+// ─── Card decompose (todo checklist + acceptance criteria via LLM) ───────
+
+router.post('/:boardId/cards/:id/decompose', async (req, res) => {
+  try {
+    const { decomposeCard } = await import('../integrations/pipeline');
+    const result = await decomposeCard(req.params.boardId, req.params.id);
+    const card = getCard(req.params.id);
+    res.json({ ...result, card });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || '拆解失败' });
   }
 });
 

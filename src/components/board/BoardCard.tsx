@@ -1,12 +1,19 @@
 import React from 'react';
 import { Pencil, Trash2, GripHorizontal } from 'lucide-react';
-import type { Card } from '../../types';
+import type { Card, CardStatus } from '../../types';
 import AgentStatusChip from './AgentStatusChip';
+import { confirmDialog, showToast } from '../feedback';
+
+export const STATUS_ORDER: CardStatus[] = ['backlog', 'todo', 'in_progress', 'review', 'done'];
+
+const nextStatus = (s: CardStatus): CardStatus =>
+  STATUS_ORDER[(STATUS_ORDER.indexOf(s) + 1) % STATUS_ORDER.length];
 
 interface Props {
   card: Card;
   onEdit: (card: Card) => void;
-  onDelete: (id: string) => void;
+  onDelete: (id: string) => Promise<void> | void;
+  onStatusChange?: (card: Card, status: CardStatus) => void;
 }
 
 const STATUS_STYLES: Record<string, string> = {
@@ -25,7 +32,24 @@ const PRIORITY_COLORS: Record<number, string> = {
   4: 'border-l-red-500',
 };
 
-export default function BoardCard({ card, onEdit, onDelete }: Props) {
+export default function BoardCard({ card, onEdit, onDelete, onStatusChange }: Props) {
+  const handleDelete = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const ok = await confirmDialog({
+      title: '删除卡片？',
+      message: `「${card.title}」将被删除，不可恢复。`,
+      danger: true,
+      confirmText: '删除',
+    });
+    if (!ok) return;
+    try {
+      await onDelete(card.id);
+      showToast('卡片已删除', 'success');
+    } catch (err: any) {
+      showToast(`删除失败：${err?.message || err}`, 'error');
+    }
+  };
+
   return (
     <div className={`h-full bg-white rounded-lg shadow-sm hover:shadow-md transition-shadow border border-slate-200 border-l-4 ${PRIORITY_COLORS[card.priority] || 'border-l-slate-200'} flex flex-col overflow-hidden`}>
       {/* Drag Handle */}
@@ -41,7 +65,7 @@ export default function BoardCard({ card, onEdit, onDelete }: Props) {
             <Pencil className="w-3 h-3" />
           </button>
           <button
-            onClick={(e) => { e.stopPropagation(); onDelete(card.id); }}
+            onClick={handleDelete}
             className="p-1 hover:bg-red-100 rounded text-slate-500 hover:text-red-600"
             title="删除"
           >
@@ -59,12 +83,43 @@ export default function BoardCard({ card, onEdit, onDelete }: Props) {
           <p className="text-xs text-slate-500 line-clamp-2">{card.description}</p>
         )}
         <div className="mt-auto flex items-center gap-1 flex-wrap">
-          <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${STATUS_STYLES[card.status]}`}>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onStatusChange) onStatusChange(card, nextStatus(card.status));
+            }}
+            className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${STATUS_STYLES[card.status]} ${onStatusChange ? 'cursor-pointer hover:ring-2 hover:ring-slate-300' : 'cursor-default'}`}
+            title={onStatusChange ? `点击切换状态（当前：${card.status}）` : card.status}
+          >
             {card.status.replace('_', ' ')}
-          </span>
+          </button>
           {card.sprint_id && (
             <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
               Sprint
+            </span>
+          )}
+          {card.source && card.source !== 'local' && (
+            <span
+              className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-medium"
+              title={card.external_url ? `来自外部数据源：${card.external_url}` : '来自外部数据源'}
+            >
+              ⬇ 导入
+            </span>
+          )}
+          {(card.acceptance?.length ?? 0) > 0 && (
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                card.acceptance_results && card.acceptance_results.length > 0
+                  ? card.acceptance_results.every(r => r.passed)
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-amber-50 text-amber-700'
+                  : 'bg-teal-50 text-teal-700'
+              }`}
+              title="验收标准达标情况"
+            >
+              {card.acceptance_results && card.acceptance_results.length > 0
+                ? `✓ ${card.acceptance_results.filter(r => r.passed).length}/${card.acceptance.length}`
+                : `✓ ${card.acceptance.length}`}
             </span>
           )}
           {card.tags.slice(0, 3).map(t => (

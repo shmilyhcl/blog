@@ -1,5 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import { getSetting } from './db/sqlite';
+import { getSetting, setSetting } from './db/sqlite';
 import { trackApiCall, trackTokens, trackCost, trackRoundDuration } from './agent/metrics';
 
 export { Type };
@@ -66,8 +66,62 @@ export function extractUsageTokens(body: unknown): number {
   return 0;
 }
 
+// ─── Provider failover (circuit breaker) ─────────────────────────────────
+// Failures are counted per PROVIDER (not per run — runs are concurrent and
+// their counts would clobber each other) with a cooldown, so a provider that
+// stopped failing becomes eligible again without an explicit probe.
+
 const llmFailureCount = new Map<string, number>();
+const llmLastFailureAt = new Map<string, number>();
 const MAX_LLM_FAILURES_BEFORE_FALLBACK = 3;
+const FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
+
+function isProviderConfigured(provider: string): boolean {
+  if (provider === 'google-gemini') {
+    return !!(getSetting('google_api_key', '') || process.env.GEMINI_API_KEY);
+  }
+  const meta = PROVIDER_CONFIG[provider];
+  if (!meta) return false;
+  return !!(getSetting(meta.keySetting, '') || process.env[`${meta.keySetting.toUpperCase()}`]);
+}
+
+/** Next provider after `current` that actually has an API key configured. */
+export function getFallbackProvider(): string {
+  const current = getSetting('selectedProvider', 'google-gemini');
+  const order = ['openai-api', 'deepseek-api', 'openrouter-api', 'dashscope-api', 'google-gemini'];
+  const start = Math.max(order.indexOf(current), 0);
+  for (let i = 1; i <= order.length; i++) {
+    const candidate = order[(start + i) % order.length];
+    if (isProviderConfigured(candidate)) return candidate;
+  }
+  return 'google-gemini';
+}
+
+/**
+ * Record a provider failure and switch the global provider once the
+ * consecutive-failure threshold is reached. Returns the provider switched to,
+ * or null when no switch happened yet. Concurrent runs converge on the same
+ * fallback because the switch only happens from the currently selected
+ * provider (last-write-wins between different failing providers is avoided).
+ */
+export function handleLlmFailure(failedProvider: string): string | null {
+  const now = Date.now();
+  const lastAt = llmLastFailureAt.get(failedProvider) || 0;
+  const count = now - lastAt > FAILURE_COOLDOWN_MS ? 1 : (llmFailureCount.get(failedProvider) || 0) + 1;
+  llmFailureCount.set(failedProvider, count);
+  llmLastFailureAt.set(failedProvider, now);
+  // Keep the maps bounded — entries only exist per known provider name.
+  if (count < MAX_LLM_FAILURES_BEFORE_FALLBACK) return null;
+
+  llmFailureCount.set(failedProvider, 0);
+  const current = getSetting('selectedProvider', 'google-gemini');
+  if (current !== failedProvider) return null; // someone else already switched
+  const fallback = getFallbackProvider();
+  if (fallback === failedProvider) return null;
+  setSetting('selectedProvider', fallback);
+  console.warn(`[LLM] Provider "${failedProvider}" failed ${MAX_LLM_FAILURES_BEFORE_FALLBACK}x — switching to "${fallback}"`);
+  return fallback;
+}
 
 export async function callUnifiedLlm(options: {
   systemInstruction?: string; prompt: string; schema: any; model: string;
@@ -120,7 +174,7 @@ export async function callUnifiedLlm(options: {
     const config: any = { responseMimeType: 'application/json', responseSchema: options.schema };
     if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
     const response = await ai.models.generateContent({
-      model: 'agnes-2.0-flash',
+      model: 'gemini-2.0-flash',
       contents: [{ text: `[System override fallback from ${provider} due to missing API Key]:\n${options.prompt}` }],
       config,
     });
@@ -151,8 +205,12 @@ export async function callUnifiedLlm(options: {
       const res = await fetch(fetchUrl, {
         method: 'POST', headers,
         body: JSON.stringify({ model: options.model, messages, response_format: { type: 'json_object' }, temperature: 0.2 }),
+        // A hung provider must not block the agent loop forever.
+        signal: AbortSignal.timeout(120_000),
       });
       if (res.status === 500 || res.status === 503) {
+        // Only server-side provider errors are retried — everything else
+        // (4xx, malformed JSON, aborts) fails immediately.
         const errorBody = await res.text();
         lastError = new Error(`HTTP Error from ${provider} (${res.status}): ${errorBody}`);
         if (attempt < maxRetries) {
@@ -168,8 +226,10 @@ export async function callUnifiedLlm(options: {
       record(provider, data);
       return content;
     } catch (err: any) {
-      if (lastError && attempt < maxRetries) continue;
-      throw err;
+      // Non-retryable error (or retries exhausted) — rethrow immediately.
+      // The old `lastError && attempt < maxRetries → continue` made the first
+      // 500 retroactively retry every later error, without backoff.
+      if (!(lastError && lastError === err && attempt < maxRetries)) throw err;
     }
   }
   throw lastError || new Error('callUnifiedLlm failed');
@@ -194,10 +254,10 @@ export function extractJsonFromLlm(raw: string | null | undefined, fallback: Rec
   return fallback;
 }
 
-export function getFallbackProvider(): string {
-  const current = getSetting('selectedProvider', 'google-gemini');
-  const fallbackOrder = ['openai-api', 'deepseek-api', 'openrouter-api', 'google-gemini'];
-  return fallbackOrder[(fallbackOrder.indexOf(current) + 1) % fallbackOrder.length];
+/** Test-only: reset failover counters between test cases. */
+export function __resetLlmFailureStateForTests(): void {
+  llmFailureCount.clear();
+  llmLastFailureAt.clear();
 }
 
 export { llmFailureCount, MAX_LLM_FAILURES_BEFORE_FALLBACK };

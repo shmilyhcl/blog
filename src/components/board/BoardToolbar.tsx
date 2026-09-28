@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus, Search, X, SlidersHorizontal } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal, Link2 } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
 
 export interface Filter {
@@ -19,7 +19,11 @@ interface Props {
   filter?: Filter;
   onFilterChange?: (f: Filter) => void;
   newCardInputRef?: React.Ref<HTMLInputElement>;
+  newCardButtonRef?: React.Ref<HTMLButtonElement>;
   searchInputRef?: React.Ref<HTMLInputElement>;
+  /** 筛选生效时显示的匹配计数 */
+  resultCount?: { shown: number; total: number };
+  onOpenSources?: () => void;
 }
 
 const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
@@ -28,7 +32,7 @@ const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
   'story': { emoji: '📖', name: '小说创作' },
 };
 
-export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange, newCardInputRef, searchInputRef }: Props) {
+export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange, newCardInputRef, newCardButtonRef, searchInputRef, resultCount, onOpenSources }: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(board.title);
   const [showNewCard, setShowNewCard] = useState(false);
@@ -114,6 +118,21 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
             </button>
           )}
         </div>
+        {hasFilter && resultCount && (
+          <span
+            className="text-xs text-slate-500 bg-slate-100 rounded px-1.5 py-1 whitespace-nowrap"
+            title={`共 ${resultCount.total} 张卡片`}
+          >
+            {resultCount.shown}/{resultCount.total}
+          </span>
+        )}
+        <button
+          onClick={() => onOpenSources?.()}
+          className="flex items-center gap-1 text-xs px-2 py-1.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50"
+          title="管理外部任务数据源（飞书 CLI / 本地记忆），导入待办为卡片"
+        >
+          <Link2 className="w-3.5 h-3.5" /> 数据源
+        </button>
         <button
           onClick={() => setShowFilters(v => !v)}
           className={`flex items-center gap-1 text-xs px-2 py-1.5 rounded border ${
@@ -147,6 +166,7 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
         </div>
       ) : (
         <button
+          ref={newCardButtonRef}
           onClick={() => setShowNewCard(true)}
           className="flex items-center gap-1 text-sm px-2 py-1 bg-indigo-600 text-white rounded hover:bg-indigo-700"
           title="新建卡片 (n)"

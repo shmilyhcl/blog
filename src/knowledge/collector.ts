@@ -8,7 +8,7 @@ import TurndownService from 'turndown';
 import { db, createKnowledgeDoc, getKnowledgeDocByPath, updateKnowledgeDoc, getSetting } from '../db/sqlite';
 import { chunkDocument } from '../rag/chunker';
 import { getEmbeddingsBatch } from '../rag/embedding';
-import { storeChunk } from '../rag/vectorStore';
+import { storeChunk, deleteChunksForDoc } from '../rag/vectorStore';
 
 const KNOWLEDGE_DIR = path.resolve(process.cwd(), 'assets');
 const DOCS_SCAN_DIRS = [
@@ -466,9 +466,10 @@ function handleFileRemoved(filePath: string): void {
   const relativePath = path.relative(path.join(KNOWLEDGE_DIR, 'knowledge'), filePath);
   const doc = getKnowledgeDocByPath(relativePath);
   if (doc) {
+    // Full cleanup across all three tables (chunks + vectors + doc).
+    deleteChunksForDoc(doc.id);
     if (db) {
       db.prepare('DELETE FROM knowledge_docs WHERE id = ?').run(doc.id);
-      db.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(doc.id);
     }
   }
 }

@@ -25,12 +25,16 @@ describe('E2E: Server Health', () => {
     expect(status.dbConnected).toBe(true);
   });
 
-  it('MCP tools list has 3 tools', async () => {
+  it('MCP tools list has the full toolset', async () => {
     const tools = await api('/api/mcp/tools');
-    expect(tools.tools).toHaveLength(3);
-    expect(tools.tools.map((t: any) => t.name)).toContain('fetch_webpage');
-    expect(tools.tools.map((t: any) => t.name)).toContain('write_file');
-    expect(tools.tools.map((t: any) => t.name)).toContain('execute_bash_command');
+    expect(tools.tools).toHaveLength(6);
+    const names = tools.tools.map((t: any) => t.name);
+    expect(names).toContain('fetch_webpage');
+    expect(names).toContain('web_search');
+    expect(names).toContain('write_file');
+    expect(names).toContain('read_file');
+    expect(names).toContain('list_directory');
+    expect(names).toContain('execute_bash_command');
   });
 
   it('tech templates API returns templates', async () => {

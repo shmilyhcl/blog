@@ -23,7 +23,8 @@ export interface AgentRun {
   claudeSessionId?: string | null; // session id from claude CLI, reused across turns via --resume
   maxBudgetUsd?: number; // hard dollar limit for a claude run (--max-budget-usd)
   techTemplate?: string; // selected tech stack template ID
-  planDoc?: string; // path to architecture design document (for large projects)
+  executor?: string; // which local agent CLI runs this: 'claude' | 'codex' | 'pi'
+  planDoc?: string; // inline requirements JSON (see /api/runs/:id/design note)
   existingProject?: boolean; // incremental mode: analyze existing code before designing
   uiStyle?: string; // UI style hint injected into prompts
   // Tool permissions saved after first pre-auth review, reused on resume to avoid changing permissions
@@ -83,6 +84,7 @@ export interface SubTask {
   description: string;
   status: SubTaskStatus;
   dependsOn?: string | null; // comma-separated sub-task IDs that must complete first
+  files?: string[]; // file paths this sub-task claims — used to prevent parallel write conflicts
   output?: string; // result/output of this sub-task
   orderIndex: number; // execution order
   createdAt: string;
@@ -226,6 +228,7 @@ export interface Board {
   title: string;
   description: string | null;
   agent_type: BoardAgentType;
+  working_dir?: string | null;     // project directory dispatched agents run in
   layout_mode: 'free';
   sort_index: number;
   created_at: string;
@@ -250,6 +253,11 @@ export interface Card {
   agent_run_id: string | null;
   agent_status: 'idle' | 'running' | 'completed' | 'failed';
   agent_summary: string | null;
+  source?: string | null;          // 'local' or a task-source id (external import)
+  external_ref?: string | null;    // stable id in the external source
+  external_url?: string | null;    // link back to the external task
+  acceptance?: string[] | null;    // acceptance criteria (from decompose)
+  acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string }> | null;
   order_index: number;
   created_at: string;
   updated_at: string;

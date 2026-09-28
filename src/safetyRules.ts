@@ -95,15 +95,18 @@ const SAFE_BASH_PREFIXES = [
   // Git write (safe within repo)
   'git add', 'git commit', 'git checkout', 'git switch', 'git merge', 'git reset', 'git stash',
   'git pull', 'git fetch', 'git tag', 'git restore',
-  // Node / npm
-  'node ', 'node --', 'npm install', 'npm i ', 'npm i\n', 'npm test', 'npm run', 'npm ci',
+  // Node / npm (package lifecycle only — bare `node`/`npx` can execute
+  // arbitrary inline code and stay subject to review)
+  'npm install', 'npm i ', 'npm i\n', 'npm test', 'npm run', 'npm ci',
   'npm pack', 'npm view', 'npm outdated', 'npm audit', 'npm list', 'npm ls',
-  'npx ', 'pnpm install', 'pnpm i', 'pnpm test', 'pnpm run', 'yarn ', 'yarn install',
+  'pnpm install', 'pnpm i', 'pnpm test', 'pnpm run', 'yarn install',
   // Build tools
-  'make', 'mvn ', 'gradle ', './gradlew', 'cargo ', 'go ', 'rustc ', 'tsc', 'pytest', 'python -m pytest',
-  'python ', 'python3 ', 'pip install', 'pip3 install',
-  // Shell builtins / safe utilities
-  'echo ', 'printf ', 'true', 'false', 'sleep ', 'date', 'which ', 'whoami', 'hostname',
+  'make', 'mvn ', 'gradle ', './gradlew', 'cargo ', 'go ', 'rustc ', 'tsc', 'pytest',
+  'python -m pytest', 'python3 -m pytest',
+  'pip install', 'pip3 install',
+  // Shell builtins / safe utilities (no `echo`/`printf` — piping encoded
+  // payloads through them is a classic whitelist bypass)
+  'true', 'false', 'sleep ', 'date', 'which ', 'whoami', 'hostname',
   'mkdir ', 'touch ', 'cp ', 'mv ',
   // Compilation / inspection
   'gcc ', 'g++ ', 'clang ', 'javac ',

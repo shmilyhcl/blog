@@ -42,6 +42,7 @@ import {
   resumeDeveloperAgentAfterApproval,
   runClaudeRealAgentStep,
   recoverAfterRestart,
+  killChildrenForRun,
   getMetrics,
   getConnectionPoolStatus,
   compactHistoryForRun,
@@ -55,13 +56,36 @@ import { AgentRun } from './src/types';
 import storyRoutes from './src/routes/story';
 import knowledgeRoutes from './src/routes/knowledge';
 import boardRoutes from './src/routes/board';
+import integrationRoutes from './src/routes/integrations';
 
 
 // Pre-initialize DB migrations
 initDb();
 
+// Create the RAG vector tables (sqlite-vec virtual table or JSON fallback) so
+// knowledge ingestion works on a fresh database. Non-fatal on failure.
+import('./src/rag/vectorStore').then(({ initVectorStore }) => {
+  try {
+    initVectorStore();
+  } catch (err: any) {
+    console.warn('[server] initVectorStore failed:', err.message);
+  }
+}).catch(() => { /* module unavailable — vectorStore lazy init covers it */ });
+
 // Recover from any stale runs left by a previous server crash
 recoverAfterRestart();
+
+// Re-arm board card dispatch watchers for runs that were mid-flight
+import('./src/routes/board').then(({ recoverDispatchWatchers }) => {
+  recoverDispatchWatchers();
+}).catch(() => { /* board routes unavailable — nothing to recover */ });
+
+// External task-source polling: import due connectors every 30s (manual sync
+// is available any time via POST /api/sources/:id/sync).
+setInterval(() => {
+  import('./src/integrations/taskSources').then(({ pollDueSources }) => pollDueSources())
+    .catch((e) => console.warn('[sources] poll failed:', e?.message || e));
+}, 30_000).unref?.();
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -283,7 +307,7 @@ app.get('/api/agent/runs/:id/logs', (req, res) => {
 });
 
 app.post('/api/agent/runs', (req, res) => {
-  const { agentType, targetGoal, maxTime, maxTokens, maxChats, workingDir, agentMode, resumeFromSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject } = req.body;
+  const { agentType, targetGoal, maxTime, maxTokens, maxChats, workingDir, agentMode, resumeFromSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, executor } = req.body;
 
   if (!targetGoal) {
     return res.status(400).json({ error: 'targetGoal parameter is required' });
@@ -300,6 +324,10 @@ app.post('/api/agent/runs', (req, res) => {
   const resolvedWorkingDir = workingDir
     ? (workingDir.startsWith('/') ? workingDir : path.resolve(DEFAULT_ASSETS_DIR, workingDir))
     : undefined;
+
+  // Executor: which local agent CLI runs this task. 'claude' (default) uses
+  // the deep supervised pipeline; codex/pi go through the generic adapter.
+  const resolvedExecutor = ['claude', 'codex', 'pi'].includes(executor) ? executor : 'claude';
 
   const newRun: AgentRun = {
     id: Math.random().toString(36).substring(2, 9),
@@ -322,6 +350,7 @@ app.post('/api/agent/runs', (req, res) => {
     planDoc: planDoc || undefined,
     techTemplate: techTemplate || undefined
   };
+  newRun.executor = resolvedExecutor;
 
   // Store existingProject flag for the agent to know if it should analyze existing code
   if (existingProject) {
@@ -342,9 +371,17 @@ app.post('/api/agent/runs', (req, res) => {
     timestamp: new Date().toISOString()
   });
 
-  // Asynchronously trigger execution in non-blocking fashion
+  // Asynchronously trigger execution in non-blocking fashion.
+  // Generic executors (codex/pi) get the simple spawn adapter; claude keeps
+  // the deep supervised pipeline. task-automation runs its own loop.
   if (newRun.agentType === 'claude-developer') {
-    if (resolvedMode === 'claude-real') {
+    if (resolvedExecutor !== 'claude') {
+      import('./src/integrations/agentExecutors').then(({ runGenericAgentStep }) => {
+        setTimeout(() => runGenericAgentStep(newRun.id), 500);
+      }).catch(() => {
+        updateRun({ id: newRun.id, status: 'failed' });
+      });
+    } else if (resolvedMode === 'claude-real') {
       setTimeout(() => runClaudeRealAgentStep(newRun.id), 500);
     } else {
       setTimeout(() => runDeveloperAgentStep(newRun.id), 500);
@@ -414,6 +451,9 @@ app.post('/api/agent/runs/:id/action', async (req, res) => {
 });
 
 app.delete('/api/agent/runs/:id', (req, res) => {
+  // Kill any live claude subprocesses owned by this run first — otherwise
+  // they keep running as orphans after the DB row is gone.
+  try { killChildrenForRun(req.params.id); } catch { /* best effort */ }
   deleteRun(req.params.id);
   res.json({ success: true });
 });
@@ -509,8 +549,12 @@ app.post('/api/agent/runs/:id/resume', (req, res) => {
     });
   }
 
+  // Resume with the executor that owns this run — match BOTH agentType and
+  // agentMode. Dispatching a simulated run into the claude-real step would
+  // hijack it into spawning a real claude CLI subprocess.
   if (run.agentType === 'claude-developer') {
-    setTimeout(() => runClaudeRealAgentStep(run.id), 500);
+    const resumeStep = run.agentMode === 'claude-real' ? runClaudeRealAgentStep : runDeveloperAgentStep;
+    setTimeout(() => resumeStep(run.id), 500);
   } else {
     setTimeout(() => runTaskAgentStep(run.id), 500);
   }
@@ -586,10 +630,14 @@ app.post('/api/agent/runs/:id/requirements-confirm', (req, res) => {
   });
 
   // Resume with the executor that owns this run — dispatching a
-  // task-automation run into the claude-real step left it stalled forever.
-  const resumeStep = run.agentType === 'task-automation'
-    ? runTaskAgentStep
-    : runClaudeRealAgentStep;
+  // task-automation run into the claude-real step left it stalled forever,
+  // and a simulated developer run into claude-real hijacked its mode.
+  let resumeStep: (id: string) => any;
+  if (run.agentType === 'task-automation') {
+    resumeStep = runTaskAgentStep;
+  } else {
+    resumeStep = run.agentMode === 'claude-real' ? runClaudeRealAgentStep : runDeveloperAgentStep;
+  }
   setTimeout(() => resumeStep(run.id), 500);
   res.json({ success: true, message: 'Requirements confirmed. Agent is proceeding to design phase.' });
 });
@@ -889,12 +937,14 @@ app.get('/api/runs/:runId/subtasks/progress', (req, res) => {
   res.json({ progress: getSubTaskProgress(req.params.runId) });
 });
 
-// API: Fetch design document content
+// API: Fetch design document content.
+// NOTE: run.planDoc holds inline requirements JSON (see Agent1Panel), never a
+// file path — the design doc lives at <workingDir>/.agent/design.md only.
 app.get('/api/runs/:runId/design', (req, res) => {
   const run = getRun(req.params.runId);
   if (!run) return res.status(404).json({ error: 'Run not found' });
 
-  const designPath = run.planDoc || (run.workingDir ? path.join(run.workingDir, '.agent', 'design.md') : '');
+  const designPath = run.workingDir ? path.join(run.workingDir, '.agent', 'design.md') : '';
   if (!designPath || !fs.existsSync(designPath)) {
     return res.json({ design: null, path: null });
   }
@@ -980,7 +1030,15 @@ app.post('/api/settings', (req, res) => {
   res.json({ success: true });
 });
 
-// Key-value settings API (used by KnowledgePanel Settings tab)
+// Key-value settings API (used by KnowledgePanel Settings tab).
+// Secret keys (…_api_key) are masked in responses — the API never returns
+// plaintext keys; the UI only needs to know whether one is configured.
+const SECRET_KEY_PATTERN = /_api_key$/;
+function maskSecret(value: string): string {
+  if (!value) return '';
+  return value.length > 4 ? `••••${value.slice(-4)}` : '••••';
+}
+
 app.get('/api/settings/kv', (req, res) => {
   const keys = [
     'selectedProvider', 'selectedModel', 'embeddingProvider', 'embeddingModel',
@@ -989,7 +1047,8 @@ app.get('/api/settings/kv', (req, res) => {
   ];
   const settings: Record<string, string> = {};
   for (const key of keys) {
-    settings[key] = getSetting(key, '');
+    const value = getSetting(key, '');
+    settings[key] = SECRET_KEY_PATTERN.test(key) ? maskSecret(value) : value;
   }
   res.json({ settings });
 });
@@ -997,12 +1056,18 @@ app.get('/api/settings/kv', (req, res) => {
 app.post('/api/settings/kv', (req, res) => {
   const { key, value } = req.body;
   if (!key) return res.status(400).json({ error: 'key required' });
+  // Never persist a masked placeholder back over a real secret.
+  if (SECRET_KEY_PATTERN.test(key) && typeof value === 'string' && value.startsWith('••••')) {
+    return res.json({ success: true, skipped: 'masked value ignored' });
+  }
   setSetting(key, value || '');
   res.json({ success: true });
 });
 
 // API Route: Fetch available models from a provider's OpenAI-compatible /models endpoint.
-// Uses the key/url stored in DB (or overridden via query params) so the browser never touches the key.
+// SECURITY: key and base URL always come from stored settings / env — never from
+// query params. Allowing client-supplied baseUrl turned this endpoint into an
+// SSRF key-exfiltration primitive (server fetches any URL with the stored key).
 app.get('/api/provider/models', async (req, res) => {
   const provider = String(req.query.provider || 'openai-api');
 
@@ -1019,11 +1084,14 @@ app.get('/api/provider/models', async (req, res) => {
     return res.status(400).json({ error: `未知的供应商: ${provider}` });
   }
 
-  let apiKey = (req.query.apiKey ? String(req.query.apiKey) : '') || getSetting(meta.keySetting, '') || process.env[meta.envKey] || '';
-  let baseUrl = (req.query.baseUrl ? String(req.query.baseUrl) : '') || getSetting(meta.urlSetting, '') || meta.defaultUrl;
+  let apiKey = getSetting(meta.keySetting, '') || process.env[meta.envKey] || '';
+  let baseUrl = getSetting(meta.urlSetting, '') || meta.defaultUrl;
 
   if (!apiKey) {
     return res.status(400).json({ error: '该供应商尚未配置 API Key，无法拉取模型列表' });
+  }
+  if (!/^https?:\/\//i.test(baseUrl)) {
+    return res.status(400).json({ error: '存储的 Base URL 协议非法（仅允许 http/https）' });
   }
 
   const url = `${baseUrl.trim().replace(/\/$/, '')}/models`;
@@ -1031,6 +1099,7 @@ app.get('/api/provider/models', async (req, res) => {
     const upstream = await fetch(url, {
       method: 'GET',
       headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(15000),
     });
     if (!upstream.ok) {
       const txt = await upstream.text().catch(() => '');
@@ -1068,7 +1137,52 @@ app.get('/api/fs/dirs', (req, res) => {
 // API Route 8: Project file/diff browsing for the delivery panel
 // All paths are absolute and verified to exist; no .git internals are exposed.
 
-const GOVERNED_ROOTS = new Set<string>();
+/**
+ * The set of filesystem roots this server is allowed to serve files from:
+ * every run's workingDir plus every project with recorded memory. File APIs
+ * must never serve paths outside these roots.
+ */
+function getGovernedRoots(): string[] {
+  const roots = new Set<string>();
+  for (const r of getRuns()) {
+    if (r.workingDir) roots.add(path.resolve(r.workingDir));
+  }
+  for (const p of listProjects()) {
+    if (p?.workingDir) roots.add(path.resolve(p.workingDir));
+  }
+  return [...roots];
+}
+
+function isWithinRoot(resolved: string, root: string): boolean {
+  return resolved === root || resolved.startsWith(root + path.sep);
+}
+
+/**
+ * Resolve a raw absolute path and allow it only when it stays inside a
+ * governed root — lexically AND through on-disk symlinks (realpath).
+ * Returns null when the path is outside every governed root.
+ */
+function resolveGovernedPath(rawPath: string): string | null {
+  if (!rawPath) return null;
+  const resolved = path.resolve(rawPath);
+  const roots = getGovernedRoots();
+  if (!roots.some(root => isWithinRoot(resolved, root))) return null;
+  try {
+    const real = fs.realpathSync(resolved);
+    const realWithin = roots.some(root => {
+      try {
+        return isWithinRoot(real, fs.realpathSync(root));
+      } catch {
+        return false;
+      }
+    });
+    if (!realWithin) return null;
+  } catch {
+    // Target does not exist (or is unreadable) — callers stat/read next and
+    // will surface a proper 4xx/5xx; the lexical check above already held.
+  }
+  return resolved;
+}
 
 /**
  * Resolve a path safely within a given working directory.
@@ -1091,25 +1205,16 @@ function resolveInWorkingDir(workingDir: string, rawPath: string): string | null
   return resolved;
 }
 
-/**
- * Legacy wrapper for backward compatibility — requires an explicit workingDir.
- * If no workingDir is provided, returns null (no fallback to arbitrary paths).
- */
-function ensureResolvable(rawPath: string): string | null {
-  // SECURITY: No longer allows arbitrary filesystem access.
-  // Callers must now provide a workingDir via the query parameter.
-  // This function is kept for API compatibility but returns null without workingDir.
-  return null;
-}
-
 app.get('/api/project/files', (req, res) => {
   const runId = String(req.query.runId || '');
   const dirPath = String(req.query.dir || '');
   const run = runId ? getRun(runId) : null;
-  const workingDir = run?.workingDir || dirPath;
-  // If dirPath is relative, resolve against workingDir
-  const dir = workingDir && dirPath ? resolveInWorkingDir(workingDir, dirPath) : null;
-  if (!dir) return res.status(400).json({ error: 'invalid or missing dir (must be within run workingDir)' });
+  const dir = run?.workingDir
+    // With a run: stay inside that run's workingDir.
+    ? (dirPath ? resolveInWorkingDir(run.workingDir, dirPath) : path.resolve(run.workingDir))
+    // Without a run: only governed project roots are readable.
+    : resolveGovernedPath(dirPath);
+  if (!dir) return res.status(400).json({ error: 'invalid or missing dir (must be within a governed project root)' });
   try {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     const files = entries
@@ -1125,9 +1230,12 @@ app.get('/api/project/file', (req, res) => {
   const runId = String(req.query.runId || '');
   const rawPath = String(req.query.path || '');
   const run = runId ? getRun(runId) : null;
-  const workingDir = run?.workingDir || rawPath;
-  const filePath = workingDir && rawPath ? resolveInWorkingDir(workingDir, rawPath) : null;
-  if (!filePath) return res.status(400).json({ error: 'invalid or missing path (must be within run workingDir)' });
+  const filePath = run?.workingDir
+    // With a run: stay inside that run's workingDir.
+    ? resolveInWorkingDir(run.workingDir, rawPath)
+    // Without a run: only governed project roots are readable.
+    : resolveGovernedPath(rawPath);
+  if (!filePath) return res.status(400).json({ error: 'invalid or missing path (must be within a governed project root)' });
   try {
     const stat = fs.statSync(filePath);
     if (!stat.isFile()) return res.status(400).json({ error: 'not a file' });
@@ -1144,9 +1252,10 @@ app.get('/api/project/diff', async (req, res) => {
   const dirPath = String(req.query.dir || '');
   const sha = String(req.query.sha || '');
   const run = runId ? getRun(runId) : null;
-  const workingDir = run?.workingDir || dirPath;
-  const dir = workingDir && dirPath ? resolveInWorkingDir(workingDir, dirPath) : null;
-  if (!dir || !sha) return res.status(400).json({ error: 'dir and sha required (dir must be within run workingDir)' });
+  const dir = run?.workingDir
+    ? resolveInWorkingDir(run.workingDir, dirPath || '.')
+    : resolveGovernedPath(dirPath);
+  if (!dir || !sha) return res.status(400).json({ error: 'dir and sha required (dir must be within a governed project root)' });
   try {
     const diff = await getCommitDiff(dir, sha);
     res.json({ sha, diff });
@@ -1159,9 +1268,10 @@ app.get('/api/project/commits', async (req, res) => {
   const runId = String(req.query.runId || '');
   const dirPath = String(req.query.dir || '');
   const run = runId ? getRun(runId) : null;
-  const workingDir = run?.workingDir || dirPath;
-  const dir = workingDir && dirPath ? resolveInWorkingDir(workingDir, dirPath) : null;
-  if (!dir) return res.status(400).json({ error: 'invalid or missing dir (must be within run workingDir)' });
+  const dir = run?.workingDir
+    ? resolveInWorkingDir(run.workingDir, dirPath || '.')
+    : resolveGovernedPath(dirPath);
+  if (!dir) return res.status(400).json({ error: 'invalid or missing dir (must be within a governed project root)' });
   try {
     const limit = Math.min(Number(req.query.limit) || 10, 50);
     const commits = await getRecentCommits(dir, limit);
@@ -1176,9 +1286,8 @@ app.get('/api/project/run-commit', async (req, res) => {
   const dirPath = String(req.query.dir || '');
   if (!dirPath || !runId) return res.status(400).json({ error: 'dir and runId required' });
   const run = getRun(runId);
-  const workingDir = run?.workingDir || dirPath;
-  const dir = workingDir ? resolveInWorkingDir(workingDir, dirPath) : null;
-  if (!dir) return res.status(400).json({ error: 'invalid dir (must be within run workingDir)' });
+  const dir = run?.workingDir ? resolveInWorkingDir(run.workingDir, dirPath) : resolveGovernedPath(dirPath);
+  if (!dir) return res.status(400).json({ error: 'invalid dir (must be within a governed project root)' });
   try {
     const sha = await getRunCommitSha(dir, runId);
     if (!sha) return res.json({ sha: null, error: 'no commit found for this run' });
@@ -1207,6 +1316,10 @@ app.get('/api/projects/list', (req, res) => {
 
 app.get('/api/projects/:workingDir/detail', (req, res) => {
   const workingDir = decodeURIComponent(req.params.workingDir);
+  // Only serve docs for governed project roots (recorded memory or runs).
+  if (!resolveGovernedPath(workingDir)) {
+    return res.status(403).json({ error: 'workingDir is not a governed project root' });
+  }
   const mem = getProjectMemory(workingDir);
   const runs = getRuns().filter(r => r.workingDir === workingDir)
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -1332,6 +1445,7 @@ app.use(storyRoutes);
 
 // ─── Knowledge Base, RAG & Collector API (mounted from dedicated router) ───
 app.use('/api', knowledgeRoutes);
+app.use('/api', integrationRoutes);
 
 // ─── Board Workspace API (mounted at /api/boards) ───
 app.use('/api/boards', boardRoutes);

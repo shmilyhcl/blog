@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useSprints } from './hooks/useSprints';
 import { useBoardStats } from './hooks/useBoardStats';
 import { Play, CheckCircle2, Calendar, Plus } from 'lucide-react';
+import { showToast } from '../feedback';
 import type { Sprint, SprintStatus } from '../../types';
 
 export default function SprintSidebar({
@@ -19,12 +20,33 @@ export default function SprintSidebar({
   const [end, setEnd] = useState('');
 
   const handleCreate = async () => {
-    await createSprint({
-      title: title || `Sprint ${sprints.length + 1}`,
-      start_date: start || null,
-      end_date: end || null,
-    });
-    setTitle(''); setStart(''); setEnd(''); setShowForm(false);
+    try {
+      await createSprint({
+        title: title || `Sprint ${sprints.length + 1}`,
+        start_date: start || null,
+        end_date: end || null,
+      });
+      setTitle(''); setStart(''); setEnd(''); setShowForm(false);
+      showToast('Sprint 已创建', 'success');
+    } catch (err: any) {
+      showToast(`创建 Sprint 失败：${err?.message || err}`, 'error');
+    }
+  };
+
+  const handleActivate = async (id: string) => {
+    try {
+      await activateSprint(id);
+    } catch (err: any) {
+      showToast(`激活 Sprint 失败：${err?.message || err}`, 'error');
+    }
+  };
+
+  const handleComplete = async (id: string) => {
+    try {
+      await completeSprint(id);
+    } catch (err: any) {
+      showToast(`完成 Sprint 失败：${err?.message || err}`, 'error');
+    }
   };
 
   const sprintStatsMap = new Map((stats?.sprints ?? []).map(s => [s.id, s]));
@@ -43,7 +65,10 @@ export default function SprintSidebar({
       </div>
 
       {showForm && (
-        <div className="flex flex-col gap-2 p-2 border border-slate-200 rounded-lg bg-slate-50">
+        <form
+          onSubmit={(e) => { e.preventDefault(); handleCreate(); }}
+          className="flex flex-col gap-2 p-2 border border-slate-200 rounded-lg bg-slate-50"
+        >
           <input
             value={title} onChange={e => setTitle(e.target.value)}
             placeholder="标题（可空）"
@@ -57,13 +82,10 @@ export default function SprintSidebar({
             type="date" value={end} onChange={e => setEnd(e.target.value)}
             className="px-2 py-1 text-xs border border-slate-300 rounded"
           />
-          <button
-            onClick={handleCreate}
-            className="text-xs bg-slate-900 text-white rounded py-1 hover:bg-slate-700"
-          >
+          <button type="submit" className="text-xs bg-slate-900 text-white rounded py-1 hover:bg-slate-700">
             创建
           </button>
-        </div>
+        </form>
       )}
 
       <button
@@ -117,7 +139,7 @@ export default function SprintSidebar({
             <div className="mt-2 flex gap-2">
               {s.status === 'planned' && (
                 <button
-                  onClick={() => activateSprint(s.id)}
+                  onClick={() => handleActivate(s.id)}
                   className="text-[10px] text-indigo-600 hover:text-indigo-800 flex items-center gap-0.5"
                 >
                   <Play className="w-3 h-3" /> 激活
@@ -125,7 +147,7 @@ export default function SprintSidebar({
               )}
               {s.status === 'active' && (
                 <button
-                  onClick={() => completeSprint(s.id)}
+                  onClick={() => handleComplete(s.id)}
                   className="text-[10px] text-emerald-600 hover:text-emerald-800 flex items-center gap-0.5"
                 >
                   <CheckCircle2 className="w-3 h-3" /> 完成

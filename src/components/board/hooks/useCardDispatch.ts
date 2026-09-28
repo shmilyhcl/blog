@@ -35,11 +35,15 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     };
   }, [agentStatus, card?.id, boardId]);
 
-  const dispatch = useCallback(async () => {
+  const dispatch = useCallback(async (executor?: string, workingDir?: string | null) => {
     if (!card || !boardId) return;
     setAgentStatus('running');
     setAgentSummary(null);
-    const r = await fetch(`/api/boards/${boardId}/cards/${card.id}/dispatch`, { method: 'POST' });
+    const r = await fetch(`/api/boards/${boardId}/cards/${card.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ executor: executor || 'claude', workingDir: workingDir || undefined }),
+    });
     if (!r.ok) {
       setAgentStatus('failed');
       setAgentSummary('Dispatch failed');

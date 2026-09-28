@@ -1,0 +1,123 @@
+/**
+ * Integration routes — external task sources, local agent detection, and the
+ * model-config assistant chat (optionally grounded via the external KB).
+ */
+import express from 'express';
+import {
+  listTaskSources, createTaskSource, updateTaskSource, deleteTaskSource, getTaskSource,
+  getSetting,
+} from '../db/sqlite';
+import { listAgentExecutors } from '../integrations/agentExecutors';
+import { syncTaskSource } from '../integrations/taskSources';
+import { queryExternalKnowledge, formatKnowledgeBlock, getMetaRagConfig } from '../integrations/externalKnowledge';
+import { callUnifiedLlm, extractJsonFromLlm } from '../llm';
+
+const router = express.Router();
+
+// ─── Local agent executors ────────────────────────────────────────────────
+
+router.get('/agents', (_req, res) => {
+  res.json({ agents: listAgentExecutors(true) });
+});
+
+// ─── Task sources (external connectors) ───────────────────────────────────
+
+router.get('/sources', (req, res) => {
+  const boardId = req.query.boardId ? String(req.query.boardId) : undefined;
+  res.json({ sources: listTaskSources(boardId) });
+});
+
+router.post('/sources', (req, res) => {
+  const { boardId, name, type, config, autoImport, pollIntervalSec } = req.body || {};
+  if (!boardId || !name || !type) {
+    return res.status(400).json({ error: 'boardId, name, type required' });
+  }
+  if (!['cli', 'local'].includes(type)) {
+    return res.status(400).json({ error: "type must be 'cli' or 'local'" });
+  }
+  if (type === 'cli' && !config?.fetchCommand) {
+    return res.status(400).json({ error: 'CLI 连接器需要 config.fetchCommand' });
+  }
+  const id = createTaskSource({
+    board_id: boardId,
+    name,
+    type,
+    config,
+    auto_import: !!autoImport,
+    poll_interval_sec: Number(pollIntervalSec) || 300,
+  });
+  res.status(201).json({ source: getTaskSource(id) });
+});
+
+router.patch('/sources/:id', (req, res) => {
+  const existing = getTaskSource(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Not found' });
+  const { name, type, config, autoImport, pollIntervalSec, active } = req.body || {};
+  updateTaskSource(req.params.id, {
+    name, type, config,
+    auto_import: autoImport,
+    poll_interval_sec: pollIntervalSec !== undefined ? Number(pollIntervalSec) : undefined,
+    active,
+  });
+  res.json({ source: getTaskSource(req.params.id) });
+});
+
+router.delete('/sources/:id', (req, res) => {
+  deleteTaskSource(req.params.id);
+  res.status(204).end();
+});
+
+router.post('/sources/:id/sync', async (req, res) => {
+  const result = await syncTaskSource(req.params.id);
+  if (result.error && !getTaskSource(req.params.id)) {
+    return res.status(404).json({ error: result.error });
+  }
+  res.json(result);
+});
+
+// ─── Assistant chat (model-config LLM, optional external-KB grounding) ────
+
+router.post('/assistant/chat', async (req, res) => {
+  const { messages, useKnowledge } = req.body || {};
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return res.status(400).json({ error: 'messages required' });
+  }
+  // Keep the last few turns only — the assistant is stateless per call.
+  const recent = messages.slice(-8).map((m: any) => ({
+    role: m?.role === 'assistant' ? 'assistant' : 'user',
+    content: String(m?.content || '').slice(0, 4000),
+  })).filter((m: any) => m.content);
+
+  try {
+    let contextBlock = '';
+    if (useKnowledge) {
+      const lastUser = [...recent].reverse().find(m => m.role === 'user');
+      if (lastUser) {
+        const kb = await queryExternalKnowledge(lastUser.content, 4);
+        contextBlock = formatKnowledgeBlock(kb, 2000);
+      }
+    }
+    const systemPrompt = getSetting('ragSystemPrompt', '') ||
+      '你是开发工作台里的 AI 助手，熟悉本地项目与工作流，回答简洁、可执行。';
+    const prompt = contextBlock
+      ? `${contextBlock}\n\n---\n\n用户问题：${recent[recent.length - 1].content}`
+      : recent[recent.length - 1].content;
+
+    const reply = await callUnifiedLlm({
+      systemInstruction: systemPrompt,
+      prompt,
+      model: getSetting('selectedModel', ''),
+      schema: { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'] },
+    });
+    const parsed = extractJsonFromLlm(reply, { reply }, 'assistantChat');
+    res.json({
+      reply: typeof parsed.reply === 'string' && parsed.reply ? parsed.reply : String(reply),
+      grounded: !!contextBlock,
+      kbConfigured: !!getMetaRagConfig(),
+    });
+  } catch (e: any) {
+    res.status(502).json({ error: e?.message || '模型调用失败' });
+  }
+});
+
+export default router;

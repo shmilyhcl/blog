@@ -174,38 +174,44 @@ async function fetchDevToArticles(category: string, count: number): Promise<Coll
 
   console.log(`[MCP] Fetching Dev.to articles: ${apiUrl}`);
 
-  const result = await withRetry(async () => {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-    try {
-      const res = await fetch(apiUrl, { signal: controller.signal });
-      clearTimeout(timeoutId);
-
-      if (!res.ok) {
-        throw new Error(`Dev.to API returned ${res.status}`);
+  // Retry at THIS level: the fetch closure must throw on failure for
+  // withRetry to see it (the old inner try/catch swallowed errors and
+  // returned [], so retries never fired).
+  let result: CollectedItem[] = [];
+  try {
+    result = await withRetry(async () => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      try {
+        const res = await fetch(apiUrl, { signal: controller.signal });
+        if (!res.ok) {
+          throw new Error(`Dev.to API returned ${res.status}`);
+        }
+        const articles = (await res.json()) as DevToArticle[];
+        return articles.slice(0, count).map((a, i) => ({
+          id: `devto-${Date.now()}-${i}`,
+          source: 'Dev.to',
+          title: a.title,
+          content: a.description || '',
+          timestamp: a.published_at || new Date().toISOString(),
+          url: a.url,
+          author: a.user?.name || 'anonymous',
+          tags: Array.isArray(a.tags) ? a.tags.join(', ') : (typeof a.tags === 'string' ? a.tags : '')
+        }));
+      } finally {
+        clearTimeout(timeoutId);
       }
+    }, 2, 'Dev.to');
+  } catch (error: any) {
+    console.error(`[MCP] Dev.to fetch failed after retries: ${error.message}`);
+    return [];
+  }
 
-    const articles = (await res.json()) as DevToArticle[];
-      return articles.slice(0, count).map((a, i) => ({
-        id: `devto-${Date.now()}-${i}`,
-        source: 'Dev.to',
-        title: a.title,
-        content: a.description || '',
-        timestamp: a.published_at || new Date().toISOString(),
-        url: a.url,
-        author: a.user?.name || 'anonymous',
-        tags: Array.isArray(a.tags) ? a.tags.join(', ') : (typeof a.tags === 'string' ? a.tags : '')
-      }));
-    } catch (error: any) {
-      clearTimeout(timeoutId);
-      console.error(`[MCP] Dev.to fetch failed: ${error.message}`);
-      return [];
-    }
-  }, 2, 'Dev.to');
-
-  // Cache the result
-  setCached(cacheKey, result, 5 * 60 * 1000);
+  // Cache success only — caching an empty result would pin a transient
+  // outage for the whole TTL.
+  if (result.length > 0) {
+    setCached(cacheKey, result, 5 * 60 * 1000);
+  }
   return result;
 }
 
@@ -229,7 +235,7 @@ async function fetchHackerNewsStories(count: number): Promise<CollectedItem[]> {
 
   try {
     // Step 1: Get top story IDs
-    const topIdsRes = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json');
+    const topIdsRes = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json', { signal: AbortSignal.timeout(10_000) });
     const topIds: number[] = await topIdsRes.json();
     const idsToFetch = topIds.slice(0, Math.min(count * 3, 60)); // fetch more to filter for AI relevance
 
@@ -240,7 +246,7 @@ async function fetchHackerNewsStories(count: number): Promise<CollectedItem[]> {
       const batch = idsToFetch.slice(i, i + batchSize);
       const results = await Promise.allSettled(
         batch.map(id =>
-          fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`).then(r => r.json())
+          fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, { signal: AbortSignal.timeout(10_000) }).then(r => r.json())
         )
       );
       for (const result of results) {
@@ -339,17 +345,9 @@ async function fetchGitHubTrending(count: number): Promise<CollectedItem[]> {
     clearTimeout(timeoutId);
     const errMsg = error.message || 'Unknown error';
     console.error(`[MCP] GitHub Trending fetch failed: ${errMsg}`);
-    // Return helpful info so the agent knows what happened
-    return [{
-      id: `gh-error-${Date.now()}`,
-      source: 'GitHub Trending',
-      title: 'GitHub Trending unavailable',
-      content: `Could not fetch GitHub Trending page (${errMsg}). This may be due to network restrictions. Try using the Dev.to or Hacker News sources instead.`,
-      timestamp: new Date().toISOString(),
-      url: 'https://github.com/trending',
-      author: '',
-      tags: ''
-    }];
+    // Return [] — the caller's "(No results found)" branch informs the agent
+    // without persisting an error pseudo-item into collected_items.
+    return [];
   }
 }
 
@@ -942,21 +940,41 @@ export async function executeMcpCall(toolName: string, args: any, workingDir?: s
           break;
         }
 
-        // Execute the real command
+        // Execute the real command. The shell runs detached (own process
+        // group) so grandchildren (npm test → node …) can be reaped after
+        // the shell dies; env is filtered so API keys/secrets are never
+        // visible to sandboxed commands.
         console.log(`[MCP] execute_bash_command: "${cmd}" (cwd: ${cwdDisplay})`);
+        const sandboxEnv: NodeJS.ProcessEnv = { FORCE_COLOR: '0' };
+        for (const [k, v] of Object.entries(process.env)) {
+          if (v === undefined) continue;
+          if (/API_KEY|APIKEY|_TOKEN|_SECRET|_PASSWORD|PRIVATE_KEY/i.test(k)) continue;
+          sandboxEnv[k] = v;
+        }
 
         const execResult = await new Promise<{ stdout: string; stderr: string; code: number | null; signal?: string | null }>((resolve) => {
-          exec(cmd, {
+          // Declared before exec: a synchronous callback must not hit a TDZ.
+          let childProc: ReturnType<typeof exec> | undefined;
+          childProc = exec(cmd, {
             cwd: workingDir || process.cwd(),
             timeout: 30000,
             killSignal: 'SIGTERM',
             maxBuffer: 1024 * 1024, // 1MB buffer
-            env: { ...process.env, FORCE_COLOR: '0' }
-          }, (error, stdout, stderr) => {
+            encoding: 'utf8',
+            env: sandboxEnv,
+            // Not in @types/node ExecOptions but honored at runtime — gives
+            // the shell its own process group so grandchildren can be reaped.
+            detached: true
+          } as any, (error: Error | null, stdout: string, stderr: string) => {
             // exec semantics: success → error is null; non-zero exit → error.code
             // holds the exit code; timeout/kill → error.code is null but
             // error.signal is set. All three must be distinguished — a
             // signal-killed process must never be reported as `code: 0`.
+            // Best-effort group reap: grandchildren that outlived the shell
+            // would otherwise keep running as orphans.
+            try {
+              if (childProc?.pid) process.kill(-childProc.pid, 'SIGKILL');
+            } catch { /* group already gone (ESRCH) or unsupported platform */ }
             const rawCode = (error as any)?.code;
             resolve({
               stdout: stdout || '',

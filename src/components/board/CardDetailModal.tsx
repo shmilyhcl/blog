@@ -1,10 +1,15 @@
-import { useState } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square } from 'lucide-react';
+import { X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square, Sparkles } from 'lucide-react';
 import type { Board, Card, Sprint } from '../../types';
 import { useCardDispatch } from './hooks/useCardDispatch';
 import { useCardChecklist } from './hooks/useCardChecklist';
+import { confirmDialog, showToast } from '../feedback';
+
+interface AgentInfo {
+  id: string; name: string; available: boolean; deep: boolean; description: string;
+}
 
 const SENDER_TONES: Record<string, string> = {
   result: 'text-emerald-700',
@@ -41,9 +46,10 @@ interface Props {
   onClose: () => void;
   onSave: (patch: Partial<Card>) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onUpdateBoard?: (patch: { working_dir?: string | null }) => Promise<void>;
 }
 
-export default function CardDetailModal({ card, board, sprints, onClose, onSave, onDelete }: Props) {
+export default function CardDetailModal({ card, board, sprints, onClose, onSave, onDelete, onUpdateBoard }: Props) {
   const [title, setTitle] = useState(card.title);
   const [description, setDescription] = useState(card.description || '');
   const [status, setStatus] = useState(card.status);
@@ -52,21 +58,127 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
   const [sprintId, setSprintId] = useState(card.sprint_id || '');
   const [previewMode, setPreviewMode] = useState(false);
   const [newItem, setNewItem] = useState('');
+  const [saving, setSaving] = useState(false);
   const [logs, setLogs] = useState<Array<{ sender?: string; message?: string; timestamp?: string }> | null>(null);
   const [logsLoading, setLogsLoading] = useState(false);
+  const closingRef = useRef(false);
   const { dispatch, agentStatus, agentSummary, fetchLogs } = useCardDispatch(board.id, card);
   const { items, addItem, toggleItem, deleteItem } = useCardChecklist(board.id, card.id);
+  const [agents, setAgents] = useState<AgentInfo[]>([{ id: 'claude', name: 'Claude Code', available: true, deep: true, description: '' }]);
+  const [executor, setExecutor] = useState('claude');
+  const [decomposing, setDecomposing] = useState(false);
+  const [decomposePlan, setDecomposePlan] = useState('');
+  const [workingDirDraft, setWorkingDirDraft] = useState(board.working_dir || '');
+
+  // Scan available local agent CLIs once per modal open.
+  useEffect(() => {
+    fetch('/api/agents').then(r => r.json()).then(d => {
+      if (Array.isArray(d.agents) && d.agents.length > 0) {
+        setAgents(d.agents);
+        const firstAvailable = d.agents.find((a: AgentInfo) => a.available);
+        if (firstAvailable) setExecutor(firstAvailable.id);
+      }
+    }).catch(() => { /* keep claude default */ });
+  }, []);
+
+  const handleDecompose = async () => {
+    setDecomposing(true);
+    setDecomposePlan('');
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/decompose`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || '拆解失败');
+      setDecomposePlan(`实现思路：${d.plan}\n待办 ${d.todos.length} 项 / 验收标准 ${d.acceptance.length} 条（已写入子任务清单）`);
+      showToast('拆解完成，已写入待办清单', 'success');
+    } catch (e: any) {
+      // Keep the error visible in the plan box — toasts disappear.
+      setDecomposePlan(`❌ 拆解失败：${e?.message || e}\n请确认已在「设置」中配置可用的 LLM 供应商后重试。`);
+      showToast(`拆解失败：${e?.message || e}`, 'error', 8000);
+    } finally {
+      setDecomposing(false);
+    }
+  };
+
+  const saveWorkingDir = async () => {
+    if (!onUpdateBoard) return;
+    const next = workingDirDraft.trim();
+    if (next === (board.working_dir || '')) return;
+    try {
+      await onUpdateBoard({ working_dir: next || null });
+      showToast(next ? '项目目录已保存' : '项目目录已清空', 'success');
+    } catch (e: any) {
+      showToast(`保存目录失败：${e?.message || e}`, 'error');
+    }
+  };
+
+  const isDirty =
+    title !== card.title ||
+    description !== (card.description || '') ||
+    status !== card.status ||
+    priority !== card.priority ||
+    sprintId !== (card.sprint_id || '') ||
+    tagsText.split(',').map(t => t.trim()).filter(Boolean).join(', ') !== card.tags.join(', ');
 
   const handleSave = async () => {
-    await onSave({
-      title,
-      description: description || null,
-      status,
-      priority,
-      sprint_id: sprintId || null,
-      tags: tagsText.split(',').map(t => t.trim()).filter(Boolean),
+    if (saving) return;
+    setSaving(true);
+    try {
+      await onSave({
+        title,
+        description: description || null,
+        status,
+        priority,
+        sprint_id: sprintId || null,
+        tags: tagsText.split(',').map(t => t.trim()).filter(Boolean),
+      });
+      onClose();
+    } catch (err: any) {
+      showToast(`保存失败：${err?.message || err}`, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // 关闭前检查未保存的修改，避免点击遮罩/关闭按钮静默丢失内容
+  const requestClose = useCallback(async () => {
+    if (closingRef.current) return;
+    if (!isDirty) { onClose(); return; }
+    closingRef.current = true;
+    const ok = await confirmDialog({
+      title: '放弃未保存的修改？',
+      message: '关闭后本次编辑的内容将丢失。',
+      confirmText: '放弃修改',
     });
-    onClose();
+    closingRef.current = false;
+    if (ok) onClose();
+  }, [isDirty, onClose]);
+
+  // 拦截 Esc：有未保存修改时先确认（捕获阶段先于全局快捷键处理）
+  useEffect(() => {
+    if (!isDirty) return;
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      requestClose();
+    };
+    window.addEventListener('keydown', h, true);
+    return () => window.removeEventListener('keydown', h, true);
+  }, [isDirty, requestClose]);
+
+  const handleDelete = async () => {
+    const ok = await confirmDialog({
+      title: '删除卡片？',
+      message: `「${card.title}」将被删除，不可恢复。`,
+      danger: true,
+      confirmText: '删除',
+    });
+    if (!ok) return;
+    try {
+      await onDelete(card.id);
+      showToast('卡片已删除', 'success');
+    } catch (err: any) {
+      showToast(`删除失败：${err?.message || err}`, 'error');
+    }
   };
 
   const handleAddItem = async (e: React.FormEvent) => {
@@ -88,7 +200,7 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
   const doneCount = items.filter(i => i.done).length;
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={onClose}>
+    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={requestClose}>
       <div
         className="bg-white rounded-lg shadow-xl w-[640px] max-h-[85vh] overflow-auto flex flex-col"
         onClick={e => e.stopPropagation()}
@@ -100,13 +212,13 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
           />
           <div className="flex items-center gap-1">
             <button
-              onClick={() => { if (confirm('Delete this card?')) { onDelete(card.id); onClose(); } }}
+              onClick={handleDelete}
               className="p-1.5 text-rose-500 hover:text-rose-700 rounded hover:bg-rose-50"
               title="删除"
             >
               <Trash2 className="w-4 h-4" />
             </button>
-            <button onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-100">
+            <button onClick={requestClose} className="p-1.5 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-100">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -225,12 +337,97 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
 
           {/* Agent 区块 */}
           <section className="border-t border-slate-200 pt-3 mt-1">
-            <h4 className="text-xs font-semibold text-slate-700 mb-2">
-              Agent · <span className="font-mono text-slate-500">{board.agent_type}</span>
-            </h4>
+            <div className="flex items-center justify-between mb-2">
+              <h4 className="text-xs font-semibold text-slate-700">
+                Agent · <span className="font-mono text-slate-500">{board.agent_type}</span>
+              </h4>
+              <select
+                value={executor}
+                onChange={e => setExecutor(e.target.value)}
+                className="text-xs border border-slate-300 rounded px-1.5 py-0.5 bg-white"
+                title="选择本地 Agent CLI（扫描 PATH 检测可用性）"
+              >
+                {agents.map(a => (
+                  <option key={a.id} value={a.id} disabled={!a.available}>
+                    {a.available ? '●' : '○'} {a.name}{a.available ? '' : '（未安装）'}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* AI 拆解：待办清单 + 验收标准 */}
+            <div className="mb-3 flex items-center gap-2">
+              <button
+                onClick={handleDecompose}
+                disabled={decomposing}
+                className="text-xs px-2 py-1 rounded border border-teal-300 text-teal-700 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 flex items-center gap-1"
+                title="用模型把卡片拆解为待办清单 + 验收标准（可结合外部知识库）"
+              >
+                {decomposing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                AI 拆解
+              </button>
+              {(card.acceptance?.length ?? 0) > 0 && (
+                <span className="text-[11px] text-slate-500">已配置 {card.acceptance.length} 条验收标准</span>
+              )}
+            </div>
+            {decomposePlan && (
+              <div className="mb-3 text-[11px] text-slate-600 bg-teal-50 border border-teal-200 rounded p-2 whitespace-pre-wrap">
+                {decomposePlan}
+              </div>
+            )}
+            {(card.acceptance?.length ?? 0) > 0 && (
+              <div className="mb-3">
+                <div className="text-[11px] font-semibold text-slate-500 mb-1">验收标准</div>
+                <ul className="text-[11px] text-slate-600 space-y-0.5">
+                  {(card.acceptance || []).map((a, i) => {
+                    const verdict = card.acceptance_results?.find(r => r.criterion === a)
+                      ?? card.acceptance_results?.[i];
+                    return (
+                      <li key={i} className="flex items-start gap-1">
+                        {verdict ? (
+                          verdict.passed
+                            ? <CheckCircle2 className="w-3 h-3 text-emerald-500 mt-0.5 flex-shrink-0" />
+                            : <XCircle className="w-3 h-3 text-rose-500 mt-0.5 flex-shrink-0" />
+                        ) : (
+                          <span className="text-slate-300 mt-0.5 flex-shrink-0">○</span>
+                        )}
+                        <span>
+                          {a}
+                          {verdict && !verdict.passed && verdict.reason && (
+                            <span className="text-rose-500"> — {verdict.reason}</span>
+                          )}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+
+            {card.source && card.source !== 'local' && (
+              <div className="mb-3 text-[11px] text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-2 py-1">
+                导入自外部数据源{card.external_url ? <> · <a href={card.external_url} target="_blank" rel="noreferrer" className="underline">查看来源</a></> : null}
+              </div>
+            )}
+
+            {/* 项目目录：派发的 Agent 在此目录内工作 */}
+            <div className="mb-3">
+              <div className="text-[11px] font-semibold text-slate-500 mb-1">项目目录（派发时 Agent 的工作目录）</div>
+              <div className="flex gap-1">
+                <input
+                  value={workingDirDraft}
+                  onChange={e => setWorkingDirDraft(e.target.value)}
+                  onBlur={saveWorkingDir}
+                  onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); saveWorkingDir(); } }}
+                  placeholder="留空则使用 agent-projects 沙箱"
+                  className="flex-1 text-[11px] font-mono border border-slate-300 rounded px-2 py-1"
+                />
+              </div>
+            </div>
+
             {agentStatus === 'idle' && (
               <button
-                onClick={dispatch}
+                onClick={() => dispatch(executor, workingDirDraft || null)}
                 className="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded hover:bg-indigo-700 flex items-center gap-1.5"
               >
                 <Rocket className="w-3.5 h-3.5" /> 发送给 Agent
@@ -261,7 +458,7 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
                     <LogList logs={logs} />
                   )}
                 </details>
-                <button onClick={dispatch} className="text-indigo-600 hover:underline">再次执行</button>
+                <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">再次执行</button>
               </div>
             )}
             {agentStatus === 'failed' && (
@@ -282,15 +479,24 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
                     <LogList logs={logs} tone="error" />
                   )}
                 </details>
-                <button onClick={dispatch} className="text-indigo-600 hover:underline">重试</button>
+                <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">重试</button>
               </div>
             )}
           </section>
         </div>
 
-        <footer className="px-4 py-3 border-t border-slate-200 flex justify-end gap-2">
-          <button onClick={onClose} className="px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-100 rounded">取消</button>
-          <button onClick={handleSave} className="px-3 py-1.5 text-sm bg-indigo-600 text-white rounded hover:bg-indigo-700">保存</button>
+        <footer className="px-4 py-3 border-t border-slate-200 flex justify-end gap-2 items-center">
+          {isDirty && !saving && (
+            <span className="mr-auto text-[11px] text-amber-600">有未保存的修改</span>
+          )}
+          <button onClick={requestClose} disabled={saving} className="px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-100 rounded disabled:opacity-50">取消</button>
+          <button
+            onClick={handleSave}
+            disabled={saving}
+            className="px-3 py-1.5 text-sm bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:bg-indigo-400 flex items-center gap-1.5"
+          >
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />} 保存
+          </button>
         </footer>
       </div>
     </div>

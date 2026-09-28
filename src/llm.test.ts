@@ -1,9 +1,14 @@
-import { describe, it, expect, vi } from 'vitest';
-import { estimateCostUsd, extractUsageTokens, extractJsonFromLlm } from './llm';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { estimateCostUsd, extractUsageTokens, extractJsonFromLlm, handleLlmFailure, getFallbackProvider, __resetLlmFailureStateForTests } from './llm';
+import { getSetting, setSetting } from './db/sqlite';
 
 vi.mock('./db/sqlite', () => ({
   getSetting: vi.fn(() => ''),
+  setSetting: vi.fn(),
 }));
+
+const mockGetSetting = vi.mocked(getSetting);
+const mockSetSetting = vi.mocked(setSetting);
 
 describe('extractUsageTokens', () => {
   it('reads Gemini usageMetadata', () => {
@@ -66,5 +71,57 @@ describe('extractJsonFromLlm', () => {
     expect(extractJsonFromLlm(null, { a: 1 })).toEqual({ a: 1 });
     expect(extractJsonFromLlm(undefined, { a: 1 })).toEqual({ a: 1 });
     expect(extractJsonFromLlm('', { a: 1 })).toEqual({ a: 1 });
+  });
+});
+
+describe('provider failover (handleLlmFailure / getFallbackProvider)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    __resetLlmFailureStateForTests();
+    mockGetSetting.mockImplementation(() => '');
+    // No provider keys in the test environment.
+    for (const k of ['GEMINI_API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'OPENROUTER_API_KEY', 'DASHSCOPE_API_KEY']) {
+      delete process.env[k];
+    }
+  });
+
+  it('does not switch before the failure threshold', () => {
+    expect(handleLlmFailure('openai-api')).toBeNull();
+    expect(handleLlmFailure('openai-api')).toBeNull();
+    expect(mockSetSetting).not.toHaveBeenCalled();
+  });
+
+  it('switches to a configured fallback at the threshold', () => {
+    mockGetSetting.mockImplementation((key: string) => {
+      if (key === 'selectedProvider') return 'openai-api';
+      if (key === 'deepseek_api_key') return 'sk-test';
+      return '';
+    });
+    handleLlmFailure('openai-api');
+    handleLlmFailure('openai-api');
+    const switched = handleLlmFailure('openai-api');
+    expect(switched).toBe('deepseek-api');
+    expect(mockSetSetting).toHaveBeenCalledWith('selectedProvider', 'deepseek-api');
+  });
+
+  it('getFallbackProvider skips unconfigured providers', () => {
+    mockGetSetting.mockImplementation((key: string) => {
+      if (key === 'selectedProvider') return 'openai-api';
+      if (key === 'dashscope_api_key') return 'sk-dash';
+      return '';
+    });
+    // openai/deepseek/openrouter have no key configured — dashscope is first.
+    expect(getFallbackProvider()).toBe('dashscope-api');
+  });
+
+  it('never returns the currently failing provider', () => {
+    mockGetSetting.mockImplementation((key: string) => {
+      if (key === 'selectedProvider') return 'google-gemini';
+      if (key === 'deepseek_api_key') return 'sk-test';
+      return '';
+    });
+    const fallback = getFallbackProvider();
+    expect(fallback).not.toBe('google-gemini');
+    expect(fallback).toBe('deepseek-api');
   });
 });

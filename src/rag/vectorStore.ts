@@ -3,10 +3,23 @@
  * Handles embedding storage and KNN (k-nearest-neighbor) retrieval.
  */
 import Database from 'better-sqlite3';
+import { createRequire } from 'module';
+import path from 'path';
 import { db, getSetting } from '../db/sqlite';
 import { DocChunk, ChunkMetadata } from '../types';
 import { cosineSimilarity } from './utils';
 import { getEmbeddingConfig } from './embedding';
+
+// sqlite-vec ships a native extension — load it through a CJS require so both
+// the ESM dev path (tsx/vitest) and the bundled CJS server can resolve it.
+// esbuild's CJS output replaces `import.meta` with an empty object, so fall
+// back to resolving from the working directory in that case.
+let requireCjs: NodeRequire;
+try {
+  requireCjs = createRequire(import.meta.url);
+} catch {
+  requireCjs = createRequire(path.join(process.cwd(), '/'));
+}
 
 export interface VectorSearchResult {
   chunkId: string;
@@ -66,35 +79,42 @@ export function getVectorDimension(): number {
 
 /**
  * Initialize the vector store tables.
- * Note: sqlite-vec extension is loaded at runtime.
+ * Attempts to load the sqlite-vec extension; falls back to a JSON column
+ * table when the extension is unavailable. Safe to call multiple times.
  */
 export function initVectorStore() {
   if (!db) {
     throw new Error('Database not initialized');
   }
 
+  // Try to load the sqlite-vec extension so the vec0 virtual table can be
+  // created below. Failure is non-fatal — the JSON fallback covers it.
+  try {
+    const sqliteVec = requireCjs('sqlite-vec');
+    if (typeof sqliteVec.load === 'function') {
+      sqliteVec.load(db);
+    }
+  } catch (err: any) {
+    console.warn('[vectorStore] sqlite-vec extension not available, using JSON fallback:', err.message);
+  }
+
   const dim = getVectorDimension();
 
-  // Create the vec0 virtual table for embeddings
+  // Create the vec0 virtual table for embeddings.
+  // NOTE: no `distance_metric` table option — sqlite-vec 0.1.9 rejects it as
+  // unknown, which used to push every database onto the JSON fallback. vec0's
+  // default metric (L2) is used; searchSimilar maps distance → bounded score.
   try {
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
         embedding float[${dim}],
         chunk_id text,
-        doc_id text,
-        distance_metric=cosine
+        doc_id text
       )
     `);
   } catch (err: any) {
     // If sqlite-vec is not loaded, create a fallback table
     console.warn('[vectorStore] sqlite-vec not available, using fallback storage:', err.message);
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS vec_embeddings (
-        chunk_id TEXT PRIMARY KEY,
-        doc_id TEXT NOT NULL,
-        embedding TEXT NOT NULL  -- JSON array
-      )
-    `);
   }
 
   // Ensure doc_chunks table exists
@@ -109,9 +129,36 @@ export function initVectorStore() {
     )
   `);
 
+  // JSON fallback table — created unconditionally so writes/reads never hit a
+  // missing table even if the vec0 virtual table creation above failed.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS vec_embeddings (
+      chunk_id TEXT PRIMARY KEY,
+      doc_id TEXT NOT NULL,
+      embedding TEXT NOT NULL  -- JSON array
+    )
+  `);
+
   // Index for faster lookups
   db.exec(`CREATE INDEX IF NOT EXISTS idx_doc_chunks_docId ON doc_chunks(docId)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_doc_chunks_index ON doc_chunks(docId, chunkIndex)`);
+}
+
+let vectorTablesReady = false;
+
+/**
+ * Lazily ensure the vector tables exist before any read/write. This is the
+ * safety net for entry points that never call initVectorStore() explicitly
+ * (tests, alternate boot paths). No-op after the first successful run.
+ */
+function ensureVectorTables(): void {
+  if (vectorTablesReady || !db) return;
+  try {
+    initVectorStore();
+    vectorTablesReady = true;
+  } catch (err: any) {
+    console.warn('[vectorStore] ensureVectorTables failed:', err.message);
+  }
 }
 
 /**
@@ -119,6 +166,7 @@ export function initVectorStore() {
  */
 export function storeChunk(chunk: DocChunk, embedding: number[]): void {
   if (!db) throw new Error('Database not initialized');
+  ensureVectorTables();
 
   const metadata = typeof chunk.metadata === 'string' ? chunk.metadata : JSON.stringify(chunk.metadata);
 
@@ -175,11 +223,14 @@ export function storeChunksBatch(chunks: DocChunk[], embeddings: number[][]): vo
  */
 export function searchSimilar(queryEmbedding: number[], topK = 5, filters?: { category?: string; tags?: string[] }): VectorSearchResult[] {
   if (!db) throw new Error('Database not initialized');
+  ensureVectorTables();
 
   try {
     const vecTable = getVecTableName();
     if (vecTable === 'vec_chunks') {
-      // sqlite-vec KNN search
+      // sqlite-vec KNN search — vec0's default metric is L2; map distance to
+      // a bounded, monotonic similarity (1 / (1 + d)) so scores stay in (0, 1]
+      // and remain comparable with the cosine-based fallback below.
       const serialized = serializeVector(queryEmbedding);
       const results = db.prepare(`
         SELECT chunk_id, doc_id, distance
@@ -192,7 +243,7 @@ export function searchSimilar(queryEmbedding: number[], topK = 5, filters?: { ca
       return results.map(r => ({
         chunkId: r.chunk_id,
         docId: r.doc_id,
-        score: 1 - r.distance,  // Convert distance to similarity
+        score: 1 / (1 + r.distance),
         distance: r.distance,
       }));
     } else {
@@ -254,21 +305,16 @@ function searchFallback(queryEmbedding: number[], topK: number, filters?: { cate
  */
 export function deleteChunksForDoc(docId: string): void {
   if (!db) throw new Error('Database not initialized');
+  ensureVectorTables();
 
   // Delete from doc_chunks
   db.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(docId);
 
-  // Delete embeddings
-  try {
-    const vecTable = getVecTableName();
-    if (vecTable === 'vec_chunks') {
-      db.prepare('DELETE FROM vec_chunks WHERE doc_id = ?').run(docId);
-    } else {
-      db.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(docId);
-    }
-  } catch {
-    db.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(docId);
-  }
+  // Delete embeddings from BOTH stores: a chunk whose vec0 insert failed
+  // (e.g. dimension mismatch) lives in the JSON fallback, so cleaning only
+  // the "active" table would leave searchable orphan vectors behind.
+  try { db.prepare('DELETE FROM vec_chunks WHERE doc_id = ?').run(docId); } catch { /* extension not loaded */ }
+  try { db.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(docId); } catch { /* table absent */ }
 }
 
 /**

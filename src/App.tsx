@@ -231,7 +231,7 @@ export default function App() {
           <div className="flex items-center gap-2 text-xs font-mono">
             <div className="flex items-center gap-1.5 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-soft-pulse"></span>
-              <span className="text-slate-700 font-semibold">3000</span>
+              <span className="text-slate-700 font-semibold">{window.location.port || '80'}</span>
             </div>
 
             <div className="flex items-center gap-1.5 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg">
@@ -330,7 +330,7 @@ export default function App() {
       <footer className="bg-white/60 backdrop-blur border-t border-slate-200 py-2 text-[10px] text-slate-400 font-mono">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 flex justify-between items-center">
           <span className="text-emerald-500 font-semibold">[就绪]</span>
-          <span>MCP 服务端: localhost:3000/api/mcp &bull; SQLITE 运行中</span>
+          <span>MCP 服务端: {window.location.host}/api/mcp &bull; SQLITE 运行中</span>
         </div>
       </footer>
     </div>

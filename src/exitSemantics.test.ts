@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 // ─── Shared mock state ──────────────────────────────────────────────────────
 const state = vi.hoisted(() => ({
@@ -14,7 +14,9 @@ vi.mock('./db/sqlite', () => ({
   updateRun: (patch: any) => { state.updateRunCalls.push(patch); if (state.run) Object.assign(state.run, patch); },
   createLog: (log: any) => state.logs.push(log),
   updateLogApproval: vi.fn(),
-  getSetting: (_: string, fallback: any) => fallback,
+  // Return a truthy marker for the reqConfirmed_ flag so the step skips
+  // requirements analysis and goes straight to the decision round.
+  getSetting: (key: string, fallback: any) => key.startsWith('reqConfirmed_') ? 'confirmed' : fallback,
   setSetting: vi.fn(),
   getSubTasks: () => [],
   getProjectMemory: vi.fn(), upsertProjectMemory: vi.fn(),
@@ -32,6 +34,7 @@ vi.mock('./llm', () => ({
   callUnifiedLlm: vi.fn(async () => JSON.stringify({ thought: 'continue', speakToUser: 'ok', isTaskFinished: false })),
   selectModelForTask: () => 'mock', getGenAi: vi.fn(), safeJsonParse: JSON.parse,
   extractJsonFromLlm: JSON.parse, getFallbackProvider: () => 'mock',
+  handleLlmFailure: vi.fn(() => null),
   llmFailureCount: new Map(), MAX_LLM_FAILURES_BEFORE_FALLBACK: 3,
 }));
 vi.mock('./agent/metrics', () => ({
@@ -49,7 +52,7 @@ vi.mock('./safetyRules', () => ({
   reviewLlmSafetyResponse: vi.fn(() => ({ isSafe: true, requiresApproval: false, reason: 'mock' })),
 }));
 
-import { checkAndConcludeLimits } from './agentRunner';
+import { runTaskAgentStep } from './agentRunner';
 import type { AgentRun } from './types';
 
 const baseRun: AgentRun = {
@@ -59,40 +62,57 @@ const baseRun: AgentRun = {
   createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
 };
 
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
 afterEach(() => {
   state.run = null; state.logs = []; state.updateRunCalls = [];
   vi.clearAllTimers(); vi.useRealTimers();
 });
 
-// ─── 1. Max-chats exit is a failure, not a success ──────────────────────────
-it('settles failed when the max-chats limit is reached without goal confirmation', () => {
+// ─── 1. Limit exits are failures, not successes ──────────────────────────────
+it('settles failed when the max-chats limit is reached without goal confirmation', async () => {
   state.run = { ...baseRun, currentChats: 10 };
-  expect(checkAndConcludeLimits('exit-test', state.run)).toBe(true);
+  await runTaskAgentStep('exit-test');
   expect(state.run.status).toBe('failed');
 });
 
-it('settles failed when the token cap is exhausted', () => {
+it('settles failed when the token cap is exhausted', async () => {
   state.run = { ...baseRun, currentTokens: 20000 };
-  expect(checkAndConcludeLimits('exit-test', state.run)).toBe(true);
+  await runTaskAgentStep('exit-test');
   expect(state.run.status).toBe('failed');
 });
 
-it('keeps a run within limits going', () => {
+it('settles failed when the time limit is exceeded', async () => {
+  state.run = { ...baseRun, createdAt: new Date(Date.now() - 1000 * 600).toISOString(), maxTime: 120 };
+  await runTaskAgentStep('exit-test');
+  expect(state.run.status).toBe('failed');
+});
+
+it('keeps a run within limits going', async () => {
   state.run = { ...baseRun };
-  expect(checkAndConcludeLimits('exit-test', state.run)).toBe(false);
+  const step = runTaskAgentStep('exit-test');
+  // Flush microtasks so the decision round (mocked LLM) resolves; the 2500ms
+  // re-entry timer stays pending under fake timers.
+  await vi.advanceTimersByTimeAsync(0);
+  await step;
   expect(state.run.status).toBe('running');
+  // The step scheduled its next iteration instead of settling.
+  expect(state.updateRunCalls.some(u => u.status && u.status !== 'running')).toBe(false);
 });
 
 // ─── 2. concludeRun terminal-state guard ────────────────────────────────────
-it('a later limit check cannot overwrite an already-settled terminal status', () => {
+it('a later limit check cannot overwrite an already-settled terminal status', async () => {
   state.run = { ...baseRun, currentTokens: 20000 };
   // First settlement: token exhaustion → failed
-  expect(checkAndConcludeLimits('exit-test', state.run)).toBe(true);
+  await runTaskAgentStep('exit-test');
   expect(state.run.status).toBe('failed');
 
   state.updateRunCalls.length = 0;
   // Second settlement attempt (as if a completed raced in afterwards)
-  expect(checkAndConcludeLimits('exit-test', { ...baseRun, currentChats: 10 })).toBe(true);
+  state.run = { ...baseRun, currentChats: 10, status: 'failed' };
+  await runTaskAgentStep('exit-test');
   // The terminal guard swallowed it — status is untouched and no update re-wrote it
   expect(state.updateRunCalls).toHaveLength(0);
   expect(state.run.status).toBe('failed');

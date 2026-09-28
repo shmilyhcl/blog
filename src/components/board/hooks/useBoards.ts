@@ -6,8 +6,8 @@ interface UseBoardsReturn {
   activeBoard: Board | null;
   activeBoardId: string | null;
   setActiveBoardId: (id: string | null) => void;
-  createBoard: (input: { title: string; agent_type: BoardAgentType; description?: string }) => Promise<Board>;
-  updateBoard: (id: string, patch: { title?: string; description?: string; agent_type?: BoardAgentType }) => Promise<Board>;
+  createBoard: (input: { title: string; agent_type: BoardAgentType; description?: string; working_dir?: string }) => Promise<Board>;
+  updateBoard: (id: string, patch: { title?: string; description?: string; agent_type?: BoardAgentType; working_dir?: string | null }) => Promise<Board>;
   deleteBoard: (id: string) => Promise<void>;
   reorderBoards: (ids: string[]) => Promise<void>;
   refresh: () => Promise<void>;

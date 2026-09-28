@@ -1,0 +1,246 @@
+/**
+ * Card pipeline orchestration — the glue between external tasks, LLM
+ * decomposition, agent dispatch and acceptance:
+ *
+ *   import (taskSources) → card
+ *     → decomposeCard: LLM splits the card into a todo checklist + acceptance
+ *       criteria (enriched with project memory and the external knowledge base)
+ *     → dispatch (board.ts) → agent run
+ *     → runAcceptanceGate: when the run finishes, judge the result against the
+ *       acceptance criteria, settle the card and push the update back to the
+ *       external source.
+ */
+import { Type } from '@google/genai';
+import {
+  getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
+  createChecklistItem, getLogs, getRun, listProjects,
+} from '../db/sqlite';
+import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
+import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
+import { pushCardUpdateToSource } from './taskSources';
+
+export interface DecomposeResult {
+  todos: string[];
+  acceptance: string[];
+  plan: string;
+}
+
+/** Build project-memory context for a card (best-effort, may be empty). */
+function buildMemoryContext(): string {
+  try {
+    const projects = listProjects().slice(0, 5);
+    if (projects.length === 0) return '';
+    const lines = projects.map(p =>
+      `- ${p.projectName || p.workingDir.split('/').pop()}（${p.techStack || '技术栈未知'}）${p.progress ? `，最近进度：${String(p.progress).slice(0, 100)}` : ''}`
+    );
+    return `\n\n【本地项目背景 — 拆解时可参考既有项目情况】\n${lines.join('\n')}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Split a card into a todo checklist + acceptance criteria via the review
+ * model. Writes checklist items and the acceptance list onto the card and
+ * moves it to 'todo'. Enrichment sources (project memory, external KB) are
+ * best-effort — decomposition works without them.
+ */
+export async function decomposeCard(boardId: string, cardId: string): Promise<DecomposeResult> {
+  const card = getCard(cardId);
+  if (!card || card.board_id !== boardId) throw new Error('卡片不存在');
+
+  // Optional external-knowledge enrichment.
+  let knowledgeBlock = '';
+  try {
+    const kb = await queryExternalKnowledge(`${card.title}\n${card.description || ''}`.trim(), 3);
+    knowledgeBlock = formatKnowledgeBlock(kb, 1500);
+  } catch { /* knowledge is optional */ }
+
+  const prompt = `请把以下开发任务卡片拆解为可执行的待办清单和验收标准。
+
+卡片标题：${card.title}
+卡片描述：${card.description || '（无）'}
+${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${buildMemoryContext()}
+
+要求：
+1. todos：3-8 个有序的实现步骤，每条一句话，可独立勾选完成
+2. acceptance：3-6 条可客观核验的验收标准（能明确回答"做没做到"）
+3. plan：一句话概括实现思路
+
+只输出 JSON：{"todos": ["..."], "acceptance": ["..."], "plan": "..."}`;
+
+  const raw = await callUnifiedLlm({
+    systemInstruction: '你是资深技术负责人，负责把任务卡片拆解为可执行、可验收的粒度。',
+    prompt,
+    model: selectModelForTask('review'),
+    schema: {
+      type: Type.OBJECT,
+      properties: {
+        todos: { type: Type.ARRAY, items: { type: Type.STRING } },
+        acceptance: { type: Type.ARRAY, items: { type: Type.STRING } },
+        plan: { type: Type.STRING },
+      },
+      required: ['todos', 'acceptance', 'plan'],
+    },
+  });
+
+  const parsed = extractJsonFromLlm(raw, {}, 'decomposeCard');
+  const todos = Array.isArray(parsed.todos) ? parsed.todos.map(String).filter(Boolean).slice(0, 8) : [];
+  const acceptance = Array.isArray(parsed.acceptance) ? parsed.acceptance.map(String).filter(Boolean).slice(0, 6) : [];
+  const plan = typeof parsed.plan === 'string' ? parsed.plan : '';
+
+  if (todos.length === 0 && acceptance.length === 0) {
+    throw new Error('拆解结果为空（模型未返回有效的 todos/acceptance）');
+  }
+
+  // Re-decompose replaces the previous checklist wholesale.
+  for (const item of listChecklistItems(cardId)) {
+    deleteChecklistItem(item.id);
+  }
+  for (let i = 0; i < todos.length; i++) {
+    createChecklistItem({ card_id: cardId, title: todos[i], done: 0, sort_index: i });
+  }
+
+  updateCard(cardId, {
+    acceptance,
+    status: card.status === 'backlog' ? 'todo' : card.status,
+    description: plan && !card.description ? `**实现思路**：${plan}\n\n${card.description || ''}` : card.description,
+  });
+
+  return { todos, acceptance, plan };
+}
+
+export interface AcceptanceCriterionResult {
+  criterion: string;
+  passed: boolean;
+  reason?: string;
+}
+
+export interface AcceptanceResult {
+  passed: boolean;
+  failedCriteria: string[];
+  /** Per-criterion verdicts — persisted on the card for board visibility. */
+  results: AcceptanceCriterionResult[];
+  summary: string;
+}
+
+/**
+ * Judge a finished run against the card's acceptance criteria via the review
+ * model. Cards without criteria pass automatically (summary-only flow).
+ */
+export async function judgeAcceptance(cardId: string, runId: string): Promise<AcceptanceResult> {
+  const card = getCard(cardId);
+  const run = getRun(runId);
+  const acceptance: string[] = Array.isArray(card?.acceptance) ? card.acceptance : [];
+
+  if (!card || !run || acceptance.length === 0) {
+    // No criteria — carry the run's own final output as the summary.
+    const logs = run ? getLogs(runId) : [];
+    const finalResult = [...logs].reverse().find(l => l.sender === 'result');
+    return {
+      passed: true,
+      failedCriteria: [],
+      results: [],
+      summary: (finalResult?.message || '执行完成（未配置验收标准）').slice(0, 200),
+    };
+  }
+
+  const logs = getLogs(runId);
+  const finalResult = [...logs].reverse().find(l => l.sender === 'result' || l.sender === 'claude_text');
+  const evidence = (finalResult?.message || '').slice(0, 3000) || run.targetGoal.slice(0, 500);
+
+  const raw = await callUnifiedLlm({
+    systemInstruction: '你是严格的验收员。逐条核对验收标准，只有全部满足才允许通过。宁可打回也不放过未达成的条目。',
+    prompt: `任务：${card.title}\n\n验收标准：\n${acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\n执行产出（Agent 结果摘要）：\n${evidence}\n\n逐条判断每条验收标准是否达成，只输出 JSON：{"results": [{"criterion": "...", "passed": true/false, "reason": "..."}], "summary": "一句话总结"}`,
+    model: selectModelForTask('review'),
+    schema: {
+      type: Type.OBJECT,
+      properties: {
+        results: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              criterion: { type: Type.STRING },
+              passed: { type: Type.BOOLEAN },
+              reason: { type: Type.STRING },
+            },
+            required: ['criterion', 'passed'],
+          },
+        },
+        summary: { type: Type.STRING },
+      },
+      required: ['results', 'summary'],
+    },
+  });
+
+  const parsed = extractJsonFromLlm(raw, {}, 'judgeAcceptance');
+  const results: AcceptanceCriterionResult[] = (Array.isArray(parsed.results) ? parsed.results : [])
+    .map((r: any) => ({
+      criterion: String(r?.criterion || ''),
+      passed: r?.passed === true,
+      ...(r?.reason ? { reason: String(r.reason).slice(0, 200) } : {}),
+    }))
+    .filter((r: AcceptanceCriterionResult) => r.criterion);
+  const failedCriteria = results
+    .filter(r => !r.passed)
+    .map(r => `${r.criterion}${r.reason ? `（${r.reason.slice(0, 80)}）` : ''}`);
+  const summary = typeof parsed.summary === 'string' ? parsed.summary : '';
+
+  // Judge failure to produce usable output → fail closed with a clear message
+  // so a human reviews the card.
+  if (results.length === 0) {
+    return { passed: false, failedCriteria: ['验收员未返回有效判定，请人工复核'], results: [], summary };
+  }
+  return { passed: failedCriteria.length === 0, failedCriteria, results, summary };
+}
+
+/**
+ * Settle a dispatched card after its agent run reached a terminal state:
+ * acceptance gate (when criteria exist) → card status → push back to the
+ * external task source. Best-effort end to end; never throws.
+ */
+export async function settleDispatchedCard(cardId: string, runId: string): Promise<void> {
+  try {
+    const card = getCard(cardId);
+    const run = getRun(runId);
+    if (!card || !run) return;
+
+    if (run.status !== 'completed') {
+      updateCardAgent(cardId, {
+        agent_status: 'failed',
+        agent_summary: `Agent 运行未成功（${run.status}）`,
+      });
+      updateCard(cardId, { status: 'review' });
+      await pushCardUpdateToSource({ ...card, status: 'review', agent_summary: `运行失败（${run.status}）` });
+      return;
+    }
+
+    const verdict = await judgeAcceptance(cardId, runId);
+    // Persist per-criterion verdicts so the board can show "3/5 达标" and the
+    // next dispatch can inject the unmet criteria.
+    updateCard(cardId, { acceptance_results: verdict.results });
+    if (verdict.passed) {
+      updateCardAgent(cardId, {
+        agent_status: 'completed',
+        agent_summary: verdict.summary || '验收通过',
+      });
+      updateCard(cardId, { status: 'done' });
+      await pushCardUpdateToSource({ ...card, status: 'done', agent_summary: verdict.summary });
+    } else {
+      const passCount = verdict.results.filter(r => r.passed).length;
+      updateCardAgent(cardId, {
+        agent_status: 'completed',
+        agent_summary: `⚠️ 验收 ${passCount}/${verdict.results.length} 条达标：${verdict.failedCriteria.join('；').slice(0, 300)}`,
+      });
+      updateCard(cardId, { status: 'review' });
+      await pushCardUpdateToSource({ ...card, status: 'review', agent_summary: `验收未通过：${verdict.failedCriteria.join('；')}` });
+    }
+  } catch (e: any) {
+    // Never let acceptance plumbing break the watcher.
+    try {
+      updateCardAgent(cardId, { agent_status: 'completed', agent_summary: `验收流程异常: ${String(e?.message || e).slice(0, 150)}` });
+      updateCard(cardId, { status: 'review' });
+    } catch { /* ignore */ }
+  }
+}

@@ -1,0 +1,183 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import path from 'path';
+import fs from 'fs';
+import os from 'os';
+
+// ─── Shared mock state ──────────────────────────────────────────────────────
+const execState = vi.hoisted(() => ({
+  lastCommand: '',
+  respond: { code: 0, stdout: '[]', stderr: '' },
+}));
+
+vi.mock('child_process', () => ({
+  exec: (_cmd: string, _opts: any, cb: Function) => {
+    execState.lastCommand = _cmd;
+    setTimeout(() => cb(
+      execState.respond.code === 0 ? null : Object.assign(new Error('cmd failed'), { code: execState.respond.code }),
+      execState.respond.stdout,
+      execState.respond.stderr,
+    ), 0);
+    return { pid: 12345, kill: () => {} };
+  },
+  execSync: vi.fn(),
+}));
+
+let taskSources: typeof import('./taskSources');
+let sqlite: any;
+let tmpDir: string;
+
+beforeAll(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-'));
+  process.env.DB_PATH = path.join(tmpDir, 'test.db');
+  vi.resetModules();
+  sqlite = await import('../db/sqlite');
+  sqlite.initDb();
+  taskSources = await import('./taskSources');
+});
+
+afterAll(() => {
+  try { sqlite?.db?.close?.(); } catch {}
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  delete process.env.DB_PATH;
+  vi.resetModules();
+});
+
+beforeEach(() => {
+  sqlite.db.exec('DELETE FROM cards; DELETE FROM boards; DELETE FROM task_sources; DELETE FROM projects; DELETE FROM runs;');
+  execState.respond = { code: 0, stdout: '[]', stderr: '' };
+  execState.lastCommand = '';
+});
+
+function seedBoard(): string {
+  return sqlite.createBoard({ title: 'B', agent_type: 'claude-developer' });
+}
+
+describe('CLI task-source connector', () => {
+  it('imports tasks from fetchCommand JSON output and dedupes on re-sync', async () => {
+    const boardId = seedBoard();
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([
+        { ref: 'T-1', title: '修复登录超时', description: 'token 过期', url: 'https://tasks/T-1' },
+        { ref: 'T-2', title: '优化首页加载' },
+      ]),
+      stderr: '',
+    };
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'feishu', type: 'cli',
+      config: { fetchCommand: 'feishu-cli task list --json' },
+    });
+
+    const first = await taskSources.syncTaskSource(sourceId);
+    expect(first.imported).toBe(2);
+    expect(first.skipped).toBe(0);
+
+    const cards = sqlite.listCards(boardId);
+    expect(cards).toHaveLength(2);
+    expect(cards[0].external_ref).toContain(':T-');
+    expect(cards.map((c: any) => c.title)).toContain('修复登录超时');
+
+    // Second sync: everything deduped by external_ref.
+    const second = await taskSources.syncTaskSource(sourceId);
+    expect(second.imported).toBe(0);
+    expect(second.updated).toBe(0);
+    expect(second.skipped).toBe(2);
+  });
+
+  it('propagates title/description changes onto already-imported cards', async () => {
+    const boardId = seedBoard();
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([{ ref: 'T-1', title: '修复登录超时', description: 'token 过期问题' }]),
+      stderr: '',
+    };
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'feishu', type: 'cli',
+      config: { fetchCommand: 'feishu-cli task list --json' },
+    });
+    await taskSources.syncTaskSource(sourceId);
+
+    // Source-side change: new title + description for the same ref.
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([{ ref: 'T-1', title: '修复登录超时（改）', description: 'token 刷新逻辑重写' }]),
+      stderr: '',
+    };
+    const second = await taskSources.syncTaskSource(sourceId);
+    expect(second.imported).toBe(0);
+    expect(second.updated).toBe(1);
+
+    const cards = sqlite.listCards(boardId);
+    expect(cards).toHaveLength(1);
+    expect(cards[0].title).toBe('修复登录超时（改）');
+    expect(cards[0].description).toBe('token 刷新逻辑重写');
+  });
+
+  it('pushes completion updates through the update command template', async () => {
+    const boardId = seedBoard();
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'feishu', type: 'cli',
+      config: {
+        fetchCommand: 'echo []',
+        updateCommandTemplate: 'feishu-cli task update {ref} --status {status} --note "{summary}"',
+      },
+    });
+    const source = sqlite.getTaskSource(sourceId);
+    const ok = await taskSources.pushCardUpdateToSource({
+      source: sourceId, external_ref: `${sourceId}:T-9`,
+      status: 'done', agent_summary: '全部验收通过',
+    });
+    expect(ok).toBe(true);
+    expect(execState.lastCommand).toContain(`update ${sourceId}:T-9`);
+    expect(execState.lastCommand).toContain('--status completed');
+  });
+
+  it('records sync errors from a failing fetchCommand', async () => {
+    const boardId = seedBoard();
+    execState.respond = { code: 1, stdout: '', stderr: 'auth expired' };
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'feishu', type: 'cli',
+      config: { fetchCommand: 'feishu-cli task list' },
+    });
+    const result = await taskSources.syncTaskSource(sourceId);
+    expect(result.imported).toBe(0);
+    expect(result.error).toContain('auth expired');
+    const source = sqlite.getTaskSource(sourceId);
+    expect(source.last_sync_status).toContain('error');
+  });
+});
+
+describe('local task-source connector (project memory → tasks)', () => {
+  it('seeds one candidate card per remembered project', async () => {
+    const boardId = seedBoard();
+    sqlite.upsertProjectMemory('/tmp/proj-a', { projectName: 'Alpha', techStack: 'React', progress: '完成了登录' });
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'local-memory', type: 'local', config: {},
+    });
+
+    const result = await taskSources.syncTaskSource(sourceId);
+    expect(result.imported).toBe(1);
+
+    const cards = sqlite.listCards(boardId);
+    expect(cards[0].title).toContain('Alpha');
+    expect(cards[0].description).toContain('React');
+    expect(cards[0].description).toContain('完成了登录');
+  });
+});
+
+describe('poll scheduling', () => {
+  it('only returns active auto-import sources whose interval elapsed', () => {
+    const boardId = seedBoard();
+    const dueId = sqlite.createTaskSource({
+      board_id: boardId, name: 'due', type: 'local', config: {}, auto_import: true, poll_interval_sec: 300,
+    });
+    sqlite.createTaskSource({ board_id: boardId, name: 'manual', type: 'local', config: {} });
+    const notYetId = sqlite.createTaskSource({
+      board_id: boardId, name: 'recent', type: 'local', config: {}, auto_import: true, poll_interval_sec: 3000,
+    });
+    sqlite.markTaskSourceSynced(notYetId, 'ok');
+
+    const due = taskSources.getDueSources();
+    expect(due.map((s: any) => s.id)).toEqual([dueId]);
+  });
+});

@@ -90,11 +90,12 @@ export function initDb() {
       description TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'pending',
       dependsOn TEXT,
+      files TEXT,
       output TEXT,
       orderIndex INTEGER NOT NULL DEFAULT 0,
       createdAt TEXT NOT NULL,
       updatedAt TEXT NOT NULL,
-      FOREIGN KEY (runId) REFERENCES runs(id)
+      FOREIGN KEY (runId) REFERENCES runs(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS story_runs (
@@ -196,6 +197,7 @@ export function initDb() {
       title TEXT NOT NULL,
       description TEXT,
       agent_type TEXT NOT NULL,
+      working_dir TEXT,
       layout_mode TEXT DEFAULT 'free',
       sort_index INTEGER DEFAULT 0,
       created_at TEXT NOT NULL,
@@ -218,9 +220,32 @@ export function initDb() {
       agent_run_id TEXT,
       agent_status TEXT DEFAULT 'idle',
       agent_summary TEXT,
+      source TEXT DEFAULT 'local',
+      external_ref TEXT,
+      external_url TEXT,
+      acceptance TEXT,
+      acceptance_results TEXT,
       order_index INTEGER DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
+      FOREIGN KEY (board_id) REFERENCES boards(id) ON DELETE CASCADE
+    );
+
+    -- External task-source connectors (Feishu CLI, local memory, …).
+    -- config is connector-specific JSON; sync imports cards and pushes
+    -- completion updates back through the same connector.
+    CREATE TABLE IF NOT EXISTS task_sources (
+      id TEXT PRIMARY KEY,
+      board_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL,                -- 'cli' | 'local'
+      config TEXT DEFAULT '{}',          -- JSON: command templates etc.
+      auto_import INTEGER DEFAULT 0,     -- poll automatically
+      poll_interval_sec INTEGER DEFAULT 300,
+      last_sync_at TEXT,
+      last_sync_status TEXT,
+      active INTEGER DEFAULT 1,
+      created_at TEXT NOT NULL,
       FOREIGN KEY (board_id) REFERENCES boards(id) ON DELETE CASCADE
     );
 
@@ -339,6 +364,66 @@ export function initDb() {
     // Already exists or ignore
   }
 
+  try {
+    db.exec('ALTER TABLE sub_tasks ADD COLUMN files TEXT');
+  } catch (error) {
+    // Already exists or ignore
+  }
+  try {
+    db.exec("ALTER TABLE cards ADD COLUMN source TEXT DEFAULT 'local'");
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN external_ref TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN external_url TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN acceptance TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN executor TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE boards ADD COLUMN working_dir TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN acceptance_results TEXT');
+  } catch (error) { /* already exists */ }
+
+  // One-time rebuild: sub_tasks created before ON DELETE CASCADE existed made
+  // deleteRun fail with FOREIGN KEY constraint errors. SQLite cannot alter an
+  // FK, so rebuild the table when the old schema is detected.
+  try {
+    const subTasksSql = (db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='sub_tasks'"
+    ).get() as { sql: string } | undefined)?.sql || '';
+    if (subTasksSql && !/ON DELETE CASCADE/i.test(subTasksSql)) {
+      db.exec(`
+        CREATE TABLE sub_tasks_new (
+          id TEXT PRIMARY KEY,
+          runId TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          dependsOn TEXT,
+          files TEXT,
+          output TEXT,
+          orderIndex INTEGER NOT NULL DEFAULT 0,
+          createdAt TEXT NOT NULL,
+          updatedAt TEXT NOT NULL,
+          FOREIGN KEY (runId) REFERENCES runs(id) ON DELETE CASCADE
+        );
+        INSERT INTO sub_tasks_new (id, runId, title, description, status, dependsOn, output, orderIndex, createdAt, updatedAt)
+          SELECT id, runId, title, description, status, dependsOn, output, orderIndex, createdAt, updatedAt FROM sub_tasks;
+        DROP TABLE sub_tasks;
+        ALTER TABLE sub_tasks_new RENAME TO sub_tasks;
+      `);
+    }
+  } catch (error) {
+    console.warn('[sqlite] sub_tasks FK migration failed (continuing):', error);
+  }
+
   // Seed default data
   const schedulesCount = db.prepare('SELECT COUNT(*) as count FROM cron_schedules').get() as { count: number };
   if (schedulesCount.count === 0) {
@@ -399,11 +484,11 @@ export function getRun(id: string): AgentRun | undefined {
   return localDb.prepare('SELECT * FROM runs WHERE id = ?').get(id) as AgentRun | undefined;
 }
 
-export function createRun(run: AgentRun) {
+export function createRun(run: AgentRun & { executor?: string | null }) {
   const localDb = initDb();
   const stmt = localDb.prepare(`
-    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, allowedTools, disallowedTools)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, allowedTools, disallowedTools, executor)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     run.id,
@@ -425,7 +510,8 @@ export function createRun(run: AgentRun) {
     run.techTemplate ?? null,
     run.existingProject ? 1 : null,
     run.allowedTools ?? null,
-    run.disallowedTools ?? null
+    run.disallowedTools ?? null,
+    (run as any).executor ?? null
   );
 }
 
@@ -672,8 +758,8 @@ export function upsertProjectMemory(workingDir: string, patch: Partial<Omit<Proj
 export function addSubTask(task: SubTask) {
   const localDb = initDb();
   localDb.prepare(`
-    INSERT INTO sub_tasks (id, runId, title, description, status, dependsOn, output, orderIndex, createdAt, updatedAt)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO sub_tasks (id, runId, title, description, status, dependsOn, files, output, orderIndex, createdAt, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     task.id,
     task.runId,
@@ -681,6 +767,7 @@ export function addSubTask(task: SubTask) {
     task.description || '',
     task.status || 'pending',
     task.dependsOn || null,
+    task.files?.length ? JSON.stringify(task.files) : null,
     task.output || null,
     task.orderIndex || 0,
     task.createdAt || new Date().toISOString(),
@@ -690,9 +777,19 @@ export function addSubTask(task: SubTask) {
 
 export function getSubTasks(runId: string): SubTask[] {
   const localDb = initDb();
-  return localDb.prepare(`
+  const rows = localDb.prepare(`
     SELECT * FROM sub_tasks WHERE runId = ? ORDER BY orderIndex ASC
-  `).all(runId) as SubTask[];
+  `).all(runId) as Array<SubTask & { files: string | null }>;
+  // files is stored as a JSON array; absent column / corrupt JSON → undefined
+  return rows.map(({ files, ...rest }) => {
+    if (typeof files !== 'string' || !files) return rest;
+    try {
+      const parsed = JSON.parse(files);
+      return Array.isArray(parsed) ? { ...rest, files: parsed } : rest;
+    } catch {
+      return rest;
+    }
+  });
 }
 
 export function updateSubTask(id: string, updates: Partial<SubTask>) {
@@ -704,6 +801,7 @@ export function updateSubTask(id: string, updates: Partial<SubTask>) {
   if (updates.description !== undefined) { fields.push('description = ?'); values.push(updates.description); }
   if (updates.status !== undefined) { fields.push('status = ?'); values.push(updates.status); }
   if (updates.dependsOn !== undefined) { fields.push('dependsOn = ?'); values.push(updates.dependsOn); }
+  if (updates.files !== undefined) { fields.push('files = ?'); values.push(updates.files?.length ? JSON.stringify(updates.files) : null); }
   if (updates.output !== undefined) { fields.push('output = ?'); values.push(updates.output); }
   if (updates.orderIndex !== undefined) { fields.push('orderIndex = ?'); values.push(updates.orderIndex); }
 
@@ -739,17 +837,11 @@ export function getSubTaskProgress(runId: string): { total: number; completed: n
  * If any operation fails, all changes are rolled back.
  * Usage: dbTransaction(tx => { tx.run(...); tx.run(...); });
  */
-export function dbTransaction(fn: (tx: any) => void): void {
-  const localDb = initDb();
-  try {
-    localDb.transaction(fn)();
-  } catch (e: any) {
-    console.error(`[dbTransaction] Transaction failed: ${e?.message}`);
-    throw e;
-  }
-}
-
 // ─── Story / Novel Writing Agent CRUD ──────────────────────────────────────
+// NOTE: dbTransaction / updateStoryRun / updateStoryNode were removed —
+// zero callers, and the two update* helpers interpolated column names from a
+// patch object (SQL injection waiting to happen). Reintroduce with a column
+// whitelist if ever needed.
 
 export function createStoryRun(run: { id: string; title: string; theme: string; status: string; createdAt: string; updatedAt: string }) {
   const localDb = initDb();
@@ -766,13 +858,6 @@ export function getStoryRuns(): any[] {
 export function getStoryRun(id: string): any | undefined {
   const localDb = initDb();
   return localDb.prepare('SELECT * FROM story_runs WHERE id = ?').get(id) as any | undefined;
-}
-
-export function updateStoryRun(id: string, patch: Partial<{ title: string; theme: string; status: string }>) {
-  const localDb = initDb();
-  const updates = Object.entries(patch).map(([k, v]) => `${k} = ?`).join(', ');
-  const values = [...Object.values(patch), id];
-  localDb.prepare(`UPDATE story_runs SET ${updates}, updatedAt = datetime('now') WHERE id = ?`).run(...values);
 }
 
 export function deleteStoryRun(id: string) {
@@ -795,13 +880,6 @@ export function getStoryNodes(runId: string): any[] {
 export function getStoryNode(nodeId: string): any | undefined {
   const localDb = initDb();
   return localDb.prepare('SELECT * FROM story_nodes WHERE id = ?').get(nodeId) as any | undefined;
-}
-
-export function updateStoryNode(nodeId: string, patch: Partial<{ status: string; input: string; output: string; error: string; startedAt: string; completedAt: string }>) {
-  const localDb = initDb();
-  const updates = Object.entries(patch).map(([k, v]) => `${k} = ?`).join(', ');
-  const values = [...Object.values(patch), nodeId];
-  localDb.prepare(`UPDATE story_nodes SET ${updates} WHERE id = ?`).run(...values);
 }
 
 export function deleteStoryNode(nodeId: string) {
@@ -1021,6 +1099,10 @@ export function deleteKnowledgeDoc(id: string): void {
   const localDb = initDb();
   // Delete chunks first (cascade should handle this, but be explicit)
   localDb.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(id);
+  // Vector tables (vec_chunks virtual table / vec_embeddings JSON fallback) —
+  // best effort: removing orphan vectors keeps deleted docs unsearchable.
+  try { localDb.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(id); } catch { /* table may not exist */ }
+  try { localDb.prepare('DELETE FROM vec_chunks WHERE doc_id = ?').run(id); } catch { /* extension may not be loaded */ }
   localDb.prepare('DELETE FROM knowledge_docs WHERE id = ?').run(id);
 }
 
@@ -1161,15 +1243,15 @@ function parseTags(tags: string | null | undefined): string[] {
   try { return JSON.parse(tags); } catch { return []; }
 }
 
-export function createBoard(input: { title: string; agent_type: string; description?: string }): string {
+export function createBoard(input: { title: string; agent_type: string; description?: string; working_dir?: string }): string {
   const localDb = initDb();
   const id = makeId('board');
   const now = new Date().toISOString();
   const maxIdx = localDb.prepare('SELECT COALESCE(MAX(sort_index), -1) as m FROM boards').get() as { m: number };
   localDb.prepare(
-    `INSERT INTO boards (id, title, description, agent_type, layout_mode, sort_index, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'free', ?, ?, ?)`
-  ).run(id, input.title, input.description || null, input.agent_type, maxIdx.m + 1, now, now);
+    `INSERT INTO boards (id, title, description, agent_type, working_dir, layout_mode, sort_index, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'free', ?, ?, ?)`
+  ).run(id, input.title, input.description || null, input.agent_type, input.working_dir || null, maxIdx.m + 1, now, now);
   return id;
 }
 
@@ -1178,13 +1260,14 @@ export function listBoards(): any[] {
   return localDb.prepare('SELECT * FROM boards ORDER BY sort_index ASC, created_at ASC').all();
 }
 
-export function updateBoard(id: string, patch: { title?: string; description?: string; agent_type?: string }): void {
+export function updateBoard(id: string, patch: { title?: string; description?: string; agent_type?: string; working_dir?: string | null }): void {
   const localDb = initDb();
   const fields: string[] = [];
   const values: any[] = [];
   if (patch.title !== undefined) { fields.push('title = ?'); values.push(patch.title); }
   if (patch.description !== undefined) { fields.push('description = ?'); values.push(patch.description); }
   if (patch.agent_type !== undefined) { fields.push('agent_type = ?'); values.push(patch.agent_type); }
+  if (patch.working_dir !== undefined) { fields.push('working_dir = ?'); values.push(patch.working_dir || null); }
   if (fields.length === 0) return;
   fields.push('updated_at = ?');
   values.push(new Date().toISOString());
@@ -1208,7 +1291,11 @@ export function reorderBoards(orderedIds: string[]): void {
   tx(orderedIds);
 }
 
-export function createCard(input: { board_id: string; title: string; description?: string; sprint_id?: string }): string {
+export function createCard(input: {
+  board_id: string; title: string; description?: string; sprint_id?: string;
+  source?: string; external_ref?: string; external_url?: string; acceptance?: string[];
+  tags?: string[];
+}): string {
   const localDb = initDb();
   const id = makeId('card');
   const now = new Date().toISOString();
@@ -1216,16 +1303,40 @@ export function createCard(input: { board_id: string; title: string; description
   localDb.prepare(
     `INSERT INTO cards (id, board_id, sprint_id, title, description, status, priority, tags,
                         grid_x, grid_y, grid_w, grid_h, agent_run_id, agent_status, agent_summary,
+                        source, external_ref, external_url, acceptance,
                         order_index, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'backlog', 0, '[]', 0, 0, 4, 2, NULL, 'idle', NULL, ?, ?, ?)`
-  ).run(id, input.board_id, input.sprint_id || null, input.title, input.description || null, maxIdx.m + 1, now, now);
+     VALUES (?, ?, ?, ?, ?, 'backlog', 0, ?, 0, 0, 4, 2, NULL, 'idle', NULL, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id, input.board_id, input.sprint_id || null, input.title, input.description || null,
+    JSON.stringify(input.tags || []),
+    input.source || 'local', input.external_ref || null, input.external_url || null,
+    input.acceptance?.length ? JSON.stringify(input.acceptance) : null,
+    maxIdx.m + 1, now, now
+  );
   return id;
+}
+
+export function getCard(id: string): any | undefined {
+  const localDb = initDb();
+  const r = localDb.prepare('SELECT * FROM cards WHERE id = ?').get(id) as any;
+  if (!r) return undefined;
+  return {
+    ...r,
+    tags: (() => { try { return JSON.parse(r.tags || '[]'); } catch { return []; } })(),
+    acceptance: (() => { try { return r.acceptance ? JSON.parse(r.acceptance) : null; } catch { return null; } })(),
+    acceptance_results: (() => { try { return r.acceptance_results ? JSON.parse(r.acceptance_results) : null; } catch { return null; } })(),
+  };
 }
 
 export function listCards(boardId: string): any[] {
   const localDb = initDb();
   const rows = localDb.prepare('SELECT * FROM cards WHERE board_id = ? ORDER BY order_index ASC, created_at ASC').all(boardId) as any[];
-  return rows.map(r => ({ ...r, tags: parseTags(r.tags) }));
+  return rows.map(r => ({
+    ...r,
+    tags: parseTags(r.tags),
+    acceptance: r.acceptance ? (() => { try { return JSON.parse(r.acceptance); } catch { return null; } })() : null,
+    acceptance_results: r.acceptance_results ? (() => { try { return JSON.parse(r.acceptance_results); } catch { return null; } })() : null,
+  }));
 }
 
 export function updateCard(id: string, patch: {
@@ -1233,11 +1344,12 @@ export function updateCard(id: string, patch: {
   tags?: string[]; sprint_id?: string | null;
   grid_x?: number; grid_y?: number; grid_w?: number; grid_h?: number;
   agent_run_id?: string | null; agent_status?: string; agent_summary?: string | null;
+  source?: string; external_ref?: string | null; external_url?: string | null; acceptance?: string[] | null; acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string }> | null;
 }): void {
   const localDb = initDb();
   const fields: string[] = [];
   const values: any[] = [];
-  const simpleString = ['title', 'description', 'status', 'agent_status', 'agent_summary', 'sprint_id', 'agent_run_id'];
+  const simpleString = ['title', 'description', 'status', 'agent_status', 'agent_summary', 'sprint_id', 'agent_run_id', 'source', 'external_ref', 'external_url'];
   const simpleNumber = ['priority', 'grid_x', 'grid_y', 'grid_w', 'grid_h'];
   for (const k of simpleString) {
     if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }
@@ -1246,6 +1358,16 @@ export function updateCard(id: string, patch: {
     if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }
   }
   if (patch.tags !== undefined) { fields.push('tags = ?'); values.push(JSON.stringify(patch.tags)); }
+  if ((patch as any).acceptance !== undefined) {
+    const acc = (patch as any).acceptance;
+    fields.push('acceptance = ?');
+    values.push(Array.isArray(acc) && acc.length ? JSON.stringify(acc) : null);
+  }
+  if ((patch as any).acceptance_results !== undefined) {
+    const ar = (patch as any).acceptance_results;
+    fields.push('acceptance_results = ?');
+    values.push(Array.isArray(ar) && ar.length ? JSON.stringify(ar) : null);
+  }
   if (fields.length === 0) return;
   fields.push('updated_at = ?');
   values.push(new Date().toISOString());
@@ -1405,4 +1527,87 @@ export function deleteChecklistItem(id: string): void {
 
 export function updateCardAgent(id: string, patch: { agent_run_id?: string | null; agent_status?: string; agent_summary?: string | null }): void {
   updateCard(id, patch);
+}
+
+// ─── Task Sources (external connectors) ─────────────────────────────────
+
+export interface TaskSourceRow {
+  id: string;
+  board_id: string;
+  name: string;
+  type: 'cli' | 'local';
+  config: any;          // parsed connector config
+  auto_import: number;
+  poll_interval_sec: number;
+  last_sync_at: string | null;
+  last_sync_status: string | null;
+  active: number;
+  created_at: string;
+}
+
+export function createTaskSource(input: {
+  id?: string; board_id: string; name: string; type: 'cli' | 'local';
+  config?: any; auto_import?: boolean; poll_interval_sec?: number;
+}): string {
+  const localDb = initDb();
+  const id = input.id || makeId('src');
+  localDb.prepare(`
+    INSERT INTO task_sources (id, board_id, name, type, config, auto_import, poll_interval_sec, active, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+  `).run(
+    id, input.board_id, input.name, input.type,
+    JSON.stringify(input.config || {}),
+    input.auto_import ? 1 : 0,
+    input.poll_interval_sec || 300,
+    new Date().toISOString()
+  );
+  return id;
+}
+
+export function listTaskSources(boardId?: string): TaskSourceRow[] {
+  const localDb = initDb();
+  const rows = (boardId
+    ? localDb.prepare('SELECT * FROM task_sources WHERE board_id = ? ORDER BY created_at ASC').all(boardId)
+    : localDb.prepare('SELECT * FROM task_sources ORDER BY created_at ASC').all()) as any[];
+  return rows.map(r => ({
+    ...r,
+    config: (() => { try { return JSON.parse(r.config); } catch { return {}; } })(),
+  }));
+}
+
+export function getTaskSource(id: string): TaskSourceRow | undefined {
+  const localDb = initDb();
+  const r = localDb.prepare('SELECT * FROM task_sources WHERE id = ?').get(id) as any;
+  if (!r) return undefined;
+  try { r.config = JSON.parse(r.config); } catch { r.config = {}; }
+  return r;
+}
+
+export function updateTaskSource(id: string, patch: Partial<{
+  name: string; type: 'cli' | 'local'; config: any;
+  auto_import: boolean; poll_interval_sec: number; active: boolean;
+}>): void {
+  const localDb = initDb();
+  const fields: string[] = [];
+  const values: any[] = [];
+  if (patch.name !== undefined) { fields.push('name = ?'); values.push(patch.name); }
+  if (patch.type !== undefined) { fields.push('type = ?'); values.push(patch.type); }
+  if (patch.config !== undefined) { fields.push('config = ?'); values.push(JSON.stringify(patch.config)); }
+  if (patch.auto_import !== undefined) { fields.push('auto_import = ?'); values.push(patch.auto_import ? 1 : 0); }
+  if (patch.poll_interval_sec !== undefined) { fields.push('poll_interval_sec = ?'); values.push(patch.poll_interval_sec); }
+  if (patch.active !== undefined) { fields.push('active = ?'); values.push(patch.active ? 1 : 0); }
+  if (fields.length === 0) return;
+  values.push(id);
+  localDb.prepare(`UPDATE task_sources SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+}
+
+export function markTaskSourceSynced(id: string, status: string): void {
+  const localDb = initDb();
+  localDb.prepare('UPDATE task_sources SET last_sync_at = ?, last_sync_status = ? WHERE id = ?')
+    .run(new Date().toISOString(), status.slice(0, 200), id);
+}
+
+export function deleteTaskSource(id: string): void {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM task_sources WHERE id = ?').run(id);
 }
