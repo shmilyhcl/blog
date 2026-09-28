@@ -10,9 +10,69 @@ import {
 import { listAgentExecutors } from '../integrations/agentExecutors';
 import { syncTaskSource } from '../integrations/taskSources';
 import { queryExternalKnowledge, formatKnowledgeBlock, getMetaRagConfig } from '../integrations/externalKnowledge';
+import {
+  listPresets, getPresetStatus, startAuthSession, getAuthSession,
+  cancelAuthSession, runPresetInstall, createSourceFromPreset,
+} from '../integrations/sourcePresets';
 import { callUnifiedLlm, extractJsonFromLlm } from '../llm';
 
 const router = express.Router();
+
+// ─── Source presets (guided setup: install → auth → create) ───────────────
+
+router.get('/sources/presets', (req, res) => {
+  const force = req.query.refresh === '1';
+  const presets = listPresets().map(p => ({
+    id: p.id,
+    name: p.name,
+    binary: p.binary,
+    hint: p.hint,
+    docsUrl: p.docsUrl,
+    fetchCommandTemplate: p.fetchCommandTemplate,
+    updateCommandTemplate: p.updateCommandTemplate,
+    ...getPresetStatus(p.id, force),
+  }));
+  res.json({ presets });
+});
+
+router.post('/sources/presets/:id/install', (req, res) => {
+  const result = runPresetInstall(req.params.id);
+  res.status(result.ok ? 200 : 502).json(result);
+});
+
+router.post('/sources/presets/:id/auth', (req, res) => {
+  const session = startAuthSession(req.params.id);
+  if ('error' in session) return res.status(404).json(session);
+  res.status(202).json({ sessionId: session.id, status: session.status });
+});
+
+router.get('/sources/presets/:id/auth/:sessionId', async (req, res) => {
+  const session = await getAuthSession(req.params.sessionId);
+  if (!session || session.presetId !== req.params.id) {
+    return res.status(404).json({ error: 'auth session not found' });
+  }
+  res.json({
+    sessionId: session.id,
+    status: session.status,
+    exitCode: session.exitCode,
+    authUrl: session.authUrl || null,
+    qrDataUrl: session.qrDataUrl || null,
+    outputTail: session.output.slice(-2000),
+  });
+});
+
+router.post('/sources/presets/:id/auth/:sessionId/cancel', (req, res) => {
+  const ok = cancelAuthSession(req.params.sessionId);
+  res.json({ cancelled: ok });
+});
+
+router.post('/sources/presets/:id/create', (req, res) => {
+  const { boardId, autoImport, pollIntervalSec } = req.body || {};
+  if (!boardId) return res.status(400).json({ error: 'boardId required' });
+  const result = createSourceFromPreset(req.params.id, boardId, { autoImport, pollIntervalSec });
+  if (typeof result !== 'string') return res.status(400).json(result);
+  res.status(201).json({ sourceId: result });
+});
 
 // ─── Local agent executors ────────────────────────────────────────────────
 

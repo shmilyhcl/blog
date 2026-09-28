@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback } from 'react';
-import { X, RefreshCw, Trash2, Plus, Link2, HardDrive } from 'lucide-react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { X, RefreshCw, Trash2, Plus, Link2, HardDrive, Zap, Loader2, QrCode, ExternalLink, CheckCircle2 } from 'lucide-react';
 import { showToast } from '../feedback';
 
 interface SourceRow {
@@ -15,6 +15,26 @@ interface SourceRow {
   active: number;
 }
 
+interface PresetInfo {
+  id: string;
+  name: string;
+  binary: string;
+  hint?: string;
+  installed: boolean;
+  authed: boolean;
+  fetchCommandTemplate: string;
+  updateCommandTemplate: string;
+}
+
+interface AuthState {
+  presetId: string;
+  sessionId: string;
+  status: 'pending' | 'done' | 'failed' | 'timeout' | 'cancelled';
+  authUrl: string | null;
+  qrDataUrl: string | null;
+  outputTail: string;
+}
+
 interface Props {
   boardId: string;
   onClose: () => void;
@@ -23,14 +43,21 @@ interface Props {
 }
 
 /**
- * Manage external task sources for a board: add CLI connectors (e.g. a Feishu
- * CLI that lists tasks as JSON) or the local memory connector, sync manually,
- * toggle auto-import polling, and delete.
+ * Manage external task sources for a board: guided one-click setup for known
+ * presets (Feishu CLI: install → QR/online auth → create source), plus the
+ * generic manual connector form.
  */
 export default function SourcesModal({ boardId, onClose, onImported }: Props) {
   const [sources, setSources] = useState<SourceRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  // guided setup
+  const [presets, setPresets] = useState<PresetInfo[]>([]);
+  const [installingId, setInstallingId] = useState<string | null>(null);
+  const [installOutput, setInstallOutput] = useState<{ id: string; output: string } | null>(null);
+  const [auth, setAuth] = useState<AuthState | null>(null);
+  const authPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [creatingId, setCreatingId] = useState<string | null>(null);
   // new-source form
   const [name, setName] = useState('');
   const [type, setType] = useState<'cli' | 'local'>('cli');
@@ -54,7 +81,42 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
     }
   }, [boardId]);
 
-  useEffect(() => { load(); }, [load]);
+  const loadPresets = useCallback(async (force = false) => {
+    try {
+      const r = await fetch(`/api/sources/presets${force ? '?refresh=1' : ''}`);
+      const d = await r.json();
+      setPresets(d.presets || []);
+    } catch { /* wizard stays hidden */ }
+  }, []);
+
+  useEffect(() => { load(); loadPresets(); }, [load, loadPresets]);
+
+  // Poll the login session while it waits for the QR scan.
+  useEffect(() => {
+    if (!auth || auth.status !== 'pending') {
+      if (authPollRef.current) { clearInterval(authPollRef.current); authPollRef.current = null; }
+      return;
+    }
+    authPollRef.current = setInterval(async () => {
+      try {
+        const r = await fetch(`/api/sources/presets/${auth.presetId}/auth/${auth.sessionId}`);
+        if (!r.ok) return;
+        const d = await r.json();
+        setAuth(prev => prev ? { ...prev, ...d } : prev);
+        if (d.status === 'done') {
+          showToast('授权成功', 'success');
+          loadPresets(true);
+          setAuth(null);
+        } else if (d.status === 'failed' || d.status === 'timeout' || d.status === 'cancelled') {
+          showToast(d.status === 'timeout' ? '授权超时，请重试' : '授权未完成', 'error', 8000);
+        }
+      } catch { /* transient */ }
+    }, 2000);
+    return () => {
+      if (authPollRef.current) { clearInterval(authPollRef.current); authPollRef.current = null; }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth?.sessionId, auth?.status]);
 
   const handleCreate = async () => {
     if (!name.trim()) return;
@@ -130,15 +192,62 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
     load();
   };
 
+  // ── Guided setup actions ────────────────────────────────────────────────
+  const handleInstall = async (p: PresetInfo) => {
+    setInstallingId(p.id);
+    setInstallOutput(null);
+    try {
+      const r = await fetch(`/api/sources/presets/${p.id}/install`, { method: 'POST' });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        setInstallOutput({ id: p.id, output: d.output || `安装失败（${r.status}）` });
+        showToast(`${p.binary} 安装失败，详见输出`, 'error', 8000);
+      } else {
+        showToast(`${p.binary} 安装完成`, 'success');
+        loadPresets(true);
+      }
+    } finally {
+      setInstallingId(null);
+    }
+  };
 
-  async function handleToggleAuto(s: SourceRow) {
-    await fetch(`/api/sources/${s.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ autoImport: !s.auto_import }),
-    });
-    load();
-  }
+  const handleStartAuth = async (p: PresetInfo) => {
+    const r = await fetch(`/api/sources/presets/${p.id}/auth`, { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      showToast(`无法启动授权：${d.error || r.status}`, 'error');
+      return;
+    }
+    setAuth({ presetId: p.id, sessionId: d.sessionId, status: 'pending', authUrl: null, qrDataUrl: null, outputTail: '' });
+  };
+
+  const handleCancelAuth = async () => {
+    if (!auth) return;
+    await fetch(`/api/sources/presets/${auth.presetId}/auth/${auth.sessionId}/cancel`, { method: 'POST' }).catch(() => {});
+    setAuth(null);
+  };
+
+  const handleCreateFromPreset = async (p: PresetInfo) => {
+    setCreatingId(p.id);
+    try {
+      const r = await fetch(`/api/sources/presets/${p.id}/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ boardId, autoImport: true, pollIntervalSec: 300 }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showToast(`创建失败：${d.error || r.status}`, 'error');
+        return;
+      }
+      showToast('数据源已创建，可立即同步', 'success');
+      load();
+    } finally {
+      setCreatingId(null);
+    }
+  };
+
+  const presetHasSource = (p: PresetInfo) => sources.some(s => s.config?.preset === p.id);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
@@ -151,11 +260,136 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
         </div>
 
         <div className="flex-1 overflow-auto p-4 space-y-4">
-          {/* Existing sources */}
+          {/* ── Guided setup presets ──────────────────────────────────────── */}
+          {presets.map(p => {
+            const hasSource = presetHasSource(p);
+            return (
+              <div key={p.id} className="border border-indigo-200 bg-indigo-50/40 rounded-lg p-3 space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <Zap className="w-4 h-4 text-indigo-500" />
+                  <span className="text-sm font-semibold text-slate-800">一键接入 {p.name}</span>
+                  {hasSource && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 flex items-center gap-0.5">
+                      <CheckCircle2 className="w-3 h-3" /> 已创建数据源
+                    </span>
+                  )}
+                </div>
+
+                {/* Step 1: install */}
+                <div className="flex items-center gap-2 text-xs">
+                  <span className={`w-4 h-4 rounded-full flex-shrink-0 flex items-center justify-center text-[9px] font-bold ${p.installed ? 'bg-emerald-500 text-white' : 'bg-slate-300 text-white'}`}>1</span>
+                  <span className={`w-16 flex-shrink-0 ${p.installed ? 'text-slate-400' : 'text-slate-700'}`}>安装 CLI</span>
+                  {p.installed ? (
+                    <span className="text-emerald-700 flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> 已安装 {p.binary}</span>
+                  ) : installingId === p.id ? (
+                    <span className="text-slate-500 flex items-center gap-1"><Loader2 className="w-3.5 h-3.5 animate-spin" /> 正在安装（最长约 10 分钟）…</span>
+                  ) : (
+                    <button
+                      onClick={() => handleInstall(p)}
+                      className="px-2 py-1 rounded bg-slate-900 text-white hover:bg-slate-700"
+                      title={`执行：${p.binary} 安装命令（npm 全局安装）`}
+                    >
+                      一键安装
+                    </button>
+                  )}
+                </div>
+                {installOutput?.id === p.id && (
+                  <pre className="text-[10px] font-mono bg-slate-900 text-rose-300 rounded p-2 max-h-32 overflow-auto whitespace-pre-wrap">{installOutput.output}</pre>
+                )}
+
+                {/* Step 2: auth */}
+                <div className="flex items-center gap-2 text-xs">
+                  <span className={`w-4 h-4 rounded-full flex-shrink-0 flex items-center justify-center text-[9px] font-bold ${p.authed ? 'bg-emerald-500 text-white' : p.installed ? 'bg-indigo-500 text-white' : 'bg-slate-300 text-white'}`}>2</span>
+                  <span className={`w-16 flex-shrink-0 ${p.authed ? 'text-slate-400' : 'text-slate-700'}`}>授权登录</span>
+                  {p.authed ? (
+                    <span className="text-emerald-700 flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> 已授权</span>
+                  ) : !p.installed ? (
+                    <span className="text-slate-400">先安装 CLI</span>
+                  ) : auth && auth.status === 'pending' ? (
+                    <span className="text-indigo-700 flex items-center gap-1"><Loader2 className="w-3.5 h-3.5 animate-spin" /> 等待扫码确认…</span>
+                  ) : (
+                    <button
+                      onClick={() => handleStartAuth(p)}
+                      className="px-2 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 flex items-center gap-1"
+                    >
+                      <QrCode className="w-3.5 h-3.5" /> 扫码授权
+                    </button>
+                  )}
+                </div>
+
+                {/* QR / online auth panel */}
+                {auth && auth.status === 'pending' && (
+                  <div className="border border-indigo-200 bg-white rounded-lg p-3 space-y-2">
+                    {auth.qrDataUrl ? (
+                      <div className="flex justify-center">
+                        <img src={auth.qrDataUrl} alt="授权二维码" className="w-[180px] h-[180px] rounded border border-slate-200" />
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-slate-400 text-center py-2 flex items-center justify-center gap-1">
+                        <Loader2 className="w-3 h-3 animate-spin" /> 正在获取二维码…
+                      </div>
+                    )}
+                    <div className="flex items-center justify-center gap-2">
+                      {auth.authUrl && (
+                        <button
+                          onClick={() => window.open(auth.authUrl!, '_blank')}
+                          className="text-[11px] px-2 py-1 rounded border border-indigo-300 text-indigo-700 hover:bg-indigo-50 flex items-center gap-1"
+                          title="不想扫码？直接在浏览器中打开授权页面"
+                        >
+                          <ExternalLink className="w-3 h-3" /> 在线授权（一键打开）
+                        </button>
+                      )}
+                      <button onClick={handleCancelAuth} className="text-[11px] text-slate-500 hover:text-slate-700">取消</button>
+                    </div>
+                    {auth.outputTail && (
+                      <details className="text-[10px] text-slate-400">
+                        <summary className="cursor-pointer select-none">CLI 输出</summary>
+                        <pre className="font-mono whitespace-pre-wrap max-h-24 overflow-auto mt-1">{auth.outputTail}</pre>
+                      </details>
+                    )}
+                  </div>
+                )}
+                {auth && (auth.status === 'failed' || auth.status === 'timeout' || auth.status === 'cancelled') && (
+                  <div className="border border-rose-200 bg-rose-50 rounded-lg p-2 text-[11px] text-rose-700 space-y-1">
+                    <div>授权{auth.status === 'timeout' ? '超时' : '未完成'}（{auth.status}）</div>
+                    {auth.outputTail && <pre className="font-mono whitespace-pre-wrap max-h-24 overflow-auto text-[10px]">{auth.outputTail}</pre>}
+                    <button onClick={() => handleStartAuth(p)} className="underline">重试</button>
+                  </div>
+                )}
+
+                {/* Step 3: create source */}
+                <div className="flex items-center gap-2 text-xs">
+                  <span className={`w-4 h-4 rounded-full flex-shrink-0 flex items-center justify-center text-[9px] font-bold ${hasSource ? 'bg-emerald-500 text-white' : p.installed && p.authed ? 'bg-indigo-500 text-white' : 'bg-slate-300 text-white'}`}>3</span>
+                  <span className={`w-16 flex-shrink-0 ${hasSource ? 'text-slate-400' : 'text-slate-700'}`}>建数据源</span>
+                  {hasSource ? (
+                    <span className="text-emerald-700">已创建，可在下方同步</span>
+                  ) : p.installed && p.authed ? (
+                    creatingId === p.id ? (
+                      <span className="text-slate-500 flex items-center gap-1"><Loader2 className="w-3.5 h-3.5 animate-spin" /> 创建中…</span>
+                    ) : (
+                      <button
+                        onClick={() => handleCreateFromPreset(p)}
+                        className="px-2 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700"
+                        title="使用预设命令模板创建数据源（自动导入已开启）"
+                      >
+                        一键创建数据源
+                      </button>
+                    )
+                  ) : (
+                    <span className="text-slate-400">完成前两步后可一键创建</span>
+                  )}
+                </div>
+
+                {p.hint && <p className="text-[10px] text-slate-400 leading-relaxed">{p.hint}</p>}
+              </div>
+            );
+          })}
+
+          {/* ── Existing sources ──────────────────────────────────────────── */}
           {loading ? (
             <div className="text-xs text-slate-400 text-center py-4">加载中…</div>
           ) : sources.length === 0 ? (
-            <div className="text-xs text-slate-400 text-center py-4">尚无数据源。下方添加一个连接器，把外部待办导入为本看板卡片。</div>
+            <div className="text-xs text-slate-400 text-center py-2">尚无数据源。可用上方一键接入，或在下方手动添加连接器。</div>
           ) : sources.map(s => (
             <div key={s.id} className="border border-slate-200 rounded-lg p-3 space-y-2">
               <div className="flex items-center justify-between">
@@ -234,9 +468,9 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
             </div>
           ))}
 
-          {/* New source form */}
+          {/* ── Manual new-source form ────────────────────────────────────── */}
           <div className="border border-dashed border-slate-300 rounded-lg p-3 space-y-2">
-            <div className="text-xs font-semibold text-slate-600 flex items-center gap-1"><Plus className="w-3.5 h-3.5" /> 新增数据源</div>
+            <div className="text-xs font-semibold text-slate-600 flex items-center gap-1"><Plus className="w-3.5 h-3.5" /> 手动添加（其他 CLI / 自定义命令）</div>
             <div className="flex gap-2">
               <input value={name} onChange={e => setName(e.target.value)} placeholder="名称（如：飞书任务）"
                      className="flex-1 text-sm border border-slate-300 rounded px-2 py-1" />
@@ -285,4 +519,13 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
       </div>
     </div>
   );
+
+  async function handleToggleAuto(s: SourceRow) {
+    await fetch(`/api/sources/${s.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoImport: !s.auto_import }),
+    });
+    load();
+  }
 }

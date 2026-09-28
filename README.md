@@ -73,18 +73,20 @@
 
 ### 工作看板（Board）
 
-多项目（Board）看板 + Sprint 进度追踪 + Agent 一键派发：
+多项目（Board）看板 + Sprint 进度追踪。定位是**连接与增强层**：把外部待办接进看板，经 AI 拆解与验收门后派发本地编码 Agent，结果再回写外部系统。
 
-- **拖拽式卡片** — react-grid-layout 自由布局，拖拽/缩放，布局持久化
-- **Sprint 管理** — planned → active → completed 状态机，事务激活（自动把其他 Sprint 改回 planned）；卡片可绑定 Sprint，按完成数/总数显示进度 + 剩余天数
-- **Card Detail** — Markdown 描述（编辑/预览切换）+ 子任务 checklist（勾选/删除/新增）
-- **Agent Dispatch** — 一键发送卡片到当前 Board 的 Agent（loopback HTTP 调用 `/api/agent/runs`）；后端 2s 轮询 watcher 监听 run 完成，把摘要回写到卡片
-- **甘特图** — 纯 SVG Sprint 时间线：月份刻度 + 进度条 + 今日红色虚线
-- **筛选 / 搜索** — 标题搜索 + 状态/优先级/标签过滤（client-side）
-- **推送回看板** — Agent 运行结束后，可从 Agent 面板一键把 run 结果作为 done 卡片推到任一 Board/Sprint
-- **快捷键** — `n` 新卡片、`/` 搜索、`s` 切侧栏、`t` 切时间线、`Esc` 关 Modal
+- **拖拽式卡片 + 就地编辑** — react-grid-layout 自由布局，拖拽/缩放/布局持久化；卡片标题与描述**点击即改**（Enter/点击空白保存），详情弹窗所有字段**自动保存**（无保存按钮），子任务清单点击重命名；新卡片输入框保持焦点可连续录入
+- **Sprint 管理** — planned → active → completed 状态机，事务激活（自动把其他 Sprint 改回 planned）；卡片绑定 Sprint 显示进度 + 剩余天数；纯 SVG 甘特图（月份刻度 + 进度条 + 今日虚线）
+- **外部任务数据源** — 连接器抽象（`cli` 命令约定 / `local` 本地项目记忆），手动同步 + 定时轮询自动导入；按 `external_ref` 去重并**增量更新**已导入卡片；完成后经 `updateCommandTemplate` 回写外部系统
+- **飞书一键接入向导** — 数据源弹窗内三步完成：检测 CLI → **一键安装** → **扫码授权**（服务端从授权链接生成二维码）或**在线授权一键打开** → 一键创建数据源；全部命令模板可经 `sourcePreset_feishu` 设置覆盖以适配你的 CLI
+- **AI 拆解** — 一键把卡片拆为待办清单（写入子任务 checklist）+ 验收标准；可结合 MetaRag 外部知识库与本地项目记忆增强
+- **Agent 派发** — 自动扫描本机编码 Agent（Claude Code / Codex / PI，未安装项禁用可选）；派发目标自动携带待办清单 + 验收标准 + **上轮未达标项**；Board 级项目工作目录（缺省回落 `agent-projects` 沙箱，Agent 永不跑在编排器仓库内）
+- **验收门 + 状态闭环** — run 结束后由验收员逐条判定验收标准：通过 → done；未达标 → review（✓ x/y 徽标 + 逐条原因持久化到卡片与画布），重试派发自动带上失败条目
+- **画布实时化** — 卡片 5s 静默轮询（页面隐藏时暂停）：数据源导入、执行完成、验收结算即时上墙
+- **AI 会话** — 聊天抽屉双模式：开发助手（Claude CLI 连续会话，带工具执行）/ AI 会话（模型配置直聊，可选 MetaRag 知识库接地）；回答可**一键存为看板卡片**
+- **推送回看板 / 快捷键** — Agent 运行结果可一键推为卡片；`n` 新卡片、`/` 搜索、`s` 侧栏、`t` 时间线、`?` 帮助、`Esc` 关弹窗
 
-详细设计见 [`docs/superpowers/specs/2026-09-20-board-design.md`](docs/superpowers/specs/2026-09-20-board-design.md)。
+外部知识库（MetaRag）：在「知识库 → 设置」配置 `metarag_base_url`（可选 `metarag_api_key`、`metarag_kb_ids`）后，RAG 问答与卡片拆解将检索外部知识库；连接器 CLI 约定见数据源弹窗内说明（fetchCommand 输出 `[{ref,title,description,url}]` JSON）。
 
 ## 快速开始
 
@@ -114,7 +116,7 @@ Agent 生成的项目默认输出到 `./agent-projects/`（已加入 .gitignore�
 
 ```bash
 npm run lint        # TypeScript 类型检查（tsc --noEmit）
-npm run test        # 149 个单元测试
+npm run test        # 281 个单元测试
 npm run test:e2e    # 端到端测试（需先启动服务器并配置 LLM Key）
 npm run build       # 前端 vite build + 后端 esbuild 打包 dist/server.cjs
 ```
@@ -130,8 +132,9 @@ src/
 ├── safetyRules.ts        # 确定性安全规则（危险命令拦截 / 路径围栏 / 直调白名单）
 ├── llm.ts                # 多供应商统一 LLM 适配（5 家供应商 + JSON 解析助手 + 指标埋点）
 ├── context-manager.ts    # 上下文压缩（分层压缩 + 按运行缓存）
-├── db/sqlite.ts          # 数据库层（runs/nodes/subtasks/story/knowledge）
-├── routes/               # 拆分路由：knowledge（知识库）、story（小说工作流 + 后台导出任务）
+├── db/sqlite.ts          # 数据库层（runs/nodes/subtasks/story/knowledge/boards/task_sources）
+├── integrations/         # 看板连接层：任务源连接器、Agent 执行器、拆解与验收管道、MetaRag 适配器、飞书预设向导
+├── routes/               # 拆分路由：knowledge（知识库）、story（小说）、board（看板）、integrations（数据源/执行器/AI 会话）
 ├── knowledge/            # URL 采集、文件解析、目录监听
 ├── rag/                  # 分块、批量嵌入（内容去重缓存）、向量检索
 ├── types/                # 类型定义（含小说工作流）

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import { Pencil, Trash2, GripHorizontal } from 'lucide-react';
 import type { Card, CardStatus } from '../../types';
 import AgentStatusChip from './AgentStatusChip';
@@ -14,6 +14,8 @@ interface Props {
   onEdit: (card: Card) => void;
   onDelete: (id: string) => Promise<void> | void;
   onStatusChange?: (card: Card, status: CardStatus) => void;
+  /** Inline edit on the canvas: click title/description, autosaves on blur/Enter. */
+  onInlineSave?: (id: string, patch: Partial<Card>) => Promise<void> | void;
 }
 
 const STATUS_STYLES: Record<string, string> = {
@@ -32,7 +34,11 @@ const PRIORITY_COLORS: Record<number, string> = {
   4: 'border-l-red-500',
 };
 
-export default function BoardCard({ card, onEdit, onDelete, onStatusChange }: Props) {
+export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onInlineSave }: Props) {
+  const [editing, setEditing] = useState<'title' | 'desc' | null>(null);
+  const [draft, setDraft] = useState('');
+  const descAreaRef = useRef<HTMLTextAreaElement | null>(null);
+
   const handleDelete = async (e: React.MouseEvent) => {
     e.stopPropagation();
     const ok = await confirmDialog({
@@ -48,6 +54,29 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange }: Pr
     } catch (err: any) {
       showToast(`删除失败：${err?.message || err}`, 'error');
     }
+  };
+
+  const startEdit = (field: 'title' | 'desc', e: React.MouseEvent) => {
+    if (!onInlineSave) return;
+    e.stopPropagation();
+    setEditing(field);
+    setDraft(field === 'title' ? card.title : card.description || '');
+  };
+
+  const commitEdit = (field: 'title' | 'desc') => {
+    if (editing !== field) return; // blur after Enter-commit — ignore
+    setEditing(null);
+    const original = field === 'title' ? card.title : card.description || '';
+    const next = draft.trim() ? (field === 'title' ? draft.trim() : draft) : original;
+    if (next === original || !onInlineSave) return;
+    Promise.resolve(onInlineSave(card.id, field === 'title' ? { title: next } : { description: next }))
+      .catch((err: any) => showToast(`保存失败：${err?.message || err}`, 'error'));
+  };
+
+  const autoGrow = (el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 140) + 'px';
   };
 
   return (
@@ -76,11 +105,56 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange }: Pr
 
       {/* Body */}
       <div className="flex-1 px-2.5 py-2 flex flex-col gap-1.5 min-w-0" onDoubleClick={() => onEdit(card)}>
-        <div className="flex items-start justify-between gap-1">
-          <h3 className="text-sm font-medium text-slate-900 line-clamp-2 flex-1">{card.title}</h3>
-        </div>
-        {card.description && (
-          <p className="text-xs text-slate-500 line-clamp-2">{card.description}</p>
+        {editing === 'title' ? (
+          <input
+            autoFocus
+            value={draft}
+            onChange={e => setDraft(e.target.value)}
+            onBlur={() => commitEdit('title')}
+            onKeyDown={e => {
+              if (e.key === 'Enter') { e.preventDefault(); commitEdit('title'); }
+              if (e.key === 'Escape') setEditing(null);
+            }}
+            onClick={e => e.stopPropagation()}
+            onDoubleClick={e => e.stopPropagation()}
+            className="text-sm font-medium text-slate-900 w-full border border-indigo-300 rounded px-1 py-0.5 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+          />
+        ) : (
+          <h3
+            onClick={e => startEdit('title', e)}
+            className="text-sm font-medium text-slate-900 line-clamp-2 flex-1 cursor-text hover:bg-indigo-50/60 rounded px-0.5 -mx-0.5 transition-colors"
+            title="点击编辑标题，Enter 或点击空白处保存"
+          >
+            {card.title}
+          </h3>
+        )}
+        {editing === 'desc' ? (
+          <textarea
+            ref={el => { descAreaRef.current = el; autoGrow(el); }}
+            autoFocus
+            value={draft}
+            rows={2}
+            onChange={e => { setDraft(e.target.value); autoGrow(e.target); }}
+            onBlur={() => commitEdit('desc')}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); commitEdit('desc'); }
+              if (e.key === 'Escape') setEditing(null);
+            }}
+            onClick={e => e.stopPropagation()}
+            onDoubleClick={e => e.stopPropagation()}
+            placeholder="描述（支持 Markdown，可留空）"
+            className="text-xs w-full border border-indigo-300 rounded px-1 py-0.5 resize-none focus:outline-none focus:ring-1 focus:ring-indigo-400"
+          />
+        ) : (
+          card.description && (
+            <p
+              onClick={e => startEdit('desc', e)}
+              className="text-xs text-slate-500 line-clamp-2 cursor-text hover:bg-indigo-50/60 rounded px-0.5 -mx-0.5 transition-colors"
+              title="点击编辑描述，⌘/Ctrl+Enter 或点击空白处保存"
+            >
+              {card.description}
+            </p>
+          )
         )}
         <div className="mt-auto flex items-center gap-1 flex-wrap">
           <button

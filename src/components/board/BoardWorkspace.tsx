@@ -54,7 +54,12 @@ export default function BoardWorkspace() {
     }
   }, [updateCard]);
 
-  const handleCreateBoard = useCallback(async (input: { title: string; agent_type: BoardAgentType }) => {
+  // Canvas inline edit (title/description) — silent on success.
+  const handleInlineSave = useCallback(async (id: string, patch: Partial<Card>) => {
+    await updateCard(id, patch);
+  }, [updateCard]);
+
+  const handleCreateBoard = useCallback(async (input: { title: string; agent_type: BoardAgentType; working_dir?: string }) => {
     try {
       await createBoard(input);
     } catch (err: any) {
@@ -230,6 +235,7 @@ export default function BoardWorkspace() {
               onEditCard={setEditingCard}
               onDeleteCard={deleteCard}
               onStatusChange={handleCardStatus}
+              onInlineSave={handleInlineSave}
               isFiltered={isFiltered}
               onClearFilter={clearAllFilters}
               onAddClick={focusNewCard}
@@ -254,8 +260,8 @@ export default function BoardWorkspace() {
           sprints={sprints}
           onClose={() => setEditingCard(null)}
           onSave={async (patch) => {
+            // Autosave target — the modal stays open; no explicit save button.
             await updateCard(editingCard.id, patch);
-            setEditingCard(null);
           }}
           onDelete={async (id) => {
             await deleteCard(id);

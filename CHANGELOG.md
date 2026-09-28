@@ -5,6 +5,32 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 按日期组织（个人项目，未采用语义化版本号）。
 
+## 2026-09-20 ~ 09-28 — 看板连接层（外部任务源 / Agent 执行器 / 验收管道）+ 全库安全加固
+
+### 看板连接层（新增 `src/integrations/`）
+- **外部任务数据源**：连接器抽象——`cli` 约定（fetchCommand 输出 `[{ref,title,description,url}]` JSON，updateCommandTemplate 以 `{ref} {status} {summary}` 回写）与 `local` 本地项目记忆（技术栈/约定/上次进度/最近失败 → 候选任务）；手动同步 + 30s 调度轮询自动导入，按 `external_ref` 去重并增量更新已导入卡片
+- **飞书一键接入向导**：预设驱动（`sourcePreset_feishu` 可覆盖全部命令模板）——CLI 状态检测 → 一键安装 → 扫码授权（spawn 登录命令流式捕获，提取授权 URL 服务端生成 PNG 二维码）或在线授权一键打开 → 一键建源
+- **本地 Agent 执行器**：PATH 扫描 claude/codex/pi（30s 缓存，`agentExecArgs_<id>` 可覆盖参数）；claude 走深度监督流水线，其余走通用 spawn 适配器（stdin 提示词、密钥过滤环境、超时 SIGTERM→SIGKILL）
+- **拆解与验收管道**：LLM 把卡片拆为待办清单（写入 checklist）+ 验收标准（MetaRag/项目记忆可选增强）；run 结束后验收员逐条判定，结果持久化到卡片（✓ x/y 徽标），未达标 → review 且下次派发自动注入失败条目；watcher 结算后经连接器回写外部任务源
+- **外部知识库 MetaRag 适配器**：`metarag_base_url/api_key/kb_ids` 配置，RAG 问答与拆解可检索外部知识库，失败优雅降级
+
+### 看板交互简化
+- 卡片标题/描述**点击即改**（画布就地编辑，Enter/失焦保存）；详情弹窗全部字段**自动保存**（去掉保存/取消按钮与脏确认），清单项点击重命名；新卡片连续录入不关输入框
+- 卡片 5s 静默轮询（内容无变化跳过渲染、页面隐藏暂停）+ 数据源同步后即时刷新——导入/执行完成/验收结算即时上墙
+- Board 级项目工作目录（创建表单 + 卡片内编辑）；派发兜底链 body → board → `agent-projects` 沙箱，Agent 永不跑在编排器仓库内
+- AI 会话双模式（Claude CLI 连续会话 / 模型配置直聊 + 可选知识库接地），回答一键存为卡片；页脚端口不再硬编码
+
+### 安全与可靠性加固（server / agents / tools / db）
+- 修复 `/api/project/*` 任意文件读（治理根 + realpath 双重校验）、`/api/settings/kv` 密钥明文（脱敏 + 防回写覆盖）、`/api/provider/models` SSRF 密钥外带、story save-chapter/export 路径穿越
+- 恢复派发按 `agentType + agentMode` 双维匹配（修复 simulated 被劫持进 claude-real）；修复 Jest 输出被误判测试失败；task 步骤补 maxTokens 限额
+- `llm.ts`：fetch 120s 超时；仅 5xx 重试且带退避（修复 first-500 导致一切错误误重试）；熔断重写为按 provider 计数 + 5min 冷却 + 跳过未配置 key（不再回摆到失败者）
+- 子进程：spawn `error` 事件结算 round promise（claude 未安装不再永久挂起）；SIGKILL 升级；删 run 先杀子进程；`sub_tasks` 外键补 ON DELETE CASCADE（含老库重建迁移）；bash 进程组收割 + 环境变量密钥过滤
+- mcpserver：Dev.to 重试真实生效（内层吞错修复）且空结果不缓存；HN 抓取超时；错误伪条目不再写入 collected_items
+- 安全规则：LLM 兜底评审改 **fail-closed**；bash 白名单移除 `node/python/echo` 等解释器前缀（封编码/内联执行绕过）
+- RAG：`initVectorStore` 启动接入 + 惰性兜底表 + sqlite-vec 真正加载（修复 vec0 不支持的 `distance_metric` 选项与 esbuild CJS `import.meta` 问题）；文档删除三表清理
+- 并行子任务：`selectNonOverlappingBatch` 文件重叠互斥（通配任务独占批次）+ 合并互斥锁；`git apply` 冲突**响亮失败**（废除后写者胜覆盖）
+- `runClaudeRealAgentStep` 拆分为 10 个阶段函数（约 900 → 200 行）；清理死代码群（config.ts、连接池死复用路径、checkLimits、dbTransaction 等）；story 导出任务持久化（重启恢复，续写跳过已生成章节）；e2e 工具数断言更新
+
 ## 2026-09-13 ~ 09-19 — Agent 流程优化（五阶段贯通 / 需求确认闭环 / Cron 治理）
 
 基于对全部 Agent 的「流程」专项审查实施（与 beb5a1c 审计提交叠加，无冲突）：

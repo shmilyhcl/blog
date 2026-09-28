@@ -58,12 +58,10 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
   const [sprintId, setSprintId] = useState(card.sprint_id || '');
   const [previewMode, setPreviewMode] = useState(false);
   const [newItem, setNewItem] = useState('');
-  const [saving, setSaving] = useState(false);
   const [logs, setLogs] = useState<Array<{ sender?: string; message?: string; timestamp?: string }> | null>(null);
   const [logsLoading, setLogsLoading] = useState(false);
-  const closingRef = useRef(false);
   const { dispatch, agentStatus, agentSummary, fetchLogs } = useCardDispatch(board.id, card);
-  const { items, addItem, toggleItem, deleteItem } = useCardChecklist(board.id, card.id);
+  const { items, addItem, toggleItem, updateItem, deleteItem } = useCardChecklist(board.id, card.id);
   const [agents, setAgents] = useState<AgentInfo[]>([{ id: 'claude', name: 'Claude Code', available: true, deep: true, description: '' }]);
   const [executor, setExecutor] = useState('claude');
   const [decomposing, setDecomposing] = useState(false);
@@ -111,59 +109,58 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
     }
   };
 
-  const isDirty =
-    title !== card.title ||
-    description !== (card.description || '') ||
-    status !== card.status ||
-    priority !== card.priority ||
-    sprintId !== (card.sprint_id || '') ||
-    tagsText.split(',').map(t => t.trim()).filter(Boolean).join(', ') !== card.tags.join(', ');
 
-  const handleSave = async () => {
-    if (saving) return;
-    setSaving(true);
-    try {
-      await onSave({
-        title,
-        description: description || null,
-        status,
-        priority,
-        sprint_id: sprintId || null,
-        tags: tagsText.split(',').map(t => t.trim()).filter(Boolean),
-      });
-      onClose();
-    } catch (err: any) {
-      showToast(`保存失败：${err?.message || err}`, 'error');
-    } finally {
-      setSaving(false);
+  // ── 自动保存：字段变更 600ms 防抖后直接 PATCH，无需"保存"按钮 ──────────────
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const lastSavedRef = useRef<string>('');
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // checklist item inline rename
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [itemDraft, setItemDraft] = useState('');
+
+  const buildPayload = () => ({
+    title: title.trim() || card.title,
+    description: description || null,
+    status,
+    priority,
+    sprint_id: sprintId || null,
+    tags: tagsText.split(',').map(t => t.trim()).filter(Boolean),
+  });
+
+  useEffect(() => {
+    const payload = buildPayload();
+    const serialized = JSON.stringify(payload);
+    if (!lastSavedRef.current) {
+      // First render: baseline = current field values, nothing to save yet.
+      lastSavedRef.current = serialized;
+      return;
     }
+    if (serialized === lastSavedRef.current) return;
+    setSaveState('saving');
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(async () => {
+      try {
+        await onSave(payload);
+        lastSavedRef.current = serialized;
+        setSaveState('saved');
+        setTimeout(() => setSaveState(v => (v === 'saved' ? 'idle' : v)), 1600);
+      } catch (err: any) {
+        setSaveState('error');
+        showToast(`自动保存失败：${err?.message || err}`, 'error', 8000);
+      }
+    }, 600);
+    return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [title, description, status, priority, tagsText, sprintId]);
+
+  const commitItemRename = (itemId: string, original: string) => {
+    setEditingItemId(null);
+    const next = itemDraft.trim();
+    if (!next || next === original) return;
+    updateItem(itemId, { title: next }).catch((err: any) =>
+      showToast(`重命名失败：${err?.message || err}`, 'error'));
   };
 
-  // 关闭前检查未保存的修改，避免点击遮罩/关闭按钮静默丢失内容
-  const requestClose = useCallback(async () => {
-    if (closingRef.current) return;
-    if (!isDirty) { onClose(); return; }
-    closingRef.current = true;
-    const ok = await confirmDialog({
-      title: '放弃未保存的修改？',
-      message: '关闭后本次编辑的内容将丢失。',
-      confirmText: '放弃修改',
-    });
-    closingRef.current = false;
-    if (ok) onClose();
-  }, [isDirty, onClose]);
-
-  // 拦截 Esc：有未保存修改时先确认（捕获阶段先于全局快捷键处理）
-  useEffect(() => {
-    if (!isDirty) return;
-    const h = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.stopPropagation();
-      requestClose();
-    };
-    window.addEventListener('keydown', h, true);
-    return () => window.removeEventListener('keydown', h, true);
-  }, [isDirty, requestClose]);
 
   const handleDelete = async () => {
     const ok = await confirmDialog({
@@ -200,7 +197,7 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
   const doneCount = items.filter(i => i.done).length;
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={requestClose}>
+    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={onClose}>
       <div
         className="bg-white rounded-lg shadow-xl w-[640px] max-h-[85vh] overflow-auto flex flex-col"
         onClick={e => e.stopPropagation()}
@@ -218,7 +215,7 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
             >
               <Trash2 className="w-4 h-4" />
             </button>
-            <button onClick={requestClose} className="p-1.5 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-100">
+            <button onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-100" title="关闭（修改已自动保存）">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -311,9 +308,27 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
                       ? <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                       : <Square className="w-4 h-4" />}
                   </button>
-                  <span className={`flex-1 text-sm ${it.done ? 'line-through text-slate-400' : 'text-slate-700'}`}>
-                    {it.title}
-                  </span>
+                  {editingItemId === it.id ? (
+                    <input
+                      autoFocus
+                      value={itemDraft}
+                      onChange={e => setItemDraft(e.target.value)}
+                      onBlur={() => commitItemRename(it.id, it.title)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') { e.preventDefault(); commitItemRename(it.id, it.title); }
+                        if (e.key === 'Escape') setEditingItemId(null);
+                      }}
+                      className="flex-1 text-sm border border-indigo-300 rounded px-1 py-0.5 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                    />
+                  ) : (
+                    <span
+                      onClick={() => { setEditingItemId(it.id); setItemDraft(it.title); }}
+                      className={`flex-1 text-sm cursor-text hover:bg-indigo-50/60 rounded px-0.5 -mx-0.5 transition-colors ${it.done ? 'line-through text-slate-400' : 'text-slate-700'}`}
+                      title="点击重命名，Enter 或点击空白处保存"
+                    >
+                      {it.title}
+                    </span>
+                  )}
                   <button
                     onClick={() => deleteItem(it.id)}
                     className="opacity-0 group-hover:opacity-100 p-0.5 text-rose-500 hover:text-rose-700"
@@ -485,18 +500,16 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
           </section>
         </div>
 
-        <footer className="px-4 py-3 border-t border-slate-200 flex justify-end gap-2 items-center">
-          {isDirty && !saving && (
-            <span className="mr-auto text-[11px] text-amber-600">有未保存的修改</span>
-          )}
-          <button onClick={requestClose} disabled={saving} className="px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-100 rounded disabled:opacity-50">取消</button>
-          <button
-            onClick={handleSave}
-            disabled={saving}
-            className="px-3 py-1.5 text-sm bg-indigo-600 text-white rounded hover:bg-indigo-700 disabled:bg-indigo-400 flex items-center gap-1.5"
-          >
-            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />} 保存
-          </button>
+        <footer className="px-4 py-3 border-t border-slate-200 flex justify-between items-center">
+          <span className={`text-[11px] flex items-center gap-1 ${
+            saveState === 'error' ? 'text-rose-600' : 'text-slate-400'
+          }`}>
+            {saveState === 'saving' && <><Loader2 className="w-3 h-3 animate-spin" /> 保存中…</>}
+            {saveState === 'saved' && <>✓ 已自动保存</>}
+            {saveState === 'error' && <>保存失败，请重试</>}
+            {saveState === 'idle' && <>修改会自动保存</>}
+          </span>
+          <button onClick={onClose} className="px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-100 rounded">关闭</button>
         </footer>
       </div>
     </div>

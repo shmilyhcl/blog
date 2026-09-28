@@ -54,8 +54,10 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
   const handleAddCard = () => {
     if (!newCardTitle.trim()) return;
     onAddCard(newCardTitle.trim());
+    // Keep the input open + focused so several cards can be added in a row;
+    // Esc or clicking elsewhere (empty) dismisses it.
     setNewCardTitle('');
-    setShowNewCard(false);
+    (newCardInputRef as React.RefObject<HTMLInputElement>).current?.focus();
   };
 
   const agentInfo = AGENT_LABELS[board.agent_type];
