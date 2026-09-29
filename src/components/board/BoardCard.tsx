@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Pencil, Trash2, GripHorizontal } from 'lucide-react';
+import { Pencil, Trash2, GripHorizontal, Rocket, Loader2 } from 'lucide-react';
 import type { Card, CardStatus } from '../../types';
 import AgentStatusChip from './AgentStatusChip';
 import { confirmDialog, showToast } from '../feedback';
@@ -16,6 +16,8 @@ interface Props {
   onStatusChange?: (card: Card, status: CardStatus) => void;
   /** Inline edit on the canvas: click title/description, autosaves on blur/Enter. */
   onInlineSave?: (id: string, patch: Partial<Card>) => Promise<void> | void;
+  /** One-click dispatch to the default agent (board executor + working dir). */
+  onDispatch?: (card: Card) => Promise<void> | void;
 }
 
 const STATUS_STYLES: Record<string, string> = {
@@ -34,7 +36,7 @@ const PRIORITY_COLORS: Record<number, string> = {
   4: 'border-l-red-500',
 };
 
-export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onInlineSave }: Props) {
+export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onInlineSave, onDispatch }: Props) {
   const [editing, setEditing] = useState<'title' | 'desc' | null>(null);
   const [draft, setDraft] = useState('');
   const descAreaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -86,6 +88,21 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
         <GripHorizontal className="w-3.5 h-3.5 text-slate-400" />
         <div className="flex items-center gap-1">
           <AgentStatusChip status={card.agent_status} runId={card.agent_run_id} />
+          {onDispatch && (
+            card.agent_status === 'running' ? (
+              <span className="p-1 text-blue-500" title="Agent 执行中…">
+                <Loader2 className="w-3 h-3 animate-spin" />
+              </span>
+            ) : (
+              <button
+                onClick={(e) => { e.stopPropagation(); void onDispatch(card); }}
+                className="p-1 hover:bg-indigo-100 rounded text-indigo-500 hover:text-indigo-700"
+                title="一键派发给 Agent（看板默认执行器与目录）"
+              >
+                <Rocket className="w-3 h-3" />
+              </button>
+            )
+          )}
           <button
             onClick={(e) => { e.stopPropagation(); onEdit(card); }}
             className="p-1 hover:bg-slate-200 rounded text-slate-500 hover:text-slate-800"

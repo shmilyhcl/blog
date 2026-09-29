@@ -21,13 +21,14 @@ interface Props {
   onDeleteCard: (id: string) => Promise<void> | void;
   onStatusChange?: (card: Card, status: CardStatus) => void;
   onInlineSave?: (id: string, patch: Partial<Card>) => Promise<void> | void;
+  onDispatch?: (card: Card) => Promise<void> | void;
   /** 筛选条件生效中：空结果应提示“无匹配”而不是“没有卡片” */
   isFiltered?: boolean;
   onClearFilter?: () => void;
   onAddClick?: () => void;
 }
 
-export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDeleteCard, onStatusChange, onInlineSave, isFiltered, onClearFilter, onAddClick }: Props) {
+export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDeleteCard, onStatusChange, onInlineSave, onDispatch, isFiltered, onClearFilter, onAddClick }: Props) {
   const { width, containerRef, mounted } = useContainerWidth();
 
   const layout: LayoutItem[] = useMemo(() => cards.map(c => ({
@@ -112,6 +113,7 @@ export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDelet
                 onDelete={onDeleteCard}
                 onStatusChange={onStatusChange}
                 onInlineSave={onInlineSave}
+                onDispatch={onDispatch}
               />
             </div>
           ))}

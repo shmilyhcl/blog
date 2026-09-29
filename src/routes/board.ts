@@ -297,7 +297,12 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
       return res.status(502).json({ error: `agent run start failed: ${text}` });
     }
     const data = await r.json();
-    const runId = data.run.id;
+    // POST /api/agent/runs responds with the bare run object (Agent panels
+    // consume data.id directly); older expectations wrapped it as {run:{id}}.
+    const runId = data?.id ?? data?.run?.id;
+    if (!runId) {
+      return res.status(502).json({ error: 'agent run start failed: upstream response missing run id' });
+    }
 
     updateCardAgent(card.id, { agent_run_id: runId, agent_status: 'running', agent_summary: null });
     // Moving the card forward gives the pipeline a visual state machine:

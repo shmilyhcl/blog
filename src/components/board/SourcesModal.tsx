@@ -69,6 +69,7 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editFetch, setEditFetch] = useState('');
   const [editTemplate, setEditTemplate] = useState('');
+  const fetchInputRef = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -119,7 +120,16 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
   }, [auth?.sessionId, auth?.status]);
 
   const handleCreate = async () => {
-    if (!name.trim()) return;
+    if (!name.trim()) {
+      showToast('请先填写数据源名称', 'error');
+      return;
+    }
+    if (type === 'cli' && !fetchCommand.trim()) {
+      // Client-side guard — an empty fetchCommand would only 400 at the server.
+      showToast('请先填写 fetchCommand（输出 JSON 任务数组的命令）', 'error', 6000);
+      fetchInputRef.current?.focus();
+      return;
+    }
     const config = type === 'cli'
       ? { fetchCommand: fetchCommand.trim(), updateCommandTemplate: updateTemplate.trim() || undefined }
       : {};
@@ -248,6 +258,17 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
   };
 
   const presetHasSource = (p: PresetInfo) => sources.some(s => s.config?.preset === p.id);
+
+  /** Fill the manual CLI form from a loaded preset (e.g. feishu) in one click. */
+  const fillFromPreset = (presetId: string) => {
+    const p = presets.find(x => x.id === presetId);
+    if (!p) return;
+    setType('cli');
+    if (!name.trim()) setName(p.name);
+    setFetchCommand(p.fetchCommandTemplate);
+    setUpdateTemplate(p.updateCommandTemplate || '');
+    showToast(`已填入「${p.name}」预设命令`, 'success');
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
@@ -482,12 +503,23 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
             </div>
             {type === 'cli' && (
               <>
-                <input value={fetchCommand} onChange={e => setFetchCommand(e.target.value)}
-                       placeholder='fetchCommand：输出 JSON 数组，如 feishu-cli task list --json'
+                <input ref={fetchInputRef} value={fetchCommand} onChange={e => setFetchCommand(e.target.value)}
+                       placeholder='fetchCommand（必填）：输出 JSON 数组，如 feishu-cli task list --json'
                        className="w-full text-xs font-mono border border-slate-300 rounded px-2 py-1" />
                 <input value={updateTemplate} onChange={e => setUpdateTemplate(e.target.value)}
                        placeholder='updateCommandTemplate（可选）：{ref} {status} {summary} 占位'
                        className="w-full text-xs font-mono border border-slate-300 rounded px-2 py-1" />
+                {presets.length > 0 && (
+                  <div className="text-[11px] text-slate-500">
+                    没有现成命令？
+                    {presets.map(p => (
+                      <button key={p.id} onClick={() => fillFromPreset(p.id)}
+                              className="ml-1 text-indigo-600 hover:text-indigo-800 underline">
+                        填入{p.name}预设
+                      </button>
+                    ))}
+                  </div>
+                )}
               </>
             )}
             {type === 'cli' && (
@@ -504,8 +536,11 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
                 </label>
               </div>
             )}
-            <button onClick={handleCreate}
-                    className="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded hover:bg-indigo-700">
+            <button
+              onClick={handleCreate}
+              disabled={type === 'cli' && !fetchCommand.trim()}
+              title={type === 'cli' && !fetchCommand.trim() ? '先填写 fetchCommand，或点下方「填入预设」' : undefined}
+              className="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed">
               创建并启用
             </button>
           </div>

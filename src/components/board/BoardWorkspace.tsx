@@ -59,6 +59,26 @@ export default function BoardWorkspace() {
     await updateCard(id, patch);
   }, [updateCard]);
 
+  // One-click dispatch from the canvas: board-default executor (claude) and
+  // the backend's workingDir fallback chain (body → board → sandbox root).
+  // Full options (executor picker, decompose, criteria) stay in the detail modal.
+  const handleQuickDispatch = useCallback(async (card: Card) => {
+    if (!activeBoard) return;
+    try {
+      const r = await fetch(`/api/boards/${activeBoard.id}/cards/${card.id}/dispatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      await refresh();
+      showToast(`「${card.title.slice(0, 20)}」已派发给 Agent`, 'success');
+    } catch (err: any) {
+      showToast(`派发失败：${err?.message || err}`, 'error', 8000);
+    }
+  }, [activeBoard, refresh]);
+
   const handleCreateBoard = useCallback(async (input: { title: string; agent_type: BoardAgentType; working_dir?: string }) => {
     try {
       await createBoard(input);
@@ -236,6 +256,7 @@ export default function BoardWorkspace() {
               onDeleteCard={deleteCard}
               onStatusChange={handleCardStatus}
               onInlineSave={handleInlineSave}
+              onDispatch={handleQuickDispatch}
               isFiltered={isFiltered}
               onClearFilter={clearAllFilters}
               onAddClick={focusNewCard}
