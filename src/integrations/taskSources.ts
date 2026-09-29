@@ -21,6 +21,8 @@ export interface ExternalTask {
   title: string;
   description?: string;
   url?: string;
+  /** Upstream lifecycle status (lowercased) — terminal values drive archival. */
+  status?: string;
   tags?: string[];
 }
 
@@ -65,10 +67,14 @@ function normalizeTasks(raw: any): ExternalTask[] {
       title: String(t?.title ?? t?.name ?? '').trim(),
       description: t?.description || t?.content || undefined,
       url: t?.url || undefined,
+      status: t?.status ? String(t.status).toLowerCase() : undefined,
       tags: Array.isArray(t?.tags) ? t.tags.map(String) : undefined,
     }))
     .filter(t => t.ref && t.title);
 }
+
+/** External status values that mean "task is finished upstream". */
+const TERMINAL_STATUSES = new Set(['done', 'closed', 'completed', 'finished', 'cancelled', 'archived']);
 
 const cliConnector: TaskSourceConnector = {
   async fetchTasks(source): Promise<ExternalTask[]> {
@@ -152,6 +158,10 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
   const connector = CONNECTORS[source.type];
   if (!connector) return { imported: 0, updated: 0, skipped: 0, error: `未知连接器类型: ${source.type}` };
 
+  // Single source of truth for failure counting (manual + polled syncs both
+  // flow through here); the poller reads it for exponential backoff.
+  const noteFailure = () => failureCounts.set(sourceId, (failureCounts.get(sourceId) || 0) + 1);
+
   try {
     const tasks = await connector.fetchTasks(source);
     const existingCards = listCards(source.board_id);
@@ -163,15 +173,39 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
       const ref = `${source.id}:${t.ref}`;
       const existing = byRef.get(ref);
       if (existing) {
-        // Incremental semantics: propagate title/description/url changes from
-        // the external source onto the local card instead of freezing the
-        // first import as a snapshot.
+        // Incremental semantics: propagate field changes AND lifecycle status
+        // from the external source instead of freezing the first import.
         const nextDescription = t.description ?? existing.description ?? null;
-        const changed =
+        const fieldChanged =
           existing.title !== t.title ||
           existing.description !== nextDescription ||
           (existing.external_url || null) !== (t.url || null);
-        if (changed) {
+
+        const terminal = t.status ? TERMINAL_STATUSES.has(t.status) : false;
+        const reopened = t.status && !terminal && existing.status === 'done';
+
+        if (terminal && existing.status !== 'done') {
+          // Closed upstream → archive the local card.
+          updateCard(existing.id, {
+            title: t.title,
+            description: nextDescription,
+            external_url: t.url || null,
+            status: 'done',
+          });
+          updated++;
+          continue;
+        }
+        if (reopened) {
+          updateCard(existing.id, {
+            title: t.title,
+            description: nextDescription,
+            external_url: t.url || null,
+            status: 'todo',
+          });
+          updated++;
+          continue;
+        }
+        if (fieldChanged) {
           updateCard(existing.id, {
             title: t.title,
             description: nextDescription,
@@ -183,7 +217,7 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
         }
         continue;
       }
-      createCard({
+      const newCardId = createCard({
         board_id: source.board_id,
         title: t.title,
         description: t.description,
@@ -192,13 +226,19 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
         external_url: t.url,
         tags: t.tags,
       });
+      // Already finished upstream → import straight to done (no busywork).
+      if (t.status && TERMINAL_STATUSES.has(t.status)) {
+        updateCard(newCardId, { status: 'done' });
+      }
       imported++;
     }
     markTaskSourceSynced(sourceId, `ok：导入 ${imported}，更新 ${updated}，跳过 ${skipped}`);
+    failureCounts.delete(sourceId);
     return { imported, updated, skipped };
   } catch (e: any) {
     const msg = String(e?.message || e);
     markTaskSourceSynced(sourceId, `error：${msg}`);
+    noteFailure();
     return { imported: 0, updated: 0, skipped: 0, error: msg };
   }
 }
@@ -227,13 +267,25 @@ export async function pushCardUpdateToSource(card: {
 // ─── Polling scheduler ─────────────────────────────────────────────────────
 
 const syncing = new Set<string>();
+/** Consecutive sync failures per source id — drives exponential backoff. */
+const failureCounts = new Map<string, number>();
+const MAX_BACKOFF_MS = 30 * 60 * 1000;
 
-/** Import-due sources: active + auto_import + poll interval elapsed. */
+export function getSyncFailureCount(sourceId: string): number {
+  return failureCounts.get(sourceId) || 0;
+}
+
+/** Import-due sources: active + auto_import + poll interval (with failure
+ *  backoff: each consecutive failure doubles the wait, capped at 30 min). */
 export function getDueSources(now = Date.now()): TaskSourceRow[] {
   return listTaskSources().filter(s => {
     if (!s.active || !s.auto_import) return false;
     if (!s.last_sync_at) return true;
-    return now - new Date(s.last_sync_at).getTime() >= (s.poll_interval_sec || 300) * 1000;
+    const elapsed = now - new Date(s.last_sync_at).getTime();
+    const base = (s.poll_interval_sec || 300) * 1000;
+    const failures = failureCounts.get(s.id) || 0;
+    const wait = failures > 0 ? Math.min(base * Math.pow(2, failures), MAX_BACKOFF_MS) : base;
+    return elapsed >= wait;
   });
 }
 
@@ -242,7 +294,7 @@ export async function pollDueSources(): Promise<void> {
     if (syncing.has(source.id)) continue;
     syncing.add(source.id);
     syncTaskSource(source.id)
-      .catch(() => { /* status already recorded */ })
+      .catch(() => { /* failure already counted + recorded */ })
       .finally(() => syncing.delete(source.id));
   }
 }

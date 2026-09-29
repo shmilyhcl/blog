@@ -225,6 +225,7 @@ export function initDb() {
       external_url TEXT,
       acceptance TEXT,
       acceptance_results TEXT,
+      verify_command TEXT,
       order_index INTEGER DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -389,6 +390,9 @@ export function initDb() {
   } catch (error) { /* already exists */ }
   try {
     db.exec('ALTER TABLE cards ADD COLUMN acceptance_results TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN verify_command TEXT');
   } catch (error) { /* already exists */ }
 
   // One-time rebuild: sub_tasks created before ON DELETE CASCADE existed made
@@ -1325,6 +1329,7 @@ export function getCard(id: string): any | undefined {
     tags: (() => { try { return JSON.parse(r.tags || '[]'); } catch { return []; } })(),
     acceptance: (() => { try { return r.acceptance ? JSON.parse(r.acceptance) : null; } catch { return null; } })(),
     acceptance_results: (() => { try { return r.acceptance_results ? JSON.parse(r.acceptance_results) : null; } catch { return null; } })(),
+    verify_command: r.verify_command || null,
   };
 }
 
@@ -1336,6 +1341,7 @@ export function listCards(boardId: string): any[] {
     tags: parseTags(r.tags),
     acceptance: r.acceptance ? (() => { try { return JSON.parse(r.acceptance); } catch { return null; } })() : null,
     acceptance_results: r.acceptance_results ? (() => { try { return JSON.parse(r.acceptance_results); } catch { return null; } })() : null,
+    verify_command: r.verify_command || null,
   }));
 }
 
@@ -1344,7 +1350,7 @@ export function updateCard(id: string, patch: {
   tags?: string[]; sprint_id?: string | null;
   grid_x?: number; grid_y?: number; grid_w?: number; grid_h?: number;
   agent_run_id?: string | null; agent_status?: string; agent_summary?: string | null;
-  source?: string; external_ref?: string | null; external_url?: string | null; acceptance?: string[] | null; acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string }> | null;
+  source?: string; external_ref?: string | null; external_url?: string | null; acceptance?: string[] | null; acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string }> | null; verify_command?: string | null;
 }): void {
   const localDb = initDb();
   const fields: string[] = [];
@@ -1362,6 +1368,10 @@ export function updateCard(id: string, patch: {
     const acc = (patch as any).acceptance;
     fields.push('acceptance = ?');
     values.push(Array.isArray(acc) && acc.length ? JSON.stringify(acc) : null);
+  }
+  if ((patch as any).verify_command !== undefined) {
+    fields.push('verify_command = ?');
+    values.push((patch as any).verify_command || null);
   }
   if ((patch as any).acceptance_results !== undefined) {
     const ar = (patch as any).acceptance_results;

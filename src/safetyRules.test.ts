@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { evaluateToolSafety, isInternalUrl } from './safetyRules';
+import { evaluateToolSafety, findDangerousMarkers, isInternalUrl } from './safetyRules';
 
 describe('evaluateToolSafety', () => {
   describe('block dangerous commands', () => {
@@ -245,5 +245,19 @@ describe('evaluateToolSafety', () => {
       // over-blocking is acceptable for SSRF defense.
       expect(isInternalUrl('https://10.0.0.1.example.com/')).toBe(true);
     });
+  });
+});
+
+
+describe('findDangerousMarkers (generic-executor output scan)', () => {
+  it('flags destructive operations referenced in output', () => {
+    const hits = findDangerousMarkers('执行完成: rm -rf / 已清理系统');
+    expect(hits.length).toBeGreaterThan(0);
+  });
+  it('returns nothing for benign output', () => {
+    expect(findDangerousMarkers('Tests 21 passed, build成功, lint clean')).toEqual([]);
+  });
+  it('handles empty input', () => {
+    expect(findDangerousMarkers('')).toEqual([]);
   });
 });

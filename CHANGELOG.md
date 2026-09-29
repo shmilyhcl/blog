@@ -7,6 +7,16 @@
 
 ## 2026-09-20 ~ 09-28 — 看板连接层（外部任务源 / Agent 执行器 / 验收管道）+ 全库安全加固
 
+## 2026-09-30 — 看板逻辑补全（客观验收 / 状态回流 / 安全网 / 通知）
+
+- **验收门接客观验证**：卡片新增 `verify_command`（AI 拆解自动建议 + 手动可改，`isSafeVerifyCommand` 守卫拒绝链式/重定向/解释器/破坏性形状）；验收时在 run 工作目录真实执行（复用 `runVerification` 5 分钟超时），退出码与输出作为客观证据注入验收员，并在提示词中明确"客观结果优先于 Agent 口头汇报"
+- **连接器状态回流**：fetchCommand 输出支持 `status` 字段——外部关闭（done/closed/completed/finished/cancelled/archived）→ 本地卡片自动归档；外部重开 → 重新打开；终态任务导入直达 done
+- **同步失败指数退避**：失败计数收敛在 `syncTaskSource`（手动/轮询同一事实源），连续失败使轮询间隔翻倍、上限 30 分钟，成功即清零
+- **通用执行器安全网**：codex/pi 无进程内监督，"成功"输出经 `findDangerousMarkers`（复用 safetyRules 危险模式）扫描，命中高危标记判失败等待人工复核
+- **验收结果飞书通知**：新 `integrations/notify.ts` 复用 `feishu_webhook_url`，验收未通过 / run 失败时推送卡片
+- **AI 会话卡片上下文**：`POST /api/assistant/chat` 支持 `cardId`，注入卡片标题/描述/验收标准/子任务清单
+- 看板空态补三步引导文案
+
 ### 看板连接层（新增 `src/integrations/`）
 - **外部任务数据源**：连接器抽象——`cli` 约定（fetchCommand 输出 `[{ref,title,description,url}]` JSON，updateCommandTemplate 以 `{ref} {status} {summary}` 回写）与 `local` 本地项目记忆（技术栈/约定/上次进度/最近失败 → 候选任务）；手动同步 + 30s 调度轮询自动导入，按 `external_ref` 去重并增量更新已导入卡片
 - **飞书一键接入向导**：预设驱动（`sourcePreset_feishu` 可覆盖全部命令模板）——CLI 状态检测 → 一键安装 → 扫码授权（spawn 登录命令流式捕获，提取授权 URL 服务端生成 PNG 二维码）或在线授权一键打开 → 一键建源

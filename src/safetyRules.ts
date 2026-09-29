@@ -136,6 +136,21 @@ function checkDangerous(text: string): { matched: boolean; pattern?: string; des
   return { matched: false };
 }
 
+/**
+ * Scan free text (e.g. an external agent's output) for dangerous-command
+ * markers. Heuristic post-hoc net for executors we cannot supervise in-flight
+ * (codex/pi): a hit means the run's output references destructive operations
+ * and a human should review before trusting the result.
+ */
+export function findDangerousMarkers(text: string): string[] {
+  if (!text) return [];
+  const hits: string[] = [];
+  for (const [regex, desc] of DANGEROUS_PATTERNS) {
+    if (regex.test(text)) hits.push(desc);
+  }
+  return hits;
+}
+
 // Tool names that write files to a target path (Claude-native + MCP names).
 const WRITE_TOOL_NAMES = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'write_file']);
 

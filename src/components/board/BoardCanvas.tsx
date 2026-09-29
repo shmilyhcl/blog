@@ -76,7 +76,7 @@ export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDelet
     }
     return (
       <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-sm gap-3">
-        <span>还没有卡片</span>
+        <span>还没有卡片。点「数据源」导入外部待办，或用「新卡片」直接建（n）</span>
         {onAddClick && (
           <button
             onClick={onAddClick}

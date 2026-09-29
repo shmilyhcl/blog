@@ -218,7 +218,10 @@ export default function BoardWorkspace() {
           onDelete={handleDeleteBoard}
         />
         <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">
-          还没有项目，点击上方「+ 新项目」开始
+          <div className="text-center space-y-1">
+            <div>还没有项目，点击上方「+ 新项目」开始（可填工作目录）</div>
+            <div className="text-slate-300 text-xs">建议路径：接数据源/建卡片 → AI 拆解 → ⏵ 一键派发 → 验收闭环</div>
+          </div>
         </div>
       </div>
     );

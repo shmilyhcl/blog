@@ -15,6 +15,7 @@ import path from 'path';
 import fs from 'fs';
 import { getRun, updateRun, createLog, getSetting } from '../db/sqlite';
 import { trackRunOutcome } from '../agent/metrics';
+import { findDangerousMarkers } from '../safetyRules';
 
 export type KnownExecutorId = 'claude' | 'codex' | 'pi';
 
@@ -188,6 +189,16 @@ export async function runGenericAgentStep(runId: string): Promise<void> {
 
   if (result.exitCode === 0 && !result.timedOut) {
     log('claude_text', `📥 ${spec.name} 输出:\n${result.output.slice(0, 8000) || '(无输出)'}`);
+    // Heuristic post-hoc safety net: generic executors are not supervised
+    // in-flight, so dangerous markers in a "successful" output send the run
+    // to failed + review instead of being trusted blindly.
+    const dangerHits = findDangerousMarkers(result.output);
+    if (dangerHits.length > 0) {
+      log('error', `🚨 ${spec.name} 输出中发现危险操作标记（${dangerHits.slice(0, 3).join('、')}），已标记为失败等待人工复核。`, { isSafe: false });
+      updateRun({ id: runId, status: 'failed' });
+      trackRunOutcome(false);
+      return;
+    }
     log('result', result.output.slice(0, 400) || `${spec.name} 执行完成（无输出）`);
     updateRun({ id: runId, status: 'completed', currentTokens: Math.round(result.output.length / 4) });
     trackRunOutcome(true);

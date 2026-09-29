@@ -147,6 +147,78 @@ describe('CLI task-source connector', () => {
   });
 });
 
+describe('external status backflow', () => {
+  it('archives the local card when the external task closes', async () => {
+    const boardId = seedBoard();
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([{ ref: 'T-1', title: '修复登录超时' }]),
+      stderr: '',
+    };
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'feishu', type: 'cli', config: { fetchCommand: 'x' },
+    });
+    await taskSources.syncTaskSource(sourceId);
+
+    // Upstream closes the task.
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([{ ref: 'T-1', title: '修复登录超时', status: 'closed' }]),
+      stderr: '',
+    };
+    await taskSources.syncTaskSource(sourceId);
+    const card = sqlite.listCards(boardId)[0];
+    expect(card.status).toBe('done');
+  });
+
+  it('reopens a done local card when the external task reopens', async () => {
+    const boardId = seedBoard();
+    // Import directly as done (terminal on arrival).
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([{ ref: 'T-2', title: '优化加载', status: 'done' }]),
+      stderr: '',
+    };
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'feishu', type: 'cli', config: { fetchCommand: 'x' },
+    });
+    await taskSources.syncTaskSource(sourceId);
+    expect(sqlite.listCards(boardId)[0].status).toBe('done');
+
+    // Upstream reopens it.
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([{ ref: 'T-2', title: '优化加载', status: 'in_progress' }]),
+      stderr: '',
+    };
+    await taskSources.syncTaskSource(sourceId);
+    const card = sqlite.listCards(boardId)[0];
+    expect(card.status).toBe('todo');
+  });
+});
+
+describe('sync failure backoff', () => {
+  it('defers a failing auto-import source beyond its base interval', async () => {
+    const boardId = seedBoard();
+    execState.respond = { code: 1, stdout: '', stderr: 'boom' };
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'flaky', type: 'cli',
+      config: { fetchCommand: 'flaky-cmd' }, auto_import: true, poll_interval_sec: 60,
+    });
+
+    const r1 = await taskSources.syncTaskSource(sourceId);
+    expect(r1.error).toBeTruthy();
+    taskSources.pollDueSources();
+    await new Promise(r => setTimeout(r, 50)); // failure counted async
+
+    // Base interval (60s) has NOT elapsed, and the backoff doubled it anyway —
+    // the source must not be due right after a failure.
+    const due = taskSources.getDueSources();
+    expect(due.map((x: any) => x.id)).not.toContain(sourceId);
+    expect(taskSources.getSyncFailureCount(sourceId)).toBe(1);
+  });
+});
+
 describe('local task-source connector (project memory → tasks)', () => {
   it('seeds one candidate card per remembered project', async () => {
     const boardId = seedBoard();

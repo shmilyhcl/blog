@@ -5,7 +5,7 @@
 import express from 'express';
 import {
   listTaskSources, createTaskSource, updateTaskSource, deleteTaskSource, getTaskSource,
-  getSetting,
+  getSetting, getCard, listChecklistItems,
 } from '../db/sqlite';
 import { listAgentExecutors } from '../integrations/agentExecutors';
 import { syncTaskSource } from '../integrations/taskSources';
@@ -138,7 +138,7 @@ router.post('/sources/:id/sync', async (req, res) => {
 // ─── Assistant chat (model-config LLM, optional external-KB grounding) ────
 
 router.post('/assistant/chat', async (req, res) => {
-  const { messages, useKnowledge } = req.body || {};
+  const { messages, useKnowledge, cardId } = req.body || {};
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: 'messages required' });
   }
@@ -157,8 +157,19 @@ router.post('/assistant/chat', async (req, res) => {
         contextBlock = formatKnowledgeBlock(kb, 2000);
       }
     }
-    const systemPrompt = getSetting('ragSystemPrompt', '') ||
+    let systemPrompt = getSetting('ragSystemPrompt', '') ||
       '你是开发工作台里的 AI 助手，熟悉本地项目与工作流，回答简洁、可执行。';
+
+    // Optional card context: lets the user ask "how should this card be
+    // decomposed?" with the card's real content grounding the answer.
+    if (cardId) {
+      const card = getCard(String(cardId));
+      if (card) {
+        const checklist = listChecklistItems(card.id).map((i: any) => `- [${i.done ? 'x' : ' '}] ${i.title}`).join('\n');
+        systemPrompt += `\n\n【当前讨论的看板卡片】\n标题：${card.title}\n描述：${card.description || '（无）'}${Array.isArray(card.acceptance) && card.acceptance.length ? `\n验收标准：${card.acceptance.join('；')}` : ''}${checklist ? `\n子任务：\n${checklist}` : ''}\n请结合这张卡片的实际内容回答。`;
+      }
+    }
+
     const prompt = contextBlock
       ? `${contextBlock}\n\n---\n\n用户问题：${recent[recent.length - 1].content}`
       : recent[recent.length - 1].content;

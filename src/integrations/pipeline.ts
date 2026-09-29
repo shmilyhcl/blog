@@ -18,11 +18,25 @@ import {
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
 import { pushCardUpdateToSource } from './taskSources';
+import { runVerification } from '../projectTooling';
+import { notifyFeishu } from './notify';
 
 export interface DecomposeResult {
   todos: string[];
   acceptance: string[];
   plan: string;
+  verifyCommand: string;
+}
+
+/** Guardrail for LLM-suggested verify commands: allow a single plain
+ *  project-tool invocation; reject chaining, redirection, interpreters and
+ *  anything destructive. */
+export function isSafeVerifyCommand(cmd: string): boolean {
+  if (!cmd || cmd.length > 200) return false;
+  if (/[;&|<>`$]/.test(cmd)) return false; // no chaining/redirect/substitution
+  if (/(^|\s)(sudo|rm|dd|mkfs|sh\b|bash\b|zsh\b|curl|wget|nc|ssh\b)/.test(cmd)) return false;
+  // must look like a known project tool invocation (word chars + optional flags)
+  return /^(npm|pnpm|yarn|make|mvn|gradle|pytest|python3? -m pytest|go|cargo|tsc|eslint|jest|vitest)\b/.test(cmd.trim());
 }
 
 /** Build project-memory context for a card (best-effort, may be empty). */
@@ -66,8 +80,9 @@ ${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${buildMemoryContext()}
 1. todos：3-8 个有序的实现步骤，每条一句话，可独立勾选完成
 2. acceptance：3-6 条可客观核验的验收标准（能明确回答"做没做到"）
 3. plan：一句话概括实现思路
+4. verifyCommand：如果存在一条能在项目目录里客观验证产出的 shell 命令（如 npm test、npm run build、pytest），给出它；没有合适命令则为 null
 
-只输出 JSON：{"todos": ["..."], "acceptance": ["..."], "plan": "..."}`;
+只输出 JSON：{"todos": ["..."], "acceptance": ["..."], "plan": "...", "verifyCommand": "npm test 或 null"}`;
 
   const raw = await callUnifiedLlm({
     systemInstruction: '你是资深技术负责人，负责把任务卡片拆解为可执行、可验收的粒度。',
@@ -79,6 +94,7 @@ ${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${buildMemoryContext()}
         todos: { type: Type.ARRAY, items: { type: Type.STRING } },
         acceptance: { type: Type.ARRAY, items: { type: Type.STRING } },
         plan: { type: Type.STRING },
+        verifyCommand: { type: Type.STRING, nullable: true },
       },
       required: ['todos', 'acceptance', 'plan'],
     },
@@ -88,6 +104,10 @@ ${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${buildMemoryContext()}
   const todos = Array.isArray(parsed.todos) ? parsed.todos.map(String).filter(Boolean).slice(0, 8) : [];
   const acceptance = Array.isArray(parsed.acceptance) ? parsed.acceptance.map(String).filter(Boolean).slice(0, 6) : [];
   const plan = typeof parsed.plan === 'string' ? parsed.plan : '';
+  // Objective verification: keep only simple single-process commands — reject
+  // anything with destructive/suspicious shapes before it ever runs.
+  const verifyCommandRaw = typeof parsed.verifyCommand === 'string' ? parsed.verifyCommand.trim() : '';
+  const verifyCommand = verifyCommandRaw && isSafeVerifyCommand(verifyCommandRaw) ? verifyCommandRaw : '';
 
   if (todos.length === 0 && acceptance.length === 0) {
     throw new Error('拆解结果为空（模型未返回有效的 todos/acceptance）');
@@ -103,11 +123,12 @@ ${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${buildMemoryContext()}
 
   updateCard(cardId, {
     acceptance,
+    verify_command: verifyCommand || null,
     status: card.status === 'backlog' ? 'todo' : card.status,
     description: plan && !card.description ? `**实现思路**：${plan}\n\n${card.description || ''}` : card.description,
   });
 
-  return { todos, acceptance, plan };
+  return { todos, acceptance, plan, verifyCommand };
 }
 
 export interface AcceptanceCriterionResult {
@@ -147,11 +168,29 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
 
   const logs = getLogs(runId);
   const finalResult = [...logs].reverse().find(l => l.sender === 'result' || l.sender === 'claude_text');
-  const evidence = (finalResult?.message || '').slice(0, 3000) || run.targetGoal.slice(0, 500);
+  let evidence = (finalResult?.message || '').slice(0, 3000) || run.targetGoal.slice(0, 500);
+
+  // Objective evidence first: actually run the card's verify command in the
+  // run's working directory when one is configured.
+  let objectiveBlock = '';
+  const verifyCommand: string | null = (card as any).verify_command || null;
+  if (verifyCommand && run.workingDir) {
+    const vr = await runVerification(run.workingDir, [verifyCommand]);
+    objectiveBlock = [
+      `客观验证命令：\`${verifyCommand}\`（在工作目录 ${run.workingDir} 执行）`,
+      `退出码：${vr.exitCode}（${vr.passed ? '通过' : '失败'}）`,
+      `输出：\n${vr.output.slice(0, 1500)}`,
+      vr.passed
+        ? '注意：验证命令通过是客观事实，涉及"测试/构建可通过"类标准时应据此判定。'
+        : '注意：验证命令失败是客观事实，涉及"测试/构建可通过"类标准必须判为未达成。',
+    ].join('\n');
+  } else if (verifyCommand && !run.workingDir) {
+    objectiveBlock = `客观验证命令 \`${verifyCommand}\` 未执行：本次运行没有工作目录。涉及"测试/构建可通过"类标准时按未验证处理，宁可打回。`;
+  }
 
   const raw = await callUnifiedLlm({
-    systemInstruction: '你是严格的验收员。逐条核对验收标准，只有全部满足才允许通过。宁可打回也不放过未达成的条目。',
-    prompt: `任务：${card.title}\n\n验收标准：\n${acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\n执行产出（Agent 结果摘要）：\n${evidence}\n\n逐条判断每条验收标准是否达成，只输出 JSON：{"results": [{"criterion": "...", "passed": true/false, "reason": "..."}], "summary": "一句话总结"}`,
+    systemInstruction: '你是严格的验收员。逐条核对验收标准，只有全部满足才允许通过。宁可打回也不放过未达成的条目。客观验证命令的结果优先于 Agent 的口头汇报。',
+    prompt: `任务：${card.title}\n\n验收标准：\n${acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\n执行产出（Agent 结果摘要）：\n${evidence}${objectiveBlock ? `\n\n=== 客观验证 ===\n${objectiveBlock}` : ''}\n\n逐条判断每条验收标准是否达成，只输出 JSON：{"results": [{"criterion": "...", "passed": true/false, "reason": "..."}], "summary": "一句话总结"}`,
     model: selectModelForTask('review'),
     schema: {
       type: Type.OBJECT,
@@ -213,6 +252,12 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
       });
       updateCard(cardId, { status: 'review' });
       await pushCardUpdateToSource({ ...card, status: 'review', agent_summary: `运行失败（${run.status}）` });
+      void notifyFeishu(`卡片执行失败：${card.title}`, [
+        `**卡片:** ${card.title}`,
+        `**Run:** ${runId}`,
+        `**状态:** ${run.status}`,
+        '请在看板中查看日志并决定是否重试。',
+      ], { success: false });
       return;
     }
 
@@ -235,6 +280,12 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
       });
       updateCard(cardId, { status: 'review' });
       await pushCardUpdateToSource({ ...card, status: 'review', agent_summary: `验收未通过：${verdict.failedCriteria.join('；')}` });
+      void notifyFeishu(`卡片验收未通过：${card.title}`, [
+        `**卡片:** ${card.title}`,
+        `**达标:** ${passCount}/${verdict.results.length}`,
+        `**未达成:** ${verdict.failedCriteria.join('；').slice(0, 300)}`,
+        '已在看板置为 review，可修复后重新派发。',
+      ], { success: false });
     }
   } catch (e: any) {
     // Never let acceptance plumbing break the watcher.
