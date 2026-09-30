@@ -86,7 +86,9 @@
 - **AI 会话** — 聊天抽屉双模式：开发助手（Claude CLI 连续会话，带工具执行）/ AI 会话（模型配置直聊，可选 MetaRag 知识库接地）；回答可**一键存为看板卡片**
 - **推送回看板 / 快捷键** — Agent 运行结果可一键推为卡片；`n` 新卡片、`/` 搜索、`s` 侧栏、`t` 时间线、`?` 帮助、`Esc` 关弹窗
 
-外部知识库（MetaRag）：在「知识库 → 设置」配置 `metarag_base_url`（可选 `metarag_api_key`、`metarag_kb_ids`）后，RAG 问答与卡片拆解将检索外部知识库；连接器 CLI 约定见数据源弹窗内说明（fetchCommand 输出 `[{ref,title,description,url}]` JSON）。
+外部知识库（MetaRag）：在「知识库 → 设置」配置 `metarag_base_url`（可选 `metarag_api_key`、`metarag_kb_ids`）后，RAG 问答与卡片拆解将检索外部知识库；连接器 CLI 约定见数据源弹窗内说明（fetchCommand 输出 `[{ref,title,description,url,status}]` JSON）。
+
+**验证指南**：各环节（LLM 拆解/验收、真实飞书、MetaRag、通知）的前置条件、操作步骤与预期结果见 [`docs/verification-runbook.md`](docs/verification-runbook.md)。
 
 ## 快速开始
 
