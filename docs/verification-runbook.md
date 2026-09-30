@@ -2,7 +2,9 @@
 
 > 目的：逻辑开发已完成（见 CHANGELOG 2026-09-28/09-30 两条目），本文档固化**待验证项**的前置条件、操作步骤与预期结果。新会话按此逐项验证即可，无需回溯上下文。
 >
-> 最后更新：2026-09-30 · 对应提交 `6dc55e4` · 单测 291/291 · tsc 零错误
+> 最后更新：2026-09-30（下午验证轮）· 对应提交 `6dc55e4`+`31da4ae` · 单测 291/291 ✅ · build ✅
+>
+> **2026-09-30 验证轮结果速览**：§1 拆解全链路 ✅ / 成功闭环 ⏸️ 被 LLM 配额阻塞；§2 preset 覆盖+向导+建源+错误路径 ✅ / 真实闭环 ⏸️ 待 task scope 授权；§3 ✅ **全链路通过**（环境已搭好，见 §3 复现步骤）；§4 ✅（webhook 真实送达）。详见各节「本轮结果」。
 
 ---
 
@@ -14,12 +16,12 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 # 打开 http://127.0.0.1:3992 → 工作看板
 ```
 
-| 外部条件 | 配置位置 | 状态（2026-09-30 探测） |
+| 外部条件 | 配置位置 | 状态（2026-09-30 下午复测） |
 |---|---|---|
-| LLM API Key（拆解/验收/会话必需） | 设置 → 任一供应商 key | ❌ 未配置 |
-| feishu-cli（真实飞书闭环） | 向导「一键安装」或手动装 | ❌ 未安装（默认命令是社区约定猜测，见 §2） |
-| MetaRag（知识库接地） | 启动服务 + `metarag_base_url` 等 settings | ❌ 服务未启动（源码在 `/Users/shmily/temp/MetaRag`，`uvicorn metarag.api.main:app --port 9000`） |
-| 飞书群机器人 webhook（通知） | settings `feishu_webhook_url` | ❌ 未配置 |
+| LLM API Key（拆解/验收/会话必需） | 设置 → 任一供应商 key | ⚠️ 已配 openai-api（agnes-2.0-flash），但**免费配额扛不住大 prompt**：拆解可过，run 监督循环（reviewRequirements 等大请求）持续 429 |
+| feishu CLI（真实飞书闭环） | 向导「一键安装」或手动装 | ⚠️ 本机实际 CLI 是 **lark-cli v1.0.96**（`/opt/homebrew/bin/lark-cli`），已装已授权基础身份，**缺 `task:task:read/write` scope**（§2 已写好 `sourcePreset_feishu` 覆盖，见下） |
+| MetaRag（知识库接地） | 启动服务 + `metarag_base_url` 等 settings | ❌ 仍不可用（`/Users/shmily/temp/MetaRag` 目录不存在，9000 未监听） |
+| 飞书群机器人 webhook（通知） | settings `feishu_webhook_url` | ✅ 已配置，实测推送成功（§4） |
 
 ---
 
@@ -37,6 +39,14 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 
 预期红线：验证命令未执行（无工作目录）时，judge prompt 应含「没有工作目录」，相关标准宁可打回。
 
+**本轮结果（2026-09-30）**：
+- ✅ **拆解全链路实测通过**：真实卡片「验证：Express /health 路由 + 测试」→ AI 拆解产出**待办 6 项**（写入 card_checklist）+ **验收标准 5 条**（写入 cards.acceptance）+ **verifyCommand=`npm test`**（通过 isSafeVerifyCommand 守卫）；拆解结果框、验收标准列表、项目目录、执行器检测（Claude Code 可用 / Codex、PI 未安装禁用）全部正确渲染。
+- ✅ **失败结算路径实测 4 次**：run failed（LLM 429）→ 卡片转 review、agent_summary「Agent 运行未成功（failed）」、画布失败 chip + 日志链接、详情弹窗出现「重试」按钮、webhook 收到「卡片执行失败」卡片（与 §4 同通路）。
+- ⏸️ **成功闭环（run 完成 → judgeAcceptance → npm test 真实执行 → 验收 x/y 达标 → done）未达成**：agnes 免费配额对监督循环的大 prompt 持续 429，claude 子进程从未启动。**待配额恢复或换付费 key 后重试**（卡片与拆解结果已就绪，弹窗点「重试」即可）。
+- 🐛 **新发现 bug A（高优）**：`llm.ts` 供应商 failover 把 openai-api（429×3）自动切到 `google-gemini`，而 genai 客户端复用 `.env.local` 的 `API_BASE_URL`（agnes OpenAI 网关，带 /v1）+ `selectedModel=agnes-2.0-flash`，拼出 `/v1/v1beta/models/agnes-2.0-flash:generateContent` → **404，且 provider 被持久切换后不再自愈**（需手动改回 settings）。跨协议 failover 应校验目标供应商配置自洽（key/协议/模型名匹配），否则宁可不切。
+- 🐛 **新发现 bug B（低优，UI）**：`BoardCard.tsx:213` 验收未执行（acceptance_results 为空）时徽标显示 `✓ 5`（标准总数），视觉上像"5 条全过"，run 失败场景有误导；应显示如 `● 5 条待验收`。
+- 🐛 **新发现 bug C（低优，UI）**：详情弹窗内点「AI 拆解」后，子任务计数与清单不即时刷新（显示 0/0），关闭重开才显示 0/6；拆解成功后应 refetch 或本地合并。
+
 ## 2. 真实飞书闭环（最大待验证项）
 
 **覆盖逻辑**：向导三步（安装→扫码/在线授权→建源）、同步导入、增量更新、**状态回流**（外部关闭→本地归档；外部重开→重新打开；终态导入直达 done）、回写（updateCommandTemplate）、失败指数退避。
@@ -44,6 +54,16 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 ⚠️ **前置事实**：默认预设按社区 `feishu-cli` 约定写，**未经真实 CLI 验证**。两条路径二选一：
 - **A（CLI 路径）**：确认你实际使用的飞书 CLI，若与默认不同，在 settings 写 `sourcePreset_feishu` 覆盖 `binary/installCommand/authLoginCommand/authStatusCommand/fetchCommandTemplate/updateCommandTemplate`（向导卡有提示文案）；然后走向导：一键安装 → 扫码授权（二维码/在线授权按钮）→ 一键建源 → 立即同步；
 - **B（开放平台 API 直连）**：若 CLI 方案不合用，需要新写一个 `feishu` 类型连接器（app_id/app_secret → tenant_access_token → 任务 API），向导 UI 复用——这是代码工作，不是纯验证。
+
+**本轮结果（2026-09-30，路径 A）**：
+- ✅ **`sourcePreset_feishu` 覆盖已写入 system_settings**（lark-cli 版命令模板，可继续用或调整）：
+  - `binary=lark-cli`、`authStatusCommand=lark-cli auth status`（exit 0=已授权）、`authLoginCommand=lark-cli auth login --domain task`；
+  - `fetchCommandTemplate`：`lark-cli task +get-my-tasks --format json -q '<jq 映射 ref/title/description/url/status>'`（jq 表达式含 completed_at→completed 推断，**字段名待授权后实测校准**——飞书任务字段预期为 id/summary/description/completed_at）；
+  - `updateCommandTemplate`：shell 分支——`{status}=completed` → `lark-cli task +complete --task-id <剥前缀ref>`，否则 `+comment` 回写摘要。**注意**：连接器传入的 `{ref}` 是 `sourceId:taskId` 前缀格式（taskSources.ts 有意为之），模板内用 `${ref##*:}` 剥前缀兼容。
+- ✅ **向导 UI 实测**：preset 覆盖生效后，向导三步显示「已安装 lark-cli → 已授权 → 一键创建数据源（可用）」；一键建源成功（源出现在列表，fetchCommand 正确，自动导入 300s 勾选）。
+- ✅ **错误路径实测**：缺 task scope 时「立即同步」→ toast「同步失败：fetchCommand 退出码 3 …missing required scope(s): task:task:read」+ `last_sync_status` 记录 error + 时间戳。（轮询间隔翻倍需长时观察日志，逻辑已有单测。）
+- ⏸️ **真实闭环（导入/增量/状态回流/回写）待用户授权 task scope**：`lark-cli` 当前身份缺 `task:task:read`/`task:task:write`。授权后验证顺序：① 手动跑一次 fetchCommand 校准 jq 字段名 → ② 立即同步 → 卡片出现（⬇导入）→ ③ lark-cli 侧改任务标题再同步 → 原地更新 → ④ lark-cli `task +complete` → 同步 → 本地卡 done；`task +reopen` → 回 todo → ⑤ 派发一张卡 run 结束 → 确认 updateCommandTemplate 回写（+complete 或 +comment）。
+- 📌 设计备注（非 bug 但值得知晓）：`{ref}` 带前缀是 `taskSources.test.ts` 固化的契约；若未来改代码，建议 connector 层剥离前缀传原始 id，模板可简化。
 
 验证要点：
 - fetchCommand 输出 `[{ref,title,description,url,status}]` → 卡片出现在画布（⬇导入徽标）；
@@ -58,11 +78,34 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 
 步骤：启动 MetaRag（9000）→ settings 配 `metarag_base_url=http://127.0.0.1:9000`（可选 `metarag_api_key`、`metarag_kb_ids`）→ AI 会话切「模型会话」开「知识库」提问 → 确认回答引用了库内内容（响应 `grounded:true`）；AI 拆解时确认 prompt 注入了【外部知识库参考】。
 
+**本轮结果（2026-09-30）**：✅ **全链路验证通过**（含 UI）。环境已在本机搭好并保持运行：
+
+**环境搭建（复现步骤）**：
+1. MetaRag 位于 `/Users/shmily/tmp/MetaRag`（用户 clone）；`.venv`（pyenv 3.11.10）已 `pip install -e .` + `sqlalchemy[asyncio]`；
+2. embedding 用 **ollama**（`brew install ollama` + `ollama serve` + 已拉 `nomic-embed-text` / `qwen2.5:1.5b`）；LLM 走 MetaRag 内置 **本地 qwen2.5:1.5b**（agnes 免费档 RPM≈1/min 扛不住多调用链路，见坑③）；
+3. 模型配置的真源是 `storage/metarag.db` 的 `system_config` 表（**覆盖 config.yaml**，坑②），当前 llm=ollama/qwen2.5:1.5b、embedding=ollama/nomic-embed-text；
+4. 启动：`cd /Users/shmily/tmp/MetaRag && .venv/bin/uvicorn metarag.api.main:app --host 127.0.0.1 --port 9000`；测试库 `kb_331d503e83fd`（「看板验证库」，含《星尘号登船指南》虚构文档）；
+5. 看板 settings 已配 `metarag_base_url=http://127.0.0.1:9000`。
+
+**验证结果**：
+- ✅ `queryExternalKnowledge` 直调：答案 + references + `formatKnowledgeBlock` 注入块（【外部知识库参考】+来源片段）全部正确；
+- ✅ AI 会话 UI：「AI 会话（模型配置）」→ 开「知识库」→ 提问 → 回答精确复述库内宠物政策（航空箱、行李架下、大型动物不承运）；错误路径也正确（429 时 UI 明确显示调用失败信息）；
+- ✅ **AI 拆解注入（决定性证据）**：卡片「核对星尘号宠物登船须知要点」拆解出的验收标准包含「45分钟/5分钟」「20公斤+随身背包」「15星币/公斤」——星尘号为虚构渡轮，这些数字只能来自知识库文档，证明 pipeline.ts:69 拆解增强注入生效。
+
+**踩坑记录（重要）**：
+1. **文档上传的 KB 关联表单字段是 `kb_ids`**，不是 API.md 里写的 `knowledge_base_ids`（用错会被静默忽略，`document_knowledge_bases` 表留空 → 按 KB 检索永远零命中）；
+2. **模型配置真源是 DB 不是 config.yaml**：首次启动会把模型配置快照进 `system_config` 表并在之后每次启动覆盖 YAML；改 YAML 不生效，要用 `PUT /api/model/config`（注意它会探活，ollama 会被误判 404 拒绝）或直接改 DB 后重启；
+3. **agnes 免费档 RPM≈1/min**：单发请求都通，但「检索+作答」「MetaRag+看板」这类短时双调用必 429——这是配额问题非代码 bug。让 MetaRag 用本地 LLM 后链路只剩 1 次 agnes 调用，即可稳定通过；
+4. **MetaRag 上游 bug（已本地修复，未提交）**：`metarag/model_adapter/llm/ollama_llm.py` 把 `/api/generate` 的载荷（`prompt` 字段）发给了 `/api/chat` 端点，ollama 收不到 messages 只返回空 → RAG 答案为空串。修复：两处 URL 改为 `/api/generate`。**建议向上游提 PR**；
+5. 已知边界：本地 qwen2.5:1.5b 对措辞敏感（问「带猫」检索不到宠物段，问「宠物」正常）；换正式 DashScope key + text-embedding-v3/qwen-max 可整体提升检索与生成质量。
+
 ## 4. 飞书通知
 
 **覆盖逻辑**：`integrations/notify.ts` 复用 `feishu_webhook_url`；验收未通过/run 失败时推送卡片卡片名、达标比、未达成条目。
 
 步骤：配 webhook → 派发一张必然失败/验收不通过的卡片 → 群里应收到 ⚠️ 卡片消息（Run 完成通知走 agentRunner 原有通道，同一配置）。
+
+**本轮结果（2026-09-30）**：✅ 两层实测通过——① `notifyFeishu` 直调真实 webhook 返回成功（⚠️ 卡片格式送达配置群）；② §1 的 4 次 run 失败经 pipeline 触发「卡片执行失败」推送（同一通路）。触发 wiring 另有单测（pipeline.test.ts）。
 
 ## 5. 已完成、无需重复验证（本轮实测背书）
 
