@@ -13,13 +13,16 @@ import BoardChatDrawer from './BoardChatDrawer';
 import SourcesModal from './SourcesModal';
 import ShortcutsHelp from './ShortcutsHelp';
 import { showToast } from '../feedback';
+import { pickDefaultSprintId } from './sprintHelpers';
 import type { BoardAgentType, Card, CardStatus } from '../../types';
 
 export default function BoardWorkspace() {
   const { boards, activeBoard, activeBoardId, setActiveBoardId,
           createBoard, updateBoard, deleteBoard, loading } = useBoards();
   const { cards, createCard, updateCard, deleteCard, saveLayout, refresh } = useCards(activeBoardId);
-  const { sprints } = useSprints(activeBoardId);
+  // 单一 useSprints 实例：卡片迭代下拉与 SprintSidebar 共享同一份数据，
+  // 侧栏建/激活迭代后画布下拉即时同步。
+  const { sprints, createSprint, activateSprint, completeSprint } = useSprints(activeBoardId);
   const { stats } = useBoardStats(activeBoardId);
   const [editingCard, setEditingCard] = useState<Card | null>(null);
   const [selectedSprintId, setSelectedSprintId] = useState<string | null>(null);
@@ -38,12 +41,23 @@ export default function BoardWorkspace() {
 
   const handleAddCard = useCallback(async (title: string) => {
     try {
-      await createCard({ title, sprint_id: selectedSprintId ?? undefined });
+      // Sidebar filter selection wins; otherwise the board's enabled (active)
+      // sprint; otherwise Backlog.
+      await createCard({ title, sprint_id: pickDefaultSprintId(selectedSprintId, sprints) });
       showToast('卡片已创建', 'success');
     } catch (err: any) {
       showToast(`创建卡片失败：${err?.message || err}`, 'error');
     }
-  }, [createCard, selectedSprintId]);
+  }, [createCard, selectedSprintId, sprints]);
+
+  const handleCardSprint = useCallback(async (card: Card, sprintId: string | null) => {
+    if ((card.sprint_id || null) === sprintId) return;
+    try {
+      await updateCard(card.id, { sprint_id: sprintId });
+    } catch (err: any) {
+      showToast(`迭代更新失败：${err?.message || err}`, 'error');
+    }
+  }, [updateCard]);
 
   const handleCardStatus = useCallback(async (card: Card, status: CardStatus) => {
     if (card.status === status) return;
@@ -260,6 +274,8 @@ export default function BoardWorkspace() {
               onStatusChange={handleCardStatus}
               onInlineSave={handleInlineSave}
               onDispatch={handleQuickDispatch}
+              sprints={sprints}
+              onSprintChange={handleCardSprint}
               isFiltered={isFiltered}
               onClearFilter={clearAllFilters}
               onAddClick={focusNewCard}
@@ -274,6 +290,10 @@ export default function BoardWorkspace() {
             boardId={activeBoard.id}
             onSprintSelect={setSelectedSprintId}
             selectedSprintId={selectedSprintId}
+            sprints={sprints}
+            createSprint={createSprint}
+            activateSprint={activateSprint}
+            completeSprint={completeSprint}
           />
         )}
       </div>

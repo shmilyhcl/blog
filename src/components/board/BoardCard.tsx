@@ -1,8 +1,9 @@
 import React, { useRef, useState } from 'react';
 import { Pencil, Trash2, GripHorizontal, Rocket, Loader2 } from 'lucide-react';
-import type { Card, CardStatus } from '../../types';
+import type { Card, CardStatus, Sprint } from '../../types';
 import AgentStatusChip from './AgentStatusChip';
 import { confirmDialog, showToast } from '../feedback';
+import { orderSprintsForSelect, sprintOptionLabel } from './sprintHelpers';
 
 export const STATUS_ORDER: CardStatus[] = ['backlog', 'todo', 'in_progress', 'review', 'done'];
 
@@ -18,6 +19,10 @@ interface Props {
   onInlineSave?: (id: string, patch: Partial<Card>) => Promise<void> | void;
   /** One-click dispatch to the default agent (board executor + working dir). */
   onDispatch?: (card: Card) => Promise<void> | void;
+  /** Board sprints — enables the quick sprint dropdown on the card. */
+  sprints?: Sprint[];
+  /** Sprint reassignment from the card's dropdown (null → Backlog). */
+  onSprintChange?: (card: Card, sprintId: string | null) => void;
 }
 
 const STATUS_STYLES: Record<string, string> = {
@@ -36,10 +41,19 @@ const PRIORITY_COLORS: Record<number, string> = {
   4: 'border-l-red-500',
 };
 
-export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onInlineSave, onDispatch }: Props) {
+/** Badge palette by the sprint's own status — matches SprintSidebar's StatusBadge. */
+const SPRINT_STYLES: Record<string, string> = {
+  active: 'bg-indigo-100 text-indigo-700',
+  planned: 'bg-slate-100 text-slate-600',
+  completed: 'bg-emerald-100 text-emerald-700',
+};
+
+export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onInlineSave, onDispatch, sprints, onSprintChange }: Props) {
   const [editing, setEditing] = useState<'title' | 'desc' | null>(null);
   const [draft, setDraft] = useState('');
   const descAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  const orderedSprints = sprints && sprints.length > 0 ? orderSprintsForSelect(sprints) : null;
+  const currentSprint = orderedSprints?.find(s => s.id === card.sprint_id) || null;
 
   const handleDelete = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -184,10 +198,32 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
           >
             {card.status.replace('_', ' ')}
           </button>
-          {card.sprint_id && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
-              Sprint
-            </span>
+          {orderedSprints && onSprintChange && (
+            <select
+              value={card.sprint_id || ''}
+              onMouseDown={e => e.stopPropagation()}
+              onClick={e => e.stopPropagation()}
+              onDoubleClick={e => e.stopPropagation()}
+              onChange={(e) => {
+                e.stopPropagation();
+                onSprintChange(card, e.target.value || null);
+              }}
+              className={`text-[10px] px-1.5 py-0.5 rounded font-medium cursor-pointer border-none appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-300 ${
+                currentSprint
+                  ? SPRINT_STYLES[currentSprint.status] || SPRINT_STYLES.planned
+                  : 'bg-slate-50 text-slate-400 border border-dashed border-slate-300'
+              }`}
+              title={
+                currentSprint
+                  ? `迭代：${currentSprint.title}${currentSprint.start_date || currentSprint.end_date ? `（${currentSprint.start_date || '?'} → ${currentSprint.end_date || '?'}）` : ''}，点击切换`
+                  : '未归属迭代，点击选择（Backlog）'
+              }
+            >
+              <option value="">＋ 迭代</option>
+              {orderedSprints.map(s => (
+                <option key={s.id} value={s.id}>{sprintOptionLabel(s)}</option>
+              ))}
+            </select>
           )}
           {card.source && card.source !== 'local' && (
             <span

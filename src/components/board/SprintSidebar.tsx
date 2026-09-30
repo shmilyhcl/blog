@@ -1,18 +1,26 @@
 import { useState } from 'react';
-import { useSprints } from './hooks/useSprints';
 import { useBoardStats } from './hooks/useBoardStats';
 import { Play, CheckCircle2, Calendar, Plus } from 'lucide-react';
 import { showToast } from '../feedback';
 import type { Sprint, SprintStatus } from '../../types';
 
+/**
+ * Sprint 数据与操作由父组件（BoardWorkspace）经 props 注入——看板内
+ * 单一 useSprints 实例，避免侧栏与画布各持一份过期副本（卡片迭代下拉
+ * 依赖同一份 sprints）。
+ */
 export default function SprintSidebar({
   boardId, onSprintSelect, selectedSprintId,
+  sprints, createSprint, activateSprint, completeSprint,
 }: {
   boardId: string;
   onSprintSelect?: (id: string | null) => void;
   selectedSprintId?: string | null;
+  sprints: Sprint[];
+  createSprint: (input: { title?: string; start_date?: string | null; end_date?: string | null }) => Promise<unknown>;
+  activateSprint: (id: string) => Promise<unknown>;
+  completeSprint: (id: string) => Promise<unknown>;
 }) {
-  const { sprints, createSprint, activateSprint, completeSprint } = useSprints(boardId);
   const { stats } = useBoardStats(boardId);
   const [showForm, setShowForm] = useState(false);
   const [title, setTitle] = useState('');

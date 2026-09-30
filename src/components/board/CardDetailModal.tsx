@@ -6,6 +6,7 @@ import type { Board, Card, Sprint } from '../../types';
 import { useCardDispatch } from './hooks/useCardDispatch';
 import { useCardChecklist } from './hooks/useCardChecklist';
 import { confirmDialog, showToast } from '../feedback';
+import { orderSprintsForSelect, sprintOptionLabel } from './sprintHelpers';
 
 interface AgentInfo {
   id: string; name: string; available: boolean; deep: boolean; description: string;
@@ -249,8 +250,8 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
               <label className="text-xs text-slate-500">Sprint</label>
               <select value={sprintId} onChange={e => setSprintId(e.target.value)} className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full">
                 <option value="">Backlog（无 Sprint）</option>
-                {sprints.map(s => (
-                  <option key={s.id} value={s.id}>{s.title || '未命名'}</option>
+                {orderSprintsForSelect(sprints).map(s => (
+                  <option key={s.id} value={s.id}>{sprintOptionLabel(s)}</option>
                 ))}
               </select>
             </div>

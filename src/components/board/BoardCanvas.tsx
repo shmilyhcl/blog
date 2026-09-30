@@ -4,7 +4,7 @@ import { ResponsiveGridLayout, useContainerWidth, verticalCompactor } from 'reac
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import BoardCard from './BoardCard';
-import type { Card, CardStatus } from '../../types';
+import type { Card, CardStatus, Sprint } from '../../types';
 
 interface LayoutItem {
   i: string;
@@ -22,13 +22,16 @@ interface Props {
   onStatusChange?: (card: Card, status: CardStatus) => void;
   onInlineSave?: (id: string, patch: Partial<Card>) => Promise<void> | void;
   onDispatch?: (card: Card) => Promise<void> | void;
+  /** Board sprints — enables the quick sprint dropdown on cards. */
+  sprints?: Sprint[];
+  onSprintChange?: (card: Card, sprintId: string | null) => void;
   /** 筛选条件生效中：空结果应提示“无匹配”而不是“没有卡片” */
   isFiltered?: boolean;
   onClearFilter?: () => void;
   onAddClick?: () => void;
 }
 
-export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDeleteCard, onStatusChange, onInlineSave, onDispatch, isFiltered, onClearFilter, onAddClick }: Props) {
+export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDeleteCard, onStatusChange, onInlineSave, onDispatch, sprints, onSprintChange, isFiltered, onClearFilter, onAddClick }: Props) {
   const { width, containerRef, mounted } = useContainerWidth();
 
   const layout: LayoutItem[] = useMemo(() => cards.map(c => ({
@@ -114,6 +117,8 @@ export default function BoardCanvas({ cards, onLayoutChange, onEditCard, onDelet
                 onStatusChange={onStatusChange}
                 onInlineSave={onInlineSave}
                 onDispatch={onDispatch}
+                sprints={sprints}
+                onSprintChange={onSprintChange}
               />
             </div>
           ))}
