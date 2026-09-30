@@ -44,6 +44,7 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 - ✅ **失败结算路径实测 4 次**：run failed（LLM 429）→ 卡片转 review、agent_summary「Agent 运行未成功（failed）」、画布失败 chip + 日志链接、详情弹窗出现「重试」按钮、webhook 收到「卡片执行失败」卡片（与 §4 同通路）。
 - ⏸️ **成功闭环（run 完成 → judgeAcceptance → npm test 真实执行 → 验收 x/y 达标 → done）未达成**：agnes 免费配额对监督循环的大 prompt 持续 429，claude 子进程从未启动。**待配额恢复或换付费 key 后重试**（卡片与拆解结果已就绪，弹窗点「重试」即可）。
 - 🐛 **新发现 bug A（高优）**：`llm.ts` 供应商 failover 把 openai-api（429×3）自动切到 `google-gemini`，而 genai 客户端复用 `.env.local` 的 `API_BASE_URL`（agnes OpenAI 网关，带 /v1）+ `selectedModel=agnes-2.0-flash`，拼出 `/v1/v1beta/models/agnes-2.0-flash:generateContent` → **404，且 provider 被持久切换后不再自愈**（需手动改回 settings）。跨协议 failover 应校验目标供应商配置自洽（key/协议/模型名匹配），否则宁可不切。
+  **✅ 已修复（2026-09-30 三轮）**：failover 限制在同协议家族内且仅选已配置备选，无备选不切换；含 3 个死锁场景单测。见 CHANGELOG「2026-09-30（三）」。
 - 🐛 **新发现 bug B（低优，UI）**：`BoardCard.tsx:213` 验收未执行（acceptance_results 为空）时徽标显示 `✓ 5`（标准总数），视觉上像"5 条全过"，run 失败场景有误导；应显示如 `● 5 条待验收`。
 - 🐛 **新发现 bug C（低优，UI）**：详情弹窗内点「AI 拆解」后，子任务计数与清单不即时刷新（显示 0/0），关闭重开才显示 0/6；拆解成功后应 refetch 或本地合并。
 

@@ -85,16 +85,35 @@ function isProviderConfigured(provider: string): boolean {
   return !!(getSetting(meta.keySetting, '') || process.env[`${meta.keySetting.toUpperCase()}`]);
 }
 
-/** Next provider after `current` that actually has an API key configured. */
-export function getFallbackProvider(): string {
+/**
+ * OpenAI-compatible providers (chat/completions) each carry their own settings
+ * key + base URL, so switching among them is self-consistent. google-gemini
+ * speaks the GenAI protocol and builds its endpoint from env (API_BASE_URL)
+ * with its own model family — falling back to it from an OpenAI-compatible
+ * provider produces mismatched URL/model requests that 404 and never recover
+ * (runbook 2026-09-30 bug A), so it is never a fallback TARGET from that side.
+ */
+const OPENAI_COMPATIBLE_ORDER = ['openai-api', 'deepseek-api', 'openrouter-api', 'dashscope-api'];
+
+/**
+ * Next configured provider after the current one within a compatible protocol
+ * family. Returns null when no viable fallback exists — callers then keep the
+ * current provider (its failures surface honestly, e.g. 429, instead of
+ * dead-switching to an unusable one).
+ */
+export function getFallbackProvider(): string | null {
   const current = getSetting('selectedProvider', 'google-gemini');
-  const order = ['openai-api', 'deepseek-api', 'openrouter-api', 'dashscope-api', 'google-gemini'];
-  const start = Math.max(order.indexOf(current), 0);
-  for (let i = 1; i <= order.length; i++) {
-    const candidate = order[(start + i) % order.length];
+  if (current === 'google-gemini') {
+    // GenAI → OpenAI-compatible is safe: each candidate has its own key/URL.
+    return OPENAI_COMPATIBLE_ORDER.find(p => isProviderConfigured(p)) ?? null;
+  }
+  const idx = OPENAI_COMPATIBLE_ORDER.indexOf(current);
+  if (idx === -1) return null; // unknown provider — nothing to fall back to
+  for (let i = 1; i < OPENAI_COMPATIBLE_ORDER.length; i++) {
+    const candidate = OPENAI_COMPATIBLE_ORDER[(idx + i) % OPENAI_COMPATIBLE_ORDER.length];
     if (isProviderConfigured(candidate)) return candidate;
   }
-  return 'google-gemini';
+  return null; // no other configured OpenAI-compatible provider — stay put
 }
 
 /**
@@ -117,7 +136,10 @@ export function handleLlmFailure(failedProvider: string): string | null {
   const current = getSetting('selectedProvider', 'google-gemini');
   if (current !== failedProvider) return null; // someone else already switched
   const fallback = getFallbackProvider();
-  if (fallback === failedProvider) return null;
+  if (!fallback || fallback === failedProvider) {
+    console.warn(`[LLM] Provider "${failedProvider}" failed ${MAX_LLM_FAILURES_BEFORE_FALLBACK}x — no compatible fallback configured, staying put`);
+    return null;
+  }
   setSetting('selectedProvider', fallback);
   console.warn(`[LLM] Provider "${failedProvider}" failed ${MAX_LLM_FAILURES_BEFORE_FALLBACK}x — switching to "${fallback}"`);
   return fallback;

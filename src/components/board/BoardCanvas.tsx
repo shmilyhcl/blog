@@ -17,7 +17,7 @@ interface LayoutItem {
 interface Props {
   cards: Card[];
   onLayoutChange: (items: Array<{ id: string; grid_x: number; grid_y: number; grid_w: number; grid_h: number }>) => void;
-  onEditCard: (card: Card) => void;
+  onEditCard: (card: Card, opts?: { openLogs?: boolean }) => void;
   onDeleteCard: (id: string) => Promise<void> | void;
   onStatusChange?: (card: Card, status: CardStatus) => void;
   onInlineSave?: (id: string, patch: Partial<Card>) => Promise<void> | void;

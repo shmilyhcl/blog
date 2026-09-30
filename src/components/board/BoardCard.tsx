@@ -12,7 +12,7 @@ const nextStatus = (s: CardStatus): CardStatus =>
 
 interface Props {
   card: Card;
-  onEdit: (card: Card) => void;
+  onEdit: (card: Card, opts?: { openLogs?: boolean }) => void;
   onDelete: (id: string) => Promise<void> | void;
   onStatusChange?: (card: Card, status: CardStatus) => void;
   /** Inline edit on the canvas: click title/description, autosaves on blur/Enter. */
@@ -101,7 +101,7 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
       <div className="card-drag-handle flex items-center justify-between px-2 py-1 bg-slate-50 border-b border-slate-100 cursor-move">
         <GripHorizontal className="w-3.5 h-3.5 text-slate-400" />
         <div className="flex items-center gap-1">
-          <AgentStatusChip status={card.agent_status} runId={card.agent_run_id} />
+          <AgentStatusChip status={card.agent_status} runId={card.agent_run_id} onOpenLogs={() => onEdit(card, { openLogs: true })} />
           {onDispatch && (
             card.agent_status === 'running' ? (
               <span className="p-1 text-blue-500" title="Agent 执行中…">

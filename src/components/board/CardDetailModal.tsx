@@ -20,12 +20,16 @@ const SENDER_TONES: Record<string, string> = {
   assistant: 'text-slate-800',
 };
 
-function LogList({ logs, tone }: { logs: Array<{ sender?: string; message?: string; timestamp?: string }>; tone?: 'error' }) {
+function LogList({ logs, tone, autoScroll }: { logs: Array<{ sender?: string; message?: string; timestamp?: string }>; tone?: 'error'; autoScroll?: boolean }) {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (autoScroll && boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;
+  }, [logs, autoScroll]);
   if (logs.length === 0) {
     return <div className="mt-2 text-slate-400 italic text-[11px]">（无日志）</div>;
   }
   return (
-    <div className="mt-2 max-h-64 overflow-auto bg-slate-900 text-slate-100 rounded p-2 font-mono text-[11px] leading-snug">
+    <div ref={boxRef} className="mt-2 max-h-64 overflow-auto bg-slate-900 text-slate-100 rounded p-2 font-mono text-[11px] leading-snug">
       {logs.map((l, i) => {
         const sender = l.sender ?? '';
         const color = tone === 'error' && sender === 'error' ? 'text-rose-400' : (SENDER_TONES[sender] ?? 'text-slate-300');
@@ -44,13 +48,16 @@ interface Props {
   card: Card;
   board: Board;
   sprints: Sprint[];
+  /** Opened via a 日志 affordance — auto-expand the run's logs (live stream
+   *  while running, expanded details once finished). */
+  autoOpenLogs?: boolean;
   onClose: () => void;
   onSave: (patch: Partial<Card>) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onUpdateBoard?: (patch: { working_dir?: string | null }) => Promise<void>;
 }
 
-export default function CardDetailModal({ card, board, sprints, onClose, onSave, onDelete, onUpdateBoard }: Props) {
+export default function CardDetailModal({ card, board, sprints, autoOpenLogs, onClose, onSave, onDelete, onUpdateBoard }: Props) {
   const [title, setTitle] = useState(card.title);
   const [description, setDescription] = useState(card.description || '');
   const [status, setStatus] = useState(card.status);
@@ -194,6 +201,43 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
       setLogsLoading(false);
     }
   };
+
+  // ── Live run logs ─────────────────────────────────────────────────────────
+  // While the run is executing, poll its log stream so the modal shows
+  // progress instead of a black box; once the run leaves `running`, the last
+  // live snapshot seeds the finished-state details section (no refetch).
+  const [liveLogs, setLiveLogs] = useState<Array<{ sender?: string; message?: string; timestamp?: string }> | null>(null);
+  useEffect(() => {
+    if (agentStatus !== 'running') return;
+    let alive = true;
+    const tick = async () => {
+      const ls = await fetchLogs();
+      if (alive && ls) setLiveLogs(ls);
+    };
+    void tick();
+    const timer = setInterval(tick, 3000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [agentStatus, fetchLogs]);
+
+  useEffect(() => {
+    if (agentStatus !== 'running' && liveLogs) {
+      setLogs(prev => prev ?? liveLogs);
+    }
+  }, [agentStatus, liveLogs]);
+
+  // 日志 affordance entry: auto-expand the finished-state details (running
+  // state renders the live stream unconditionally, nothing to expand).
+  const completedDetailsRef = useRef<HTMLDetailsElement | null>(null);
+  const failedDetailsRef = useRef<HTMLDetailsElement | null>(null);
+  useEffect(() => {
+    if (!autoOpenLogs) return;
+    if (agentStatus !== 'completed' && agentStatus !== 'failed') return;
+    const el = agentStatus === 'failed' ? failedDetailsRef.current : completedDetailsRef.current;
+    if (el && !el.open) {
+      el.open = true;
+      void handleToggleLogs(true);
+    }
+  }, [autoOpenLogs, agentStatus]);
 
   const doneCount = items.filter(i => i.done).length;
 
@@ -450,10 +494,17 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
               </button>
             )}
             {agentStatus === 'running' && (
-              <div className="text-xs text-blue-700 flex items-center gap-2">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>执行中…</span>
-                <a href="#/console" className="underline">查看日志</a>
+              <div className="text-xs text-blue-700 space-y-1">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>执行中…</span>
+                  <span className="text-slate-400">
+                    {liveLogs && liveLogs.length > 0 ? `日志 ${liveLogs.length} 条 · 每 3s 刷新` : '等待首批日志…'}
+                  </span>
+                </div>
+                {liveLogs && liveLogs.length > 0 && (
+                  <LogList logs={liveLogs} autoScroll />
+                )}
               </div>
             )}
             {agentStatus === 'completed' && (
@@ -466,7 +517,7 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
                     {agentSummary}
                   </div>
                 )}
-                <details onToggle={e => handleToggleLogs((e.target as HTMLDetailsElement).open)} className="group">
+                <details ref={completedDetailsRef} onToggle={e => handleToggleLogs((e.target as HTMLDetailsElement).open)} className="group">
                   <summary className="cursor-pointer text-indigo-600 hover:text-indigo-800 select-none">
                     {logsLoading ? '加载日志…' : '查看完整日志'}
                   </summary>
@@ -487,7 +538,7 @@ export default function CardDetailModal({ card, board, sprints, onClose, onSave,
                     {agentSummary}
                   </div>
                 )}
-                <details onToggle={e => handleToggleLogs((e.target as HTMLDetailsElement).open)} className="group">
+                <details ref={failedDetailsRef} onToggle={e => handleToggleLogs((e.target as HTMLDetailsElement).open)} className="group">
                   <summary className="cursor-pointer text-rose-600 hover:text-rose-800 select-none">
                     {logsLoading ? '加载日志…' : '查看完整日志'}
                   </summary>

@@ -124,4 +124,39 @@ describe('provider failover (handleLlmFailure / getFallbackProvider)', () => {
     expect(fallback).not.toBe('google-gemini');
     expect(fallback).toBe('deepseek-api');
   });
+
+  it('returns null instead of google-gemini when no OpenAI-compatible fallback is configured (404-deadlock guard)', () => {
+    // The production incident shape: GEMINI_API_KEY present in env but
+    // API_BASE_URL points at an OpenAI gateway — gemini protocol can't run
+    // there, so it must not be chosen as a fallback target.
+    process.env.GEMINI_API_KEY = 'gemini-key';
+    mockGetSetting.mockImplementation((key: string) => {
+      if (key === 'selectedProvider') return 'openai-api';
+      if (key === 'openai_api_key') return 'sk-current';
+      return '';
+    });
+    expect(getFallbackProvider()).toBeNull();
+  });
+
+  it('does not switch providers at the threshold when no viable fallback exists', () => {
+    process.env.GEMINI_API_KEY = 'gemini-key';
+    mockGetSetting.mockImplementation((key: string) => {
+      if (key === 'selectedProvider') return 'openai-api';
+      if (key === 'openai_api_key') return 'sk-current';
+      return '';
+    });
+    handleLlmFailure('openai-api');
+    handleLlmFailure('openai-api');
+    expect(handleLlmFailure('openai-api')).toBeNull();
+    expect(mockSetSetting).not.toHaveBeenCalled();
+  });
+
+  it('returns null for google-gemini current provider when no OpenAI-compatible provider is configured', () => {
+    mockGetSetting.mockImplementation((key: string) => {
+      if (key === 'selectedProvider') return 'google-gemini';
+      if (key === 'google_api_key') return 'gemini-key';
+      return '';
+    });
+    expect(getFallbackProvider()).toBeNull();
+  });
 });

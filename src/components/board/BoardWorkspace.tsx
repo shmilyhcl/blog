@@ -25,6 +25,9 @@ export default function BoardWorkspace() {
   const { sprints, createSprint, activateSprint, completeSprint } = useSprints(activeBoardId);
   const { stats } = useBoardStats(activeBoardId);
   const [editingCard, setEditingCard] = useState<Card | null>(null);
+  /** Set when the detail modal was opened via a 日志 affordance — the modal
+   *  auto-expands (or live-streams) the run's logs on mount. */
+  const [editingOpenLogs, setEditingOpenLogs] = useState(false);
   const [selectedSprintId, setSelectedSprintId] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>(EMPTY_FILTER);
   const [showSidebar, setShowSidebar] = useState(true);
@@ -34,6 +37,11 @@ export default function BoardWorkspace() {
   const newCardInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const newCardButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const handleEditCard = useCallback((card: Card, opts?: { openLogs?: boolean }) => {
+    setEditingCard(card);
+    setEditingOpenLogs(!!opts?.openLogs);
+  }, []);
 
   const handleLayoutChange = useCallback((items: Array<{ id: string; grid_x: number; grid_y: number; grid_w: number; grid_h: number }>) => {
     saveLayout(items);
@@ -269,7 +277,7 @@ export default function BoardWorkspace() {
             <BoardCanvas
               cards={filteredCards}
               onLayoutChange={handleLayoutChange}
-              onEditCard={setEditingCard}
+              onEditCard={handleEditCard}
               onDeleteCard={deleteCard}
               onStatusChange={handleCardStatus}
               onInlineSave={handleInlineSave}
@@ -300,9 +308,10 @@ export default function BoardWorkspace() {
       {editingCard && activeBoard && (
         <CardDetailModal
           card={editingCard}
+          autoOpenLogs={editingOpenLogs}
           board={activeBoard}
           sprints={sprints}
-          onClose={() => setEditingCard(null)}
+          onClose={() => { setEditingCard(null); setEditingOpenLogs(false); }}
           onSave={async (patch) => {
             // Autosave target — the modal stays open; no explicit save button.
             await updateCard(editingCard.id, patch);
