@@ -1,5 +1,6 @@
 import express from 'express';
 import path from 'path';
+import fs from 'fs';
 import {
   createBoard, listBoards, updateBoard, deleteBoard, reorderBoards,
   createCard, listCards, getCard, updateCard, deleteCard, bulkUpdateCardsLayout,
@@ -9,7 +10,13 @@ import {
   getRun, getLogs, updateCardAgent,
 } from '../db/sqlite';
 import { buildTargetGoal, extractErrorMessage } from '../services/boardDispatch';
-import { settleDispatchedCard } from '../integrations/pipeline';
+import { settleDispatchedCard, generateDeliveryReport } from '../integrations/pipeline';
+import { pushChecklistToSource, syncAllBoardSources, pushCardUpdateToSource } from '../integrations/taskSources';
+import {
+  getCardGitDiff, getCurrentBranch, switchOrCreateBranch, gitCommitAndPush, openInEditor,
+  getProjectRepoInfo, getProjectFileTree, runProjectGitCommand, ensureGitRepo,
+} from '../projectTooling';
+import { larkEventEmitter } from '../integrations/larkEventListener';
 
 const router = express.Router();
 
@@ -105,11 +112,14 @@ router.post('/reorder', (req, res) => {
 });
 
 router.patch('/:id', (req, res) => {
-  const { title, description, agent_type, working_dir } = req.body || {};
+  const { title, description, agent_type, working_dir, layout_mode } = req.body || {};
   if (agent_type !== undefined && !VALID_AGENT_TYPES.includes(agent_type)) {
     return res.status(400).json({ error: `agent_type must be one of: ${VALID_AGENT_TYPES.join(', ')}` });
   }
-  updateBoard(req.params.id, { title, description, agent_type, working_dir });
+  if (layout_mode !== undefined && !['free', 'columns'].includes(layout_mode)) {
+    return res.status(400).json({ error: 'layout_mode must be "free" or "columns"' });
+  }
+  updateBoard(req.params.id, { title, description, agent_type, working_dir, layout_mode });
   const boards = listBoards();
   const board = boards.find(b => b.id === req.params.id);
   if (!board) return res.status(404).json({ error: 'Not found' });
@@ -129,11 +139,11 @@ router.get('/:boardId/cards', (req, res) => {
 });
 
 router.post('/:boardId/cards', (req, res) => {
-  const { title, description, sprint_id } = req.body || {};
+  const { title, description, sprint_id, status, due_date, priority, tags } = req.body || {};
   if (!title || typeof title !== 'string') {
     return res.status(400).json({ error: 'title is required' });
   }
-  const id = createCard({ board_id: req.params.boardId, title, description, sprint_id });
+  const id = createCard({ board_id: req.params.boardId, title, description, sprint_id, status, due_date, priority, tags });
   const cards = listCards(req.params.boardId);
   const card = cards.find(c => c.id === id);
   res.status(201).json({ card });
@@ -151,6 +161,26 @@ router.patch('/:boardId/cards/:id', (req, res) => {
   const cards = listCards(req.params.boardId);
   const card = cards.find(c => c.id === req.params.id);
   if (!card) return res.status(404).json({ error: 'Not found' });
+  if (req.body?.status && card.source && card.source !== 'local') {
+    void (async () => {
+      try {
+        const { generateDeliveryReport } = await import('../integrations/pipeline');
+        const { pushCardUpdateToSource } = await import('../integrations/taskSources');
+        const delivery = await generateDeliveryReport(card.id);
+        await pushCardUpdateToSource({
+          ...card,
+          commitSha: delivery.commitSha,
+          checklistSummary: delivery.checklistSummary,
+          acceptanceSummary: delivery.acceptanceSummary,
+          report: delivery.report,
+          agent_summary: card.agent_summary || (req.body.status === 'done' ? '任务已在看板标记为完成 (Done)' : undefined),
+        });
+      } catch {
+        const { pushCardUpdateToSource } = await import('../integrations/taskSources');
+        void pushCardUpdateToSource(card);
+      }
+    })();
+  }
   res.json({ card });
 });
 
@@ -329,4 +359,253 @@ router.post('/:boardId/cards/:id/decompose', async (req, res) => {
   }
 });
 
+// ─── External Sources Batch Sync ─────────────────────────────────────────
+
+router.post('/:boardId/sources/sync-all', async (req, res) => {
+  try {
+    const result = await syncAllBoardSources(req.params.boardId);
+    res.json(result);
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || '一键同步失败' });
+  }
+});
+
+// ─── Card Dev Items & Delivery Report Writeback ──────────────────────────
+
+router.post('/:boardId/cards/:id/writeback-checklist', async (req, res) => {
+  try {
+    const result = await pushChecklistToSource(req.params.id);
+    res.json(result);
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '回写待办事项失败' });
+  }
+});
+
+router.get('/:boardId/cards/:id/delivery-report', async (req, res) => {
+  try {
+    const data = await generateDeliveryReport(req.params.id);
+    res.json(data);
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || '获取交付报告失败' });
+  }
+});
+
+router.post('/:boardId/cards/:id/writeback-report', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const delivery = await generateDeliveryReport(card.id);
+    const ok = await pushCardUpdateToSource({
+      ...card,
+      commitSha: delivery.commitSha,
+      checklistSummary: delivery.checklistSummary,
+      acceptanceSummary: delivery.acceptanceSummary,
+      report: delivery.report,
+    });
+    res.json({ ok, report: delivery.report });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '回写结项报告失败' });
+  }
+});
+
+function resolveCardWorkingDir(card: any, boardId: string): string {
+  if (card.execution_target?.cwd) return card.execution_target.cwd;
+  const board = listBoards().find(b => b.id === boardId);
+  if (board?.working_dir) return board.working_dir;
+  return process.cwd();
+}
+
+// ─── Real-Time Board Events (SSE) ──────────────────────────────────────────
+
+router.get('/:boardId/events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+
+  const onTaskEvent = (event: any) => {
+    res.write(`data: ${JSON.stringify({ type: 'task_event', event, timestamp: new Date().toISOString() })}\n\n`);
+  };
+
+  const onBoardSynced = (data: any) => {
+    res.write(`data: ${JSON.stringify({ type: 'board_synced', data, timestamp: new Date().toISOString() })}\n\n`);
+  };
+
+  larkEventEmitter.on('task_event', onTaskEvent);
+  larkEventEmitter.on('board_synced', onBoardSynced);
+
+  res.write(`data: ${JSON.stringify({ type: 'connected', time: new Date().toISOString() })}\n\n`);
+
+  req.on('close', () => {
+    larkEventEmitter.off('task_event', onTaskEvent);
+    larkEventEmitter.off('board_synced', onBoardSynced);
+  });
+});
+
+// ─── Card Git Diff Inspection ─────────────────────────────────────────────
+
+router.get('/:boardId/cards/:id/git-diff', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const data = await getCardGitDiff(workingDir, (card as any).commit_sha || undefined);
+    res.json({ ok: true, ...data, workingDir });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '获取代码变更失败' });
+  }
+});
+
+// ─── Card Git Branch Management ───────────────────────────────────────────
+
+router.get('/:boardId/cards/:id/git-branch', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const branch = await getCurrentBranch(workingDir);
+    res.json({ ok: true, currentBranch: branch, workingDir });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '获取当前分支失败' });
+  }
+});
+
+router.post('/:boardId/cards/:id/git-branch', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    let targetBranch = req.body?.branchName;
+    if (!targetBranch) {
+      const cleanRef = (card.external_ref || card.id).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 30);
+      targetBranch = `feat/task-${cleanRef}`;
+    }
+    const result = await switchOrCreateBranch(workingDir, targetBranch);
+    if (result.error) {
+      return res.status(400).json({ ok: false, error: result.error });
+    }
+    res.json({ ok: true, ...result, workingDir });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '切换或创建分支失败' });
+  }
+});
+
+// ─── Direct Git Commit & Push ─────────────────────────────────────────────
+
+router.post('/:boardId/cards/:id/git-commit', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const { message, push } = req.body || {};
+    if (!message || typeof message !== 'string' || !message.trim()) {
+      return res.status(400).json({ ok: false, error: 'Commit message 不能为空' });
+    }
+    const result = await gitCommitAndPush(workingDir, message.trim(), !!push);
+    if (!result.success) {
+      return res.status(400).json({ ok: false, error: result.error });
+    }
+    res.json({ ok: true, ...result, workingDir });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || 'Git Commit 失败' });
+  }
+});
+
+// ─── Open in IDE / Editor ─────────────────────────────────────────────────
+
+router.post('/:boardId/cards/:id/open-editor', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const editor = req.body?.editor || 'vscode';
+    const result = await openInEditor(workingDir, editor);
+    res.json({ ok: result.success, message: result.message, editor, workingDir });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '唤起编辑器失败' });
+  }
+});
+
+function resolveBoardWorkingDir(boardId: string): string {
+  const board = listBoards().find(b => b.id === boardId);
+  if (board?.working_dir) return board.working_dir;
+  return process.cwd();
+}
+
+// ─── Project Repository & Code Inspection ──────────────────────────────────
+
+router.get('/:boardId/repo', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const repoInfo = await getProjectRepoInfo(workingDir);
+    res.json({ ok: true, repo: repoInfo });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '获取仓库信息失败' });
+  }
+});
+
+router.get('/:boardId/repo/tree', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const subPath = String(req.query.subPath || '');
+    const tree = getProjectFileTree(workingDir, subPath);
+    res.json({ ok: true, tree, workingDir });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '获取目录结构失败' });
+  }
+});
+
+router.get('/:boardId/repo/file', (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const reqPath = String(req.query.path || '');
+    if (!reqPath) return res.status(400).json({ error: 'path is required' });
+
+    const base = path.resolve(workingDir);
+    const resolved = path.isAbsolute(reqPath) ? path.resolve(reqPath) : path.resolve(base, reqPath);
+    if (!resolved.startsWith(base + path.sep) && resolved !== base) {
+      return res.status(403).json({ error: 'Path escapes workingDir' });
+    }
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+
+    const stat = fs.statSync(resolved);
+    if (stat.size > 512 * 1024) {
+      return res.status(413).json({ error: '文件过大（超过 512KB），请在本地编辑器中打开' });
+    }
+
+    const content = fs.readFileSync(resolved, 'utf8');
+    const relativePath = path.relative(base, resolved);
+    res.json({ ok: true, content, path: resolved, relativePath, size: stat.size });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '读取文件失败' });
+  }
+});
+
+router.post('/:boardId/repo/git-cmd', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { command } = req.body || {};
+    if (!command || typeof command !== 'string') {
+      return res.status(400).json({ error: 'command is required' });
+    }
+    const result = await runProjectGitCommand(workingDir, command);
+    res.json(result);
+  } catch (e: any) {
+    res.status(500).json({ success: false, code: 1, error: e?.message || '执行 Git 命令失败' });
+  }
+});
+
+router.post('/:boardId/repo/git-init', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const result = await ensureGitRepo(workingDir);
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '初始化 Git 仓库失败' });
+  }
+});
+
 export default router;
+
+

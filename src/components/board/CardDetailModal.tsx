@@ -1,7 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square, Sparkles } from 'lucide-react';
+import {
+  X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square,
+  Sparkles, ExternalLink, Send, FileText, Maximize2, Minimize2, Copy, Check,
+  GitCompare, GitBranch, RefreshCw, Code2, Calendar, Clock, AlertCircle, GitCommit
+} from 'lucide-react';
 import type { Board, Card, Sprint } from '../../types';
 import { useCardDispatch } from './hooks/useCardDispatch';
 import { useCardChecklist } from './hooks/useCardChecklist';
@@ -76,6 +80,253 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
   const [decomposePlan, setDecomposePlan] = useState('');
   const [workingDirDraft, setWorkingDirDraft] = useState(board.working_dir || '');
 
+  // Workbench drawer vs modal layout
+  const [isDrawer, setIsDrawer] = useState(true);
+  const [writingChecklist, setWritingChecklist] = useState(false);
+  const [writingReport, setWritingReport] = useState(false);
+  const [showReportPreview, setShowReportPreview] = useState(false);
+  const [deliveryReport, setDeliveryReport] = useState<string | null>(null);
+  const [copiedReport, setCopiedReport] = useState(false);
+
+  const handleWritebackChecklist = async () => {
+    setWritingChecklist(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/writeback-checklist`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || d.message || '回写待办事项失败');
+      showToast(d.message || '开发事项已成功回写至外部任务', 'success');
+    } catch (e: any) {
+      showToast(`回写失败：${e?.message || e}`, 'error');
+    } finally {
+      setWritingChecklist(false);
+    }
+  };
+
+  const loadDeliveryReport = async () => {
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/delivery-report`);
+      const d = await r.json();
+      if (r.ok && d.report) {
+        setDeliveryReport(d.report);
+      }
+    } catch { /* best effort */ }
+  };
+
+  const handleWritebackReport = async () => {
+    setWritingReport(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/writeback-report`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '回写结项报告失败');
+      showToast('结项交付报告已成功回写至外部任务！', 'success');
+      if (card.status !== 'done') {
+        setStatus('done');
+      }
+    } catch (e: any) {
+      showToast(`回写失败：${e?.message || e}`, 'error');
+    } finally {
+      setWritingReport(false);
+    }
+  };
+
+  const handleCopyReport = async () => {
+    if (!deliveryReport) return;
+    try {
+      await navigator.clipboard.writeText(deliveryReport);
+      setCopiedReport(true);
+      setTimeout(() => setCopiedReport(false), 2000);
+      showToast('已复制结项交付报告到剪贴板', 'success');
+    } catch {
+      showToast('复制失败', 'error');
+    }
+  };
+
+  // ── Git Diff & Branch State ───────────────────────────────────────────────
+  const [showDiff, setShowDiff] = useState(false);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffData, setDiffData] = useState<{
+    diff: string;
+    branch: string;
+    filesChanged: string[];
+    statusSummary: string;
+    workingDir: string;
+  } | null>(null);
+  const [copiedDiff, setCopiedDiff] = useState(false);
+  const [currentBranch, setCurrentBranch] = useState<string>('');
+  const [branchLoading, setBranchLoading] = useState(false);
+
+  const loadGitBranch = useCallback(async () => {
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/git-branch`);
+      const d = await r.json();
+      if (r.ok && d.currentBranch) {
+        setCurrentBranch(d.currentBranch);
+      }
+    } catch { /* best effort */ }
+  }, [board.id, card.id]);
+
+  const loadGitDiff = async () => {
+    setDiffLoading(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/git-diff`);
+      const d = await r.json();
+      if (r.ok) {
+        setDiffData(d);
+        if (d.branch) setCurrentBranch(d.branch);
+      } else {
+        showToast(d.error || '获取代码变更失败', 'error');
+      }
+    } catch (e: any) {
+      showToast(`获取 Diff 失败：${e?.message || e}`, 'error');
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  const handleSwitchBranch = async () => {
+    setBranchLoading(true);
+    try {
+      const defaultBranch = `feat/task-${(card.external_ref || card.id).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 30)}`;
+      const branchName = window.prompt('请输入要切换或新建的 Git 分支名称：', defaultBranch);
+      if (!branchName || !branchName.trim()) {
+        setBranchLoading(false);
+        return;
+      }
+
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/git-branch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ branchName: branchName.trim() }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '切换分支失败');
+      setCurrentBranch(d.branch || branchName.trim());
+      showToast(d.created ? `已创建并切换到特性分支「${d.branch}」` : `已切换到分支「${d.branch}」`, 'success');
+      if (showDiff) void loadGitDiff();
+    } catch (e: any) {
+      showToast(`分支操作失败：${e?.message || e}`, 'error');
+    } finally {
+      setBranchLoading(false);
+    }
+  };
+
+  const handleCopyDiff = async () => {
+    if (!diffData?.diff) return;
+    try {
+      await navigator.clipboard.writeText(diffData.diff);
+      setCopiedDiff(true);
+      setTimeout(() => setCopiedDiff(false), 2000);
+      showToast('已复制 Diff 文本到剪贴板', 'success');
+    } catch {
+      showToast('复制失败', 'error');
+    }
+  };
+
+  useEffect(() => {
+    loadGitBranch();
+  }, [loadGitBranch]);
+
+  // ── Git Commit & Push ─────────────────────────────────────────────────────
+  const [commitMsg, setCommitMsg] = useState('');
+  const [committing, setCommitting] = useState(false);
+
+  const handleGenerateCommitMsg = () => {
+    const rawRef = card.external_ref ? card.external_ref.split(':').pop() : '';
+    const refTag = rawRef ? ` (#${rawRef})` : '';
+    const doneItems = items.filter(i => i.done);
+    let msg = `feat: ${card.title}${refTag}`;
+    if (doneItems.length > 0) {
+      msg += `\n\n${doneItems.map(i => `- [x] ${i.title}`).join('\n')}`;
+    }
+    setCommitMsg(msg);
+  };
+
+  const handleCommit = async (push: boolean = false) => {
+    if (!commitMsg.trim()) return;
+    setCommitting(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/git-commit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: commitMsg.trim(), push }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '提交失败');
+      showToast(push ? (d.pushed ? '已成功 Commit 并 Push 到远端！' : (d.output || '本地已提交，Push 未完成')) : '已成功在本地 Commit！', 'success');
+      setCommitMsg('');
+      void loadGitDiff();
+    } catch (e: any) {
+      showToast(`Git 提交失败：${e?.message || e}`, 'error');
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  // ── Open In Editor ────────────────────────────────────────────────────────
+  const [openingEditor, setOpeningEditor] = useState(false);
+
+  const handleOpenEditor = async (editor: 'vscode' | 'cursor' | 'system' = 'vscode') => {
+    setOpeningEditor(true);
+    const targetDir = (card as any).execution_target?.cwd || board.working_dir || '';
+    try {
+      if (editor === 'vscode' && targetDir) {
+        window.open(`vscode://file/${encodeURI(targetDir)}`, '_self');
+      } else if (editor === 'cursor' && targetDir) {
+        window.open(`cursor://file/${encodeURI(targetDir)}`, '_self');
+      }
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/open-editor`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ editor }),
+      });
+      const d = await r.json();
+      showToast(d.message || `已在 ${editor} 中唤起工作区`, d.ok ? 'success' : 'info');
+    } catch {
+      showToast('唤起编辑器指令已发送', 'info');
+    } finally {
+      setOpeningEditor(false);
+    }
+  };
+
+  // ── Auto-sync Checklist to Feishu ─────────────────────────────────────────
+  const [autoSyncChecklist, setAutoSyncChecklist] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('board_auto_sync_feishu');
+      return saved !== null ? saved === 'true' : true;
+    } catch { return true; }
+  });
+  const [syncingChecklist, setSyncingChecklist] = useState(false);
+  const [lastChecklistSyncedAt, setLastChecklistSyncedAt] = useState<string | null>(null);
+  const autoSyncTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  const handleToggleChecklistItem = async (itemId: string, done: boolean) => {
+    await toggleItem(itemId, done);
+    if (autoSyncChecklist && card.source && card.source !== 'local') {
+      if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
+      autoSyncTimerRef.current = setTimeout(async () => {
+        setSyncingChecklist(true);
+        try {
+          const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/writeback-checklist`, { method: 'POST' });
+          if (r.ok) {
+            setLastChecklistSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+          }
+        } catch { /* background sync */ }
+        finally { setSyncingChecklist(false); }
+      }, 1500);
+    }
+  };
+
+  // ── Due Date State ────────────────────────────────────────────────────────
+  const [dueDate, setDueDate] = useState<string>(card.due_date || '');
+
+  const handleDueDateChange = async (newDate: string) => {
+    const val = newDate ? (newDate.includes('T') ? newDate : new Date(newDate + 'T23:59:59').toISOString()) : null;
+    setDueDate(val || '');
+    await onSave({ due_date: val });
+  };
+
+
+
   // Scan available local agent CLIs once per modal open.
   useEffect(() => {
     fetch('/api/agents').then(r => r.json()).then(d => {
@@ -117,6 +368,71 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
     }
   };
 
+  const handleOverrideCriterion = async (criterionText: string, forcePass: boolean) => {
+    const currentResults = Array.isArray(card.acceptance_results) ? [...card.acceptance_results] : [];
+    const idx = currentResults.findIndex(r => r.criterion === criterionText);
+    if (idx >= 0) {
+      currentResults[idx] = {
+        ...currentResults[idx],
+        passed: forcePass,
+        overridden: forcePass,
+        reason: forcePass ? '人工审核放行' : '未达成',
+      };
+    } else {
+      currentResults.push({
+        criterion: criterionText,
+        passed: forcePass,
+        overridden: forcePass,
+        reason: forcePass ? '人工审核放行' : '未达成',
+      });
+    }
+
+    const allPassed = (card.acceptance || []).every(a => {
+      const res = currentResults.find(r => r.criterion === a);
+      return res?.passed === true;
+    });
+
+    const patch: Partial<Card> = { acceptance_results: currentResults };
+    if (allPassed && card.status === 'review') {
+      patch.status = 'done';
+      setStatus('done');
+      patch.agent_status = 'completed';
+      patch.agent_summary = '人工审核放行：全部验收标准达成';
+    }
+    try {
+      await onSave(patch);
+      showToast(forcePass ? '已人工放行该标准' : '已撤销人工放行', 'success');
+    } catch (err: any) {
+      showToast(`更新失败：${err?.message || err}`, 'error');
+    }
+  };
+
+  const handleOverrideAllAndMarkDone = async () => {
+    const acceptance = card.acceptance || [];
+    const newResults = acceptance.map(a => {
+      const existing = card.acceptance_results?.find(r => r.criterion === a);
+      return {
+        criterion: a,
+        passed: true,
+        overridden: existing ? (!existing.passed || existing.overridden) : true,
+        reason: existing?.passed ? existing.reason : '人工审核放行',
+      };
+    });
+
+    const patch: Partial<Card> = {
+      acceptance_results: newResults,
+      status: 'done',
+      agent_status: 'completed',
+      agent_summary: '人工审核放行：全部验收标准达成',
+    };
+    setStatus('done');
+    try {
+      await onSave(patch);
+      showToast('已全部人工放行并置为 Done', 'success');
+    } catch (err: any) {
+      showToast(`操作失败：${err?.message || err}`, 'error');
+    }
+  };
 
   // ── 自动保存：字段变更 600ms 防抖后直接 PATCH，无需"保存"按钮 ──────────────
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
@@ -242,29 +558,363 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
   const doneCount = items.filter(i => i.done).length;
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={onClose}>
+    <div
+      className={isDrawer
+        ? "fixed inset-0 z-50 overflow-hidden"
+        : "fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4"}
+      onClick={onClose}
+    >
+      {isDrawer && (
+        <div className="absolute inset-0 bg-slate-900/15 backdrop-blur-[1px] transition-opacity" />
+      )}
       <div
-        className="bg-white rounded-lg shadow-xl w-[640px] max-h-[85vh] overflow-auto flex flex-col"
+        className={isDrawer
+          ? "absolute inset-y-0 right-0 w-[640px] max-w-[95vw] bg-white shadow-2xl flex flex-col border-l border-slate-200 animate-in slide-in-from-right duration-200"
+          : "bg-white rounded-lg shadow-xl w-[720px] max-h-[88vh] overflow-hidden flex flex-col"}
         onClick={e => e.stopPropagation()}
       >
-        <header className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
-          <input
-            value={title} onChange={e => setTitle(e.target.value)}
-            className="flex-1 font-semibold text-slate-900 outline-none bg-transparent"
-          />
-          <div className="flex items-center gap-1">
+        <header className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/80 sticky top-0 z-10">
+          <div className="flex-1 min-w-0 flex items-center gap-2">
+            <input
+              value={title} onChange={e => setTitle(e.target.value)}
+              className="flex-1 font-semibold text-slate-900 outline-none bg-transparent text-base truncate focus:text-indigo-900"
+              placeholder="卡片标题"
+            />
+            {card.source && card.source !== 'local' && (
+              <span className="flex-shrink-0 inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 font-medium">
+                <span>{card.source.includes('feishu') || (card.external_url || '').includes('feishu') ? '飞书任务' : (card.source.includes('github') ? 'GitHub' : '外部')}</span>
+                {card.external_ref && <span className="opacity-70 font-mono">{card.external_ref.split(':').pop()}</span>}
+                {card.external_url && (
+                  <a
+                    href={card.external_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="hover:text-blue-900 ml-0.5"
+                    title="在浏览器新标签页打开外部任务"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </span>
+            )}
+            <div className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-700 flex-shrink-0">
+              <GitBranch className="w-3 h-3 text-indigo-600" />
+              <span className="font-mono font-medium max-w-[120px] truncate" title={`当前 Git 分支：${currentBranch || '读取中…'}`}>
+                {currentBranch || 'git'}
+              </span>
+              <button
+                type="button"
+                onClick={handleSwitchBranch}
+                disabled={branchLoading}
+                className="hover:text-indigo-600 ml-0.5 underline cursor-pointer text-[10px]"
+                title="切换或创建此任务的专属特性分支"
+              >
+                {branchLoading ? '…' : '切换'}
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 flex-shrink-0">
+            {saveState === 'saving' && (
+              <span className="text-[11px] text-slate-400 flex items-center gap-1 mr-1">
+                <Loader2 className="w-3 h-3 animate-spin" /> 保存中
+              </span>
+            )}
+            {saveState === 'saved' && (
+              <span className="text-[11px] text-emerald-600 font-medium mr-1">
+                已自动保存
+              </span>
+            )}
+            <button
+              onClick={() => setIsDrawer(v => !v)}
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-200 transition-colors"
+              title={isDrawer ? '切换为居中窗口' : '切换为右侧工作台抽屉'}
+            >
+              {isDrawer ? <Maximize2 className="w-4 h-4" /> : <Minimize2 className="w-4 h-4" />}
+            </button>
             <button
               onClick={handleDelete}
-              className="p-1.5 text-rose-500 hover:text-rose-700 rounded hover:bg-rose-50"
-              title="删除"
+              className="p-1.5 text-rose-500 hover:text-rose-700 rounded hover:bg-rose-50 transition-colors"
+              title="删除卡片"
             >
               <Trash2 className="w-4 h-4" />
             </button>
-            <button onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-100" title="关闭（修改已自动保存）">
+            <button
+              onClick={onClose}
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded hover:bg-slate-200 transition-colors"
+              title="关闭 (Esc)"
+            >
               <X className="w-4 h-4" />
             </button>
           </div>
         </header>
+
+        {/* 综合研发工作流快捷操作栏 */}
+        <div className="px-4 py-2 border-b border-slate-200 bg-slate-100/70 flex items-center gap-2 flex-wrap text-xs">
+          <button
+            onClick={handleDecompose}
+            disabled={decomposing}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-teal-50 border border-teal-300 text-teal-700 hover:bg-teal-100 disabled:opacity-50 font-medium transition-colors shadow-xs"
+            title="通过 LLM 智能拆解任务为待办清单和验收标准"
+          >
+            {decomposing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-teal-600" />}
+            <span>{decomposing ? '拆解中…' : 'AI 拆解事项'}</span>
+          </button>
+
+          {card.source && card.source !== 'local' && (
+            <button
+              onClick={handleWritebackChecklist}
+              disabled={writingChecklist || items.length === 0}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-blue-50 border border-blue-300 text-blue-700 hover:bg-blue-100 disabled:opacity-50 font-medium transition-colors shadow-xs"
+              title="将已拆解的待办事项与验收标准回写到飞书/外部任务"
+            >
+              {writingChecklist ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5 text-blue-600" />}
+              <span>{writingChecklist ? '回写中…' : '回写待办到外部'}</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => {
+              if (!showDiff) void loadGitDiff();
+              setShowDiff(v => !v);
+            }}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium transition-colors shadow-xs ${
+              showDiff
+                ? 'bg-indigo-100 border-indigo-400 text-indigo-800'
+                : 'bg-indigo-50 border-indigo-300 text-indigo-700 hover:bg-indigo-100'
+            }`}
+            title="在看板内直接查看本次任务产生的代码变更 (Git Diff)"
+          >
+            <GitCompare className="w-3.5 h-3.5 text-indigo-600" />
+            <span>代码变更 (Diff)</span>
+          </button>
+
+          <button
+            onClick={() => {
+              if (!showReportPreview) void loadDeliveryReport();
+              setShowReportPreview(v => !v);
+            }}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium transition-colors shadow-xs ${
+              showReportPreview
+                ? 'bg-purple-100 border-purple-400 text-purple-800'
+                : 'bg-purple-50 border-purple-300 text-purple-700 hover:bg-purple-100'
+            }`}
+            title="查看完整研发结项交付报告（含提交、测试输出与完成度）"
+          >
+            <FileText className="w-3.5 h-3.5 text-purple-600" />
+            <span>结项交付报告</span>
+          </button>
+
+          {/* Editor Action Buttons */}
+          <div className="flex items-center gap-1 border-l border-slate-300 pl-2 ml-1">
+            <span className="text-[10px] text-slate-500 font-medium">IDE:</span>
+            <button
+              type="button"
+              onClick={() => handleOpenEditor('vscode')}
+              disabled={openingEditor}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100 font-medium transition-colors shadow-xs"
+              title="在本地 VS Code 中打开当前工作目录"
+            >
+              {openingEditor ? <Loader2 className="w-3 h-3 animate-spin" /> : <Code2 className="w-3 h-3 text-blue-600" />}
+              <span>VS Code</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenEditor('cursor')}
+              disabled={openingEditor}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-50 border border-slate-300 text-slate-700 hover:bg-slate-100 font-medium transition-colors shadow-xs"
+              title="在本地 Cursor 编辑器中打开当前工作目录"
+            >
+              <Code2 className="w-3 h-3 text-purple-600" />
+              <span>Cursor</span>
+            </button>
+          </div>
+
+          {(card.acceptance_results || []).some(r => !r.passed) && (
+            <button
+              type="button"
+              onClick={handleOverrideAllAndMarkDone}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-50 border border-emerald-300 text-emerald-700 hover:bg-emerald-100 font-medium transition-colors shadow-xs ml-auto"
+              title="人工放行所有标准并将卡片置为 Done（自动回写外部任务）"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+              <span>人工放行结项</span>
+            </button>
+          )}
+        </div>
+
+        {showReportPreview && (
+          <div className="m-4 p-3 bg-purple-50/70 border border-purple-200 rounded-lg text-xs space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-purple-900 flex items-center gap-1">
+                <FileText className="w-3.5 h-3.5 text-purple-600" />
+                研发交付结项报告预览
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopyReport}
+                  className="text-[11px] text-purple-700 hover:text-purple-900 flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-purple-100"
+                >
+                  {copiedReport ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedReport ? '已复制' : '复制文本'}</span>
+                </button>
+                {card.source && card.source !== 'local' && (
+                  <button
+                    type="button"
+                    onClick={handleWritebackReport}
+                    disabled={writingReport}
+                    className="text-[11px] bg-purple-600 text-white hover:bg-purple-700 px-2 py-0.5 rounded font-medium disabled:opacity-50 flex items-center gap-1"
+                  >
+                    {writingReport ? <Loader2 className="w-3 h-3 animate-spin" /> : <Send className="w-3 h-3" />}
+                    <span>回写到外部源</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {deliveryReport ? (
+              <div className="bg-white border border-purple-100 rounded p-2.5 font-mono text-[11px] text-slate-800 whitespace-pre-wrap max-h-48 overflow-y-auto leading-relaxed">
+                {deliveryReport}
+              </div>
+            ) : (
+              <div className="text-slate-400 italic py-2">生成交付报告中…</div>
+            )}
+          </div>
+        )}
+
+        {showDiff && (
+          <div className="m-4 p-3 bg-slate-900 text-slate-100 border border-slate-800 rounded-lg text-xs space-y-2 shadow-md">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-indigo-400 flex items-center gap-1.5">
+                  <GitCompare className="w-3.5 h-3.5" />
+                  代码变更 (Git Diff)
+                </span>
+                {diffData?.branch && (
+                  <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-slate-800 text-indigo-300 font-mono">
+                    <GitBranch className="w-2.5 h-2.5" /> {diffData.branch}
+                  </span>
+                )}
+                {diffData?.statusSummary && (
+                  <span className="text-[10px] text-slate-400">
+                    ({diffData.statusSummary})
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={loadGitDiff}
+                  disabled={diffLoading}
+                  className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-800 transition-colors"
+                  title="重新拉取最新 Diff"
+                >
+                  <RefreshCw className={`w-3 h-3 ${diffLoading ? 'animate-spin' : ''}`} />
+                  <span>刷新</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyDiff}
+                  disabled={!diffData?.diff}
+                  className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-800 transition-colors"
+                >
+                  {copiedDiff ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedDiff ? '已复制' : '复制 Diff'}</span>
+                </button>
+              </div>
+            </div>
+
+            {diffData?.filesChanged && diffData.filesChanged.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-slate-400 text-[10px]">变更文件 ({diffData.filesChanged.length}):</span>
+                {diffData.filesChanged.slice(0, 10).map((f, idx) => (
+                  <span key={idx} className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                    {f}
+                  </span>
+                ))}
+                {diffData.filesChanged.length > 10 && (
+                  <span className="text-slate-500 text-[10px]">+{diffData.filesChanged.length - 10} 更多</span>
+                )}
+              </div>
+            )}
+
+            {diffLoading ? (
+              <div className="py-6 text-center text-slate-400 flex items-center justify-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                <span>分析 Git 代码改动中…</span>
+              </div>
+            ) : diffData?.diff ? (
+              <div className="bg-slate-950 border border-slate-800 rounded p-2.5 font-mono text-[11px] max-h-60 overflow-auto leading-relaxed select-text">
+                {diffData.diff.split('\n').map((line, idx) => {
+                  let lineClass = 'text-slate-300';
+                  if (line.startsWith('+') && !line.startsWith('+++')) {
+                    lineClass = 'text-emerald-400 bg-emerald-950/40 px-1 rounded-xs';
+                  } else if (line.startsWith('-') && !line.startsWith('---')) {
+                    lineClass = 'text-rose-400 bg-rose-950/40 px-1 rounded-xs';
+                  } else if (line.startsWith('@@')) {
+                    lineClass = 'text-indigo-400 font-semibold bg-indigo-950/50 px-1 my-0.5 block rounded-xs';
+                  } else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('commit ')) {
+                    lineClass = 'text-amber-300/80 font-bold';
+                  }
+                  return (
+                    <div key={idx} className={`${lineClass} whitespace-pre-wrap break-all`}>
+                      {line || ' '}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-slate-400 italic py-2">暂无代码改动</div>
+            )}
+
+            {/* Git Commit & Push Controls */}
+            <div className="mt-3 pt-3 border-t border-slate-800 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
+                  <GitCommit className="w-3.5 h-3.5 text-emerald-400" />
+                  一键提交与推送 (Commit & Push)
+                </span>
+                <button
+                  type="button"
+                  onClick={handleGenerateCommitMsg}
+                  className="text-[10px] text-indigo-400 hover:text-indigo-300 flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-800 transition-colors cursor-pointer"
+                  title="根据任务标题与已勾选事项自动生成规范提交信息"
+                >
+                  <Sparkles className="w-3 h-3 text-indigo-400" />
+                  <span>智能生成 Message</span>
+                </button>
+              </div>
+              <textarea
+                value={commitMsg}
+                onChange={e => setCommitMsg(e.target.value)}
+                rows={2}
+                placeholder="输入 Commit 提交信息（如 feat: 完成事项拆解与测试），或点击右上角智能生成…"
+                className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-200 placeholder-slate-500 font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleCommit(false)}
+                  disabled={committing || !commitMsg.trim()}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-50 rounded text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+                  title="执行 git commit 本地保存"
+                >
+                  {committing ? <Loader2 className="w-3 h-3 animate-spin" /> : <GitCommit className="w-3 h-3 text-slate-400" />}
+                  <span>本地 Commit</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCommit(true)}
+                  disabled={committing || !commitMsg.trim()}
+                  className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 rounded text-xs font-medium flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                  title="执行 git commit 并推送到远端 Git 仓库"
+                >
+                  {committing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Send className="w-3 h-3" />}
+                  <span>Commit & Push</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="p-4 flex flex-col gap-3 overflow-y-auto">
           {/* 元数据 */}
@@ -308,6 +958,76 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
             </div>
           </div>
 
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <div className="flex items-center justify-between">
+                <label className="text-xs text-slate-500">截止时间 (Due Date)</label>
+                {dueDate && (
+                  <button
+                    type="button"
+                    onClick={() => handleDueDateChange('')}
+                    className="text-[10px] text-slate-400 hover:text-rose-600"
+                    title="清空截止时间"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+              <input
+                type="date"
+                value={dueDate ? dueDate.slice(0, 10) : ''}
+                onChange={e => handleDueDateChange(e.target.value)}
+                className="mt-1 px-2 py-1.5 border border-slate-300 rounded text-sm w-full"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-slate-500">排期与时效预警</label>
+              <div className="mt-1 h-[34px] flex items-center">
+                {dueDate ? (
+                  (() => {
+                    const due = new Date(dueDate);
+                    if (isNaN(due.getTime())) return <span className="text-xs text-slate-400">未知日期</span>;
+                    const now = new Date();
+                    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+                    const target = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
+                    const diffDays = Math.round((target - today) / (1000 * 60 * 60 * 24));
+                    if (diffDays < 0) {
+                      return (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-rose-100 text-rose-700 border border-rose-300 animate-pulse">
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
+                          已逾期 {Math.abs(diffDays)} 天
+                        </span>
+                      );
+                    } else if (diffDays === 0) {
+                      return (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-300">
+                          <Clock className="w-3.5 h-3.5 text-amber-600" />
+                          今日截止 (注意进度)
+                        </span>
+                      );
+                    } else if (diffDays === 1) {
+                      return (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-blue-100 text-blue-700 border border-blue-200">
+                          <Clock className="w-3.5 h-3.5 text-blue-600" />
+                          明日截止
+                        </span>
+                      );
+                    } else {
+                      return (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">
+                          <Calendar className="w-3.5 h-3.5 text-slate-500" />
+                          剩余 {diffDays} 天
+                        </span>
+                      );
+                    }
+                  })()
+                ) : (
+                  <span className="text-xs text-slate-400 italic">未设置截止时间</span>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* 描述 + Markdown 预览 */}
           <section>
             <div className="flex items-center justify-between mb-1">
@@ -338,16 +1058,66 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
           </section>
 
           {/* Checklist 子任务 */}
-          <section>
-            <label className="text-xs text-slate-500 mb-1 block">
-              子任务 ({doneCount}/{items.length})
-            </label>
+          <section className="bg-slate-50/70 border border-slate-200/80 rounded-lg p-3">
+            <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-slate-700">
+                  开发事项清单 ({doneCount}/{items.length})
+                </span>
+                {items.length > 0 && (
+                  <span className="text-[10px] text-slate-500 font-mono">
+                    {Math.round((doneCount / items.length) * 100)}%
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-3">
+                {card.source && card.source !== 'local' && (
+                  <label className="flex items-center gap-1.5 text-[10px] text-slate-600 cursor-pointer select-none" title="勾选待办后 1.5 秒自动同步回写到飞书任务">
+                    <input
+                      type="checkbox"
+                      checked={autoSyncChecklist}
+                      onChange={e => {
+                        setAutoSyncChecklist(e.target.checked);
+                        try { localStorage.setItem('board_auto_sync_feishu', String(e.target.checked)); } catch {}
+                      }}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-3 h-3 cursor-pointer"
+                    />
+                    <span>勾选自动同步飞书</span>
+                    {syncingChecklist && <Loader2 className="w-3 h-3 animate-spin text-blue-500 ml-0.5" />}
+                    {lastChecklistSyncedAt && !syncingChecklist && (
+                      <span className="text-[9px] text-slate-400">({lastChecklistSyncedAt})</span>
+                    )}
+                  </label>
+                )}
+                {card.source && card.source !== 'local' && items.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleWritebackChecklist}
+                    disabled={writingChecklist}
+                    className="text-[10px] text-blue-600 hover:text-blue-800 flex items-center gap-1 font-medium cursor-pointer"
+                    title="将拆解的开发事项全量立即回写到外部任务"
+                  >
+                    <Send className="w-3 h-3" />
+                    <span>{writingChecklist ? '同步中…' : '立即全量同步'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {items.length > 0 && (
+              <div className="w-full bg-slate-200 rounded-full h-1.5 mb-2.5 overflow-hidden">
+                <div
+                  className="bg-emerald-500 h-full transition-all duration-300 rounded-full"
+                  style={{ width: `${Math.round((doneCount / items.length) * 100)}%` }}
+                />
+              </div>
+            )}
             <div className="space-y-1 mb-2">
               {items.map(it => (
                 <div key={it.id} className="flex items-center gap-2 group">
                   <button
-                    onClick={() => toggleItem(it.id, !it.done)}
-                    className="flex-shrink-0 text-slate-400 hover:text-slate-700"
+                    onClick={() => handleToggleChecklistItem(it.id, !it.done)}
+                    className="flex-shrink-0 text-slate-400 hover:text-slate-700 cursor-pointer"
                   >
                     {it.done
                       ? <CheckCircle2 className="w-4 h-4 text-emerald-600" />
@@ -437,26 +1207,62 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
             )}
             {(card.acceptance?.length ?? 0) > 0 && (
               <div className="mb-3">
-                <div className="text-[11px] font-semibold text-slate-500 mb-1">验收标准</div>
-                <ul className="text-[11px] text-slate-600 space-y-0.5">
+                <div className="flex items-center justify-between mb-1">
+                  <div className="text-[11px] font-semibold text-slate-500">验收标准</div>
+                  {(card.acceptance_results || []).some(r => !r.passed) && (
+                    <button
+                      type="button"
+                      onClick={handleOverrideAllAndMarkDone}
+                      className="text-[10px] text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded px-1.5 py-0.5 flex items-center gap-1 transition-colors font-medium"
+                      title="强制放行所有验收标准，并将卡片置为 Done"
+                    >
+                      <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                      全部人工放行并完成
+                    </button>
+                  )}
+                </div>
+                <ul className="text-[11px] text-slate-600 space-y-1">
                   {(card.acceptance || []).map((a, i) => {
                     const verdict = card.acceptance_results?.find(r => r.criterion === a)
                       ?? card.acceptance_results?.[i];
                     return (
-                      <li key={i} className="flex items-start gap-1">
+                      <li key={i} className="flex items-start gap-1 p-1 rounded hover:bg-slate-50 transition-colors">
                         {verdict ? (
                           verdict.passed
-                            ? <CheckCircle2 className="w-3 h-3 text-emerald-500 mt-0.5 flex-shrink-0" />
-                            : <XCircle className="w-3 h-3 text-rose-500 mt-0.5 flex-shrink-0" />
+                            ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 mt-0.5 flex-shrink-0" />
+                            : <XCircle className="w-3.5 h-3.5 text-rose-500 mt-0.5 flex-shrink-0" />
                         ) : (
                           <span className="text-slate-300 mt-0.5 flex-shrink-0">○</span>
                         )}
-                        <span>
-                          {a}
+                        <div className="flex-1 min-w-0">
+                          <span className={verdict?.passed ? 'text-slate-800' : 'text-slate-600'}>{a}</span>
                           {verdict && !verdict.passed && verdict.reason && (
-                            <span className="text-rose-500"> — {verdict.reason}</span>
+                            <span className="text-rose-500 block text-[10px] mt-0.5">原因：{verdict.reason}</span>
                           )}
-                        </span>
+                          {verdict?.overridden && (
+                            <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1 py-0.2 ml-1">
+                              人工放行
+                              <button
+                                type="button"
+                                onClick={() => handleOverrideCriterion(a, false)}
+                                className="text-slate-400 hover:text-slate-600 underline ml-0.5"
+                                title="撤销放行"
+                              >
+                                撤销
+                              </button>
+                            </span>
+                          )}
+                        </div>
+                        {verdict && !verdict.passed && (
+                          <button
+                            type="button"
+                            onClick={() => handleOverrideCriterion(a, true)}
+                            className="text-[10px] text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded px-1.5 py-0.5 flex-shrink-0 transition-colors"
+                            title="标记此项为人工放行"
+                          >
+                            人工放行
+                          </button>
+                        )}
                       </li>
                     );
                   })}

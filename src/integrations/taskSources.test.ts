@@ -253,3 +253,106 @@ describe('poll scheduling', () => {
     expect(due.map((s: any) => s.id)).toEqual([dueId]);
   });
 });
+
+describe('pushChecklistToSource and syncAllBoardSources', () => {
+  it('pushes checklist and acceptance criteria to external source', async () => {
+    const boardId = seedBoard();
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'feishu', type: 'cli',
+      config: {
+        fetchCommand: 'echo []',
+        updateCommandTemplate: 'feishu-cli task update {ref} --note "{summary}"',
+      },
+    });
+
+    const cardId = sqlite.createCard({
+      board_id: boardId,
+      title: '实现登录功能',
+      source: sourceId,
+      external_ref: `${sourceId}:task-88`,
+      acceptance: ['支持邮箱验证码', '密码加盐哈希'],
+    });
+
+    sqlite.createChecklistItem({ card_id: cardId, title: '设计数据库结构', done: 1, sort_index: 0 });
+    sqlite.createChecklistItem({ card_id: cardId, title: '编写验证码发送逻辑', done: 0, sort_index: 1 });
+
+    const res = await taskSources.pushChecklistToSource(cardId);
+    expect(res.ok).toBe(true);
+    expect(execState.lastCommand).toContain('task update');
+    expect(execState.lastCommand).toContain('开发事项已拆解');
+    expect(execState.lastCommand).toContain('设计数据库结构');
+    expect(execState.lastCommand).toContain('支持邮箱验证码');
+  });
+
+  it('syncs all active sources for a board', async () => {
+    const boardId = seedBoard();
+    sqlite.createTaskSource({
+      board_id: boardId, name: 'source-1', type: 'local', config: {}, active: true,
+    });
+    sqlite.createTaskSource({
+      board_id: boardId, name: 'source-2', type: 'local', config: {}, active: true,
+    });
+    const inactiveId = sqlite.createTaskSource({
+      board_id: boardId, name: 'source-inactive', type: 'local', config: {},
+    });
+    sqlite.updateTaskSource(inactiveId, { active: false });
+
+    const res = await taskSources.syncAllBoardSources(boardId);
+    expect(res.totalSources).toBe(2);
+    expect(res.errors).toEqual([]);
+  });
+
+  it('imports and updates task due_date correctly across various formats', async () => {
+    const boardId = seedBoard();
+    const sourceId = sqlite.createTaskSource({
+      board_id: boardId, name: 'feishu', type: 'cli',
+      config: { fetchCommand: 'echo []' },
+    });
+
+    // 13-digit millisecond timestamp: 1761480000000
+    // 10-digit second timestamp: 1761480000
+    // ISO string
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([
+        { ref: 'T-MS', title: '毫秒时间戳任务', due_time: '1761480000000' },
+        { ref: 'T-SEC', title: '秒级时间戳任务', deadline: 1761480000 },
+        { ref: 'T-ISO', title: 'ISO字符串任务', due_date: '2026-10-26T14:30:00.000Z' },
+        { ref: 'T-OBJ', title: '对象嵌套时间戳任务', due: { timestamp: '1761480000000' } },
+      ]),
+      stderr: '',
+    };
+
+    const first = await taskSources.syncTaskSource(sourceId);
+    expect(first.imported).toBe(4);
+
+    const cards = sqlite.listCards(boardId);
+    const msCard = cards.find((c: any) => c.title === '毫秒时间戳任务');
+    const secCard = cards.find((c: any) => c.title === '秒级时间戳任务');
+    const isoCard = cards.find((c: any) => c.title === 'ISO字符串任务');
+    const objCard = cards.find((c: any) => c.title === '对象嵌套时间戳任务');
+
+    expect(msCard?.due_date).toBe(new Date(1761480000000).toISOString());
+    expect(secCard?.due_date).toBe(new Date(1761480000000).toISOString());
+    expect(isoCard?.due_date).toBe('2026-10-26T14:30:00.000Z');
+    expect(objCard?.due_date).toBe(new Date(1761480000000).toISOString());
+
+    // Update due_date on subsequent sync
+    execState.respond = {
+      code: 0,
+      stdout: JSON.stringify([
+        { ref: 'T-ISO', title: 'ISO字符串任务 (已延期)', due_date: '2026-11-01T00:00:00.000Z' },
+      ]),
+      stderr: '',
+    };
+
+    const second = await taskSources.syncTaskSource(sourceId);
+    expect(second.updated).toBe(1);
+
+    const updatedCard = sqlite.getCard(isoCard.id);
+    expect(updatedCard.title).toContain('已延期');
+    expect(updatedCard.due_date).toBe('2026-11-01T00:00:00.000Z');
+  });
+});
+
+

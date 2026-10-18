@@ -8,11 +8,12 @@ import * as path from 'path';
 vi.setConfig({ testTimeout: 15000 });
 
 describe('mcpToolsList', () => {
-  it('has 6 registered tools', () => {
-    expect(mcpToolsList).toHaveLength(6);
+  it('has 7 registered tools', () => {
+    expect(mcpToolsList).toHaveLength(7);
     expect(mcpToolsList.map(t => t.name)).toContain('fetch_webpage');
     expect(mcpToolsList.map(t => t.name)).toContain('web_search');
     expect(mcpToolsList.map(t => t.name)).toContain('write_file');
+    expect(mcpToolsList.map(t => t.name)).toContain('replace_file_content');
     expect(mcpToolsList.map(t => t.name)).toContain('read_file');
     expect(mcpToolsList.map(t => t.name)).toContain('list_directory');
     expect(mcpToolsList.map(t => t.name)).toContain('execute_bash_command');
@@ -30,9 +31,22 @@ describe('mcpToolsList', () => {
 describe('executeMcpCall', () => {
   describe('fetch_webpage', () => {
     it('returns results or error for a rare category', async () => {
-      const result = await executeMcpCall('fetch_webpage', { category: 'nonexistent-category-xyz', count: 3 });
-      // Should either return results or a "no results" message — not throw
-      expect(result.result).toBeDefined();
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+        if (String(url).includes('dev.to')) {
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (String(url).includes('hacker-news')) {
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('Not found', { status: 404 });
+      });
+      try {
+        const result = await executeMcpCall('fetch_webpage', { category: 'nonexistent-category-xyz', count: 3 });
+        // Should either return results or a "no results" message — not throw
+        expect(result.result).toBeDefined();
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
   });
 
@@ -84,6 +98,80 @@ describe('executeMcpCall', () => {
       const result = await executeMcpCall('write_file', { filename: 'relative.txt', content: 'relative content' }, testDir);
       expect(result.success).toBe(true);
       expect(fs.existsSync(path.join(testDir, 'relative.txt'))).toBe(true);
+    });
+  });
+
+  describe('replace_file_content', () => {
+    const testDir = path.join(process.cwd(), 'test-output-temp-replace');
+    const testFile = path.join(testDir, 'sample.txt');
+
+    beforeEach(() => {
+      if (fs.existsSync(testDir)) fs.rmSync(testDir, { recursive: true });
+      fs.mkdirSync(testDir, { recursive: true });
+      fs.writeFileSync(testFile, 'hello world\nfoo bar baz\ngoodbye world', 'utf8');
+    });
+
+    afterEach(() => {
+      if (fs.existsSync(testDir)) fs.rmSync(testDir, { recursive: true });
+    });
+
+    it('replaces target content successfully', async () => {
+      const result = await executeMcpCall('replace_file_content', {
+        filename: testFile,
+        targetContent: 'foo bar baz',
+        replacementContent: 'replaced chunk here'
+      }, testDir);
+
+      expect(result.success).toBe(true);
+      expect(result.result).toContain('Successfully replaced');
+      const updated = fs.readFileSync(testFile, 'utf8');
+      expect(updated).toBe('hello world\nreplaced chunk here\ngoodbye world');
+    });
+
+    it('returns error when targetContent is not found', async () => {
+      const result = await executeMcpCall('replace_file_content', {
+        filename: testFile,
+        targetContent: 'not in file',
+        replacementContent: 'replacement'
+      }, testDir);
+
+      expect(result.result).toContain('Error');
+      expect(result.result).toContain('not found');
+      expect(fs.readFileSync(testFile, 'utf8')).toContain('foo bar baz');
+    });
+
+    it('returns error when targetContent matches multiple times', async () => {
+      fs.writeFileSync(testFile, 'repeat\nmiddle\nrepeat', 'utf8');
+      const result = await executeMcpCall('replace_file_content', {
+        filename: testFile,
+        targetContent: 'repeat',
+        replacementContent: 'new'
+      }, testDir);
+
+      expect(result.result).toContain('Error');
+      expect(result.result).toContain('2 times');
+      expect(fs.readFileSync(testFile, 'utf8')).toBe('repeat\nmiddle\nrepeat');
+    });
+
+    it('returns error when file does not exist', async () => {
+      const result = await executeMcpCall('replace_file_content', {
+        filename: path.join(testDir, 'nonexistent.txt'),
+        targetContent: 'foo',
+        replacementContent: 'bar'
+      }, testDir);
+
+      expect(result.result).toContain('Error');
+      expect(result.result).toContain('does not exist');
+    });
+
+    it('blocks file edits outside working directory', async () => {
+      const result = await executeMcpCall('replace_file_content', {
+        filename: '../../outside.txt',
+        targetContent: 'foo',
+        replacementContent: 'bar'
+      }, testDir);
+
+      expect(result.result).toContain('SAFETY BLOCK');
     });
   });
 

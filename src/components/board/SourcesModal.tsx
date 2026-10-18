@@ -71,6 +71,15 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
   const [editTemplate, setEditTemplate] = useState('');
   const fetchInputRef = useRef<HTMLInputElement | null>(null);
 
+  const [larkStatus, setLarkStatus] = useState<{
+    running: boolean;
+    ready: boolean;
+    eventCount: number;
+    error: string | null;
+    hint: string | null;
+  } | null>(null);
+  const [togglingListener, setTogglingListener] = useState(false);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -90,7 +99,32 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
     } catch { /* wizard stays hidden */ }
   }, []);
 
-  useEffect(() => { load(); loadPresets(); }, [load, loadPresets]);
+  const loadLarkStatus = useCallback(async () => {
+    try {
+      const r = await fetch('/api/sources/lark-listener/status');
+      if (r.ok) {
+        const d = await r.json();
+        setLarkStatus(d);
+      }
+    } catch { /* best effort */ }
+  }, []);
+
+  const handleToggleLarkListener = async () => {
+    setTogglingListener(true);
+    try {
+      const action = larkStatus?.running ? 'stop' : 'start';
+      const r = await fetch(`/api/sources/lark-listener/${action}`, { method: 'POST' });
+      const d = await r.json();
+      setLarkStatus(d.status);
+      showToast(d.message || (larkStatus?.running ? '已停止监听' : '已启动监听'), d.started || d.stopped ? 'success' : 'error');
+    } catch (e: any) {
+      showToast(`操作失败：${e?.message || e}`, 'error');
+    } finally {
+      setTogglingListener(false);
+    }
+  };
+
+  useEffect(() => { load(); loadPresets(); loadLarkStatus(); }, [load, loadPresets, loadLarkStatus]);
 
   // Poll the login session while it waits for the QR scan.
   useEffect(() => {
@@ -400,6 +434,68 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
                     <span className="text-slate-400">完成前两步后可一键创建</span>
                   )}
                 </div>
+
+                {/* Step 4: real-time event streaming */}
+                {p.id === 'feishu' && (
+                  <div className="space-y-1.5 pt-1.5 border-t border-indigo-100">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className={`w-4 h-4 rounded-full flex-shrink-0 flex items-center justify-center text-[9px] font-bold ${larkStatus?.running ? 'bg-emerald-500 text-white' : 'bg-slate-300 text-white'}`}>4</span>
+                      <span className="w-16 flex-shrink-0 text-slate-700">实时推送</span>
+                      {larkStatus?.running ? (
+                        <div className="flex-1 flex items-center justify-between">
+                          <span className="text-emerald-700 flex items-center gap-1 font-medium">
+                            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                            已连接 (接收 {larkStatus.eventCount} 条事件)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleToggleLarkListener}
+                            disabled={togglingListener}
+                            className="px-2 py-0.5 rounded border border-rose-300 text-rose-700 hover:bg-rose-50 text-[11px]"
+                          >
+                            停止
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex-1 flex items-center justify-between">
+                          <span className="text-slate-500 text-[11px]">
+                            {larkStatus?.error ? '监听未就绪' : '未启动'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleToggleLarkListener}
+                            disabled={togglingListener}
+                            className="px-2 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 text-[11px]"
+                          >
+                            启动实时推送
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {larkStatus?.error && (
+                      <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded p-2 space-y-1">
+                        <div className="font-medium">⚠️ {larkStatus.error}</div>
+                        {larkStatus.hint && (
+                          <div className="text-[10px]">
+                            提示：
+                            {larkStatus.hint.includes('http') ? (
+                              <a
+                                href={larkStatus.hint.match(/https?:\/\/[^\s]+/)?.[0]}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-indigo-600 underline font-medium ml-1 inline-flex items-center gap-0.5"
+                              >
+                                前往飞书开放平台开通事件订阅 <ExternalLink className="w-2.5 h-2.5" />
+                              </a>
+                            ) : (
+                              <span>{larkStatus.hint}</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {p.hint && <p className="text-[10px] text-slate-400 leading-relaxed">{p.hint}</p>}
               </div>

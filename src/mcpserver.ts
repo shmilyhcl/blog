@@ -101,6 +101,19 @@ export const mcpToolsList: McpTool[] = [
     }
   },
   {
+    name: 'replace_file_content',
+    description: 'Replace a specific block of text in an existing file with new content. Safer and more token-efficient than write_file for edits.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: { type: 'string', description: 'File path, relative to the working directory (or absolute inside it). Paths escaping the working directory are rejected.' },
+        targetContent: { type: 'string', description: 'Exact text snippet to find and replace in the file.' },
+        replacementContent: { type: 'string', description: 'New text snippet to insert in place of targetContent.' }
+      },
+      required: ['filename', 'targetContent', 'replacementContent']
+    }
+  },
+  {
     name: 'read_file',
     description: 'Read a text file inside the working directory (sandboxed). Sensitive files (.env, private keys) are refused.',
     inputSchema: {
@@ -822,6 +835,64 @@ export async function executeMcpCall(toolName: string, args: any, workingDir?: s
         fs.writeFileSync(target, args.content, 'utf8');
         resultStr = `Successfully wrote ${args.content.length} characters to file '${target}'.`;
         tokens += 80;
+        break;
+      }
+
+      case 'replace_file_content': {
+        if (!args.filename || typeof args.filename !== 'string') {
+          resultStr = `Error: replace_file_content requires a valid filename. Received: ${JSON.stringify(args.filename)}.`;
+          tokens += 40;
+          break;
+        }
+        if (typeof args.targetContent !== 'string' || typeof args.replacementContent !== 'string') {
+          resultStr = `Error: replace_file_content requires targetContent and replacementContent strings.`;
+          tokens += 40;
+          break;
+        }
+
+        const safetyVerdict = evaluateToolSafety(toolName, args, workingDir);
+        if (safetyVerdict.decision === 'block') {
+          resultStr = `SAFETY BLOCK: ${safetyVerdict.reason}\ncode: 1 (REJECTED)`;
+          tokens += 60;
+          break;
+        }
+
+        const requested = path.isAbsolute(args.filename)
+          ? path.resolve(args.filename)
+          : path.resolve(baseDir, args.filename);
+
+        const target = resolveContainedPath(baseDir, requested);
+        if (!target) {
+          resultStr = `SAFETY BLOCK: Refusing to edit '${requested}' — outside working directory '${baseDir}'.\ncode: 1 (REJECTED)`;
+          tokens += 60;
+          break;
+        }
+
+        if (!fs.existsSync(target)) {
+          resultStr = `Error: File '${requested}' does not exist. Use write_file to create new files.`;
+          tokens += 40;
+          break;
+        }
+
+        const original = fs.readFileSync(target, 'utf8');
+        const occurrences = original.split(args.targetContent).length - 1;
+
+        if (occurrences === 0) {
+          resultStr = `Error: targetContent was not found in '${args.filename}'. Make sure the whitespace and text match exactly.`;
+          tokens += 50;
+          break;
+        }
+
+        if (occurrences > 1) {
+          resultStr = `Error: targetContent was found ${occurrences} times in '${args.filename}'. Provide more surrounding context to uniquely identify the block to replace.`;
+          tokens += 50;
+          break;
+        }
+
+        const updated = original.replace(args.targetContent, args.replacementContent);
+        fs.writeFileSync(target, updated, 'utf8');
+        resultStr = `Successfully replaced content in '${args.filename}'.`;
+        tokens += 70;
         break;
       }
 

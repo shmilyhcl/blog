@@ -27,6 +27,16 @@ describe('Board DB CRUD', () => {
     expect(tables.length).toBe(2);
   });
 
+  it('initDb creates high-frequency query indexes', () => {
+    const indexes = sqlite.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").all().map((r: any) => r.name);
+    expect(indexes).toContain('idx_logs_runId');
+    expect(indexes).toContain('idx_cards_board_id');
+    expect(indexes).toContain('idx_cards_sprint_id');
+    expect(indexes).toContain('idx_cards_status');
+    expect(indexes).toContain('idx_card_checklist_card_id');
+    expect(indexes).toContain('idx_sub_tasks_runId');
+  });
+
   it('createBoard + listBoards round-trip', () => {
     const id = sqlite.createBoard({ title: 'Test Project', agent_type: 'claude-developer' });
     const boards = sqlite.listBoards();

@@ -152,7 +152,7 @@ export function findDangerousMarkers(text: string): string[] {
 }
 
 // Tool names that write files to a target path (Claude-native + MCP names).
-const WRITE_TOOL_NAMES = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'write_file']);
+const WRITE_TOOL_NAMES = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'write_file', 'replace_file_content']);
 
 // Lexical containment of `target` inside `workingDir`. `workingDir` may be
 // absolute or relative to cwd; a relative `target` is interpreted against the

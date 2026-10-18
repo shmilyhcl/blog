@@ -15,6 +15,14 @@ server.js
 assets/
 uploads/
 .agent/
+.agents/
 .zcode/
 .claude/
+.hermes/
+.lingma/
+.qoder/
+.qwen/
+.trae/
+skills-lock.json
 agent-projects/
+

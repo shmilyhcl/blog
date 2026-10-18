@@ -213,4 +213,218 @@ describe('Board API', () => {
     const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardId}`, { method: 'DELETE' });
     expect(res.status).toBe(204);
   });
+
+  // ─── External Sync & Writeback Endpoints ─────────────────────────────────
+
+  it('POST /api/boards/:boardId/sources/sync-all — syncs sources', async () => {
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/sources/sync-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.totalSources).toBeDefined();
+    expect(Array.isArray(data.errors)).toBe(true);
+  });
+
+  it('GET /api/boards/:boardId/cards/:id/delivery-report — returns structured report', async () => {
+    const cardRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Feature Test Report' }),
+    });
+    const cardData = await cardRes.json();
+    const cardId = cardData.card.id;
+
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardId}/delivery-report`);
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.report).toContain('研发交付结项报告');
+    expect(data.report).toContain('Feature Test Report');
+  });
+
+  it('POST /api/boards/:boardId/cards/:id/writeback-checklist — handles non-external card gracefully', async () => {
+    const cardRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Local Only Card' }),
+    });
+    const cardData = await cardRes.json();
+    const cardId = cardData.card.id;
+
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardId}/writeback-checklist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.ok).toBe(false);
+    expect(data.message).toContain('未关联外部任务数据源');
+  });
+
+  it('GET /api/boards/:boardId/cards/:id/git-diff — returns diff payload', async () => {
+    const cardRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Diff Card' }),
+    });
+    const cardData = await cardRes.json();
+    const cardId = cardData.card.id;
+
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardId}/git-diff`);
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.ok).toBe(true);
+    expect(typeof data.diff).toBe('string');
+    expect(typeof data.branch).toBe('string');
+  });
+
+  it('GET & POST /api/boards/:boardId/cards/:id/git-branch — inspects and generates branch', async () => {
+    const cardRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Branch Card' }),
+    });
+    const cardData = await cardRes.json();
+    const cardId = cardData.card.id;
+
+    const getRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardId}/git-branch`);
+    expect(getRes.status).toBe(200);
+    const getData = await getRes.json();
+    expect(getData.ok).toBe(true);
+    expect(typeof getData.currentBranch).toBe('string');
+  });
+
+  it('POST /api/boards/:boardId/cards/:id/git-commit — validates message requirement', async () => {
+    const cardRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Commit Test Card' }),
+    });
+    const cardData = await cardRes.json();
+    const cardId = cardData.card.id;
+
+    // Missing message -> 400
+    const errRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardId}/git-commit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '' }),
+    });
+    expect(errRes.status).toBe(400);
+    const errData = await errRes.json();
+    expect(errData.error).toContain('Commit message 不能为空');
+  });
+
+  it('POST /api/boards/:boardId/cards/:id/open-editor — handles open request', async () => {
+    const cardRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Open Editor Card' }),
+    });
+    const cardData = await cardRes.json();
+    const cardId = cardData.card.id;
+
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardId}/open-editor`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ editor: 'vscode' }),
+    });
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.editor).toBe('vscode');
+    expect(typeof data.message).toBe('string');
+  });
+
+  it('POST & PATCH /api/boards/:boardId/cards — persists due_date correctly', async () => {
+    const isoDate = '2026-10-25T12:00:00.000Z';
+    const cardRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Due Date Card', due_date: isoDate }),
+    });
+    expect(cardRes.status).toBe(201);
+    const cardData = await cardRes.json();
+    expect(cardData.card.due_date).toBe(isoDate);
+
+    // Update due_date
+    const newDate = '2026-10-28T18:00:00.000Z';
+    const patchRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardData.card.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ due_date: newDate }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchData = await patchRes.json();
+    expect(patchData.card.due_date).toBe(newDate);
+
+    // Clear due_date
+    const clearRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${cardData.card.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ due_date: null }),
+    });
+    expect(clearRes.status).toBe(200);
+    const clearData = await clearRes.json();
+    expect(clearData.card.due_date).toBeNull();
+  });
+
+  // ─── Project Repo & Code Inspection ───────────────────────────────────────
+
+  it('GET /api/boards/:boardId/repo — returns project repository information and documents', async () => {
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/repo`);
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.ok).toBe(true);
+    expect(data.repo).toBeDefined();
+    expect(data.repo.exists).toBe(true);
+    expect(typeof data.repo.workingDir).toBe('string');
+    expect(Array.isArray(data.repo.documents)).toBe(true);
+  });
+
+  it('GET /api/boards/:boardId/repo/tree — returns file tree of the project', async () => {
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/repo/tree`);
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.ok).toBe(true);
+    expect(Array.isArray(data.tree)).toBe(true);
+    expect(data.tree.some((n: any) => n.name === 'package.json')).toBe(true);
+  });
+
+  it('GET /api/boards/:boardId/repo/file — safely reads file and rejects path traversal', async () => {
+    // Read package.json safely
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/repo/file?path=package.json`);
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.ok).toBe(true);
+    expect(data.content).toContain('dual-agent-orchestrator');
+
+    // Attempt path traversal
+    const traversalRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/repo/file?path=../../etc/passwd`);
+    expect([403, 404]).toContain(traversalRes.status);
+  });
+
+  it('POST /api/boards/:boardId/repo/git-cmd — executes git commands safely', async () => {
+    const res = await fetch(`${baseUrl}/api/boards/${testBoardId}/repo/git-cmd`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'git status' }),
+    });
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.code).toBe(0);
+    expect(typeof data.stdout).toBe('string');
+
+    // Reject command with shell injection characters
+    const injectRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/repo/git-cmd`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'status && echo evil' }),
+    });
+    expect(injectRes.status).toBe(200);
+    const injectData = await injectRes.json();
+    expect(injectData.success).toBe(false);
+    expect(injectData.stderr).toContain('安全');
+  });
 });
+
+

@@ -226,6 +226,7 @@ export function initDb() {
       acceptance TEXT,
       acceptance_results TEXT,
       verify_command TEXT,
+      due_date TEXT,
       order_index INTEGER DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -279,6 +280,16 @@ export function initDb() {
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_hasEmbedding ON doc_chunks(hasEmbedding);
     CREATE INDEX IF NOT EXISTS idx_knowledge_docs_status ON knowledge_docs(status);
     CREATE INDEX IF NOT EXISTS idx_knowledge_docs_category ON knowledge_docs(category);
+    CREATE INDEX IF NOT EXISTS idx_logs_runId ON logs(runId);
+    CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_cards_board_id ON cards(board_id);
+    CREATE INDEX IF NOT EXISTS idx_cards_sprint_id ON cards(sprint_id);
+    CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status);
+    CREATE INDEX IF NOT EXISTS idx_card_checklist_card_id ON card_checklist(card_id);
+    CREATE INDEX IF NOT EXISTS idx_sub_tasks_runId ON sub_tasks(runId);
+    CREATE INDEX IF NOT EXISTS idx_sprints_board_id ON sprints(board_id);
+    CREATE INDEX IF NOT EXISTS idx_task_sources_board_id ON task_sources(board_id);
+    CREATE INDEX IF NOT EXISTS idx_story_nodes_runId ON story_nodes(runId);
   `);
 
   // ─── Knowledge Base Initialization ──────────────────────────────────────
@@ -393,6 +404,9 @@ export function initDb() {
   } catch (error) { /* already exists */ }
   try {
     db.exec('ALTER TABLE cards ADD COLUMN verify_command TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN due_date TEXT');
   } catch (error) { /* already exists */ }
 
   // One-time rebuild: sub_tasks created before ON DELETE CASCADE existed made
@@ -1264,7 +1278,7 @@ export function listBoards(): any[] {
   return localDb.prepare('SELECT * FROM boards ORDER BY sort_index ASC, created_at ASC').all();
 }
 
-export function updateBoard(id: string, patch: { title?: string; description?: string; agent_type?: string; working_dir?: string | null }): void {
+export function updateBoard(id: string, patch: { title?: string; description?: string; agent_type?: string; working_dir?: string | null; layout_mode?: 'free' | 'columns' }): void {
   const localDb = initDb();
   const fields: string[] = [];
   const values: any[] = [];
@@ -1272,6 +1286,7 @@ export function updateBoard(id: string, patch: { title?: string; description?: s
   if (patch.description !== undefined) { fields.push('description = ?'); values.push(patch.description); }
   if (patch.agent_type !== undefined) { fields.push('agent_type = ?'); values.push(patch.agent_type); }
   if (patch.working_dir !== undefined) { fields.push('working_dir = ?'); values.push(patch.working_dir || null); }
+  if (patch.layout_mode !== undefined) { fields.push('layout_mode = ?'); values.push(patch.layout_mode); }
   if (fields.length === 0) return;
   fields.push('updated_at = ?');
   values.push(new Date().toISOString());
@@ -1298,7 +1313,7 @@ export function reorderBoards(orderedIds: string[]): void {
 export function createCard(input: {
   board_id: string; title: string; description?: string; sprint_id?: string;
   source?: string; external_ref?: string; external_url?: string; acceptance?: string[];
-  tags?: string[];
+  tags?: string[]; status?: string; due_date?: string | null; priority?: number;
 }): string {
   const localDb = initDb();
   const id = makeId('card');
@@ -1307,14 +1322,17 @@ export function createCard(input: {
   localDb.prepare(
     `INSERT INTO cards (id, board_id, sprint_id, title, description, status, priority, tags,
                         grid_x, grid_y, grid_w, grid_h, agent_run_id, agent_status, agent_summary,
-                        source, external_ref, external_url, acceptance,
+                        source, external_ref, external_url, acceptance, due_date,
                         order_index, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'backlog', 0, ?, 0, 0, 4, 2, NULL, 'idle', NULL, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 4, 2, NULL, 'idle', NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id, input.board_id, input.sprint_id || null, input.title, input.description || null,
+    input.status || 'backlog',
+    input.priority ?? 0,
     JSON.stringify(input.tags || []),
     input.source || 'local', input.external_ref || null, input.external_url || null,
     input.acceptance?.length ? JSON.stringify(input.acceptance) : null,
+    input.due_date || null,
     maxIdx.m + 1, now, now
   );
   return id;
@@ -1330,6 +1348,7 @@ export function getCard(id: string): any | undefined {
     acceptance: (() => { try { return r.acceptance ? JSON.parse(r.acceptance) : null; } catch { return null; } })(),
     acceptance_results: (() => { try { return r.acceptance_results ? JSON.parse(r.acceptance_results) : null; } catch { return null; } })(),
     verify_command: r.verify_command || null,
+    due_date: r.due_date || null,
   };
 }
 
@@ -1342,6 +1361,7 @@ export function listCards(boardId: string): any[] {
     acceptance: r.acceptance ? (() => { try { return JSON.parse(r.acceptance); } catch { return null; } })() : null,
     acceptance_results: r.acceptance_results ? (() => { try { return JSON.parse(r.acceptance_results); } catch { return null; } })() : null,
     verify_command: r.verify_command || null,
+    due_date: r.due_date || null,
   }));
 }
 
@@ -1351,11 +1371,12 @@ export function updateCard(id: string, patch: {
   grid_x?: number; grid_y?: number; grid_w?: number; grid_h?: number;
   agent_run_id?: string | null; agent_status?: string; agent_summary?: string | null;
   source?: string; external_ref?: string | null; external_url?: string | null; acceptance?: string[] | null; acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string }> | null; verify_command?: string | null;
+  due_date?: string | null;
 }): void {
   const localDb = initDb();
   const fields: string[] = [];
   const values: any[] = [];
-  const simpleString = ['title', 'description', 'status', 'agent_status', 'agent_summary', 'sprint_id', 'agent_run_id', 'source', 'external_ref', 'external_url'];
+  const simpleString = ['title', 'description', 'status', 'agent_status', 'agent_summary', 'sprint_id', 'agent_run_id', 'source', 'external_ref', 'external_url', 'due_date'];
   const simpleNumber = ['priority', 'grid_x', 'grid_y', 'grid_w', 'grid_h'];
   for (const k of simpleString) {
     if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }

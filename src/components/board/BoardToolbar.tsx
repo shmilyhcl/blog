@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus, Search, X, SlidersHorizontal, Link2 } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal, Link2, LayoutGrid, Columns3, RefreshCw, FolderGit, Maximize2, Minimize2 } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
 
 export interface Filter {
@@ -7,9 +7,10 @@ export interface Filter {
   status: string;
   priority: string;
   tags: string;
+  source?: string;
 }
 
-export const EMPTY_FILTER: Filter = { query: '', status: '', priority: '', tags: '' };
+export const EMPTY_FILTER: Filter = { query: '', status: '', priority: '', tags: '', source: '' };
 
 interface Props {
   board: Board;
@@ -24,6 +25,15 @@ interface Props {
   /** 筛选生效时显示的匹配计数 */
   resultCount?: { shown: number; total: number };
   onOpenSources?: () => void;
+  onSyncSources?: () => void;
+  isSyncingSources?: boolean;
+  lastSyncedText?: string | null;
+  larkListenerStatus?: { running: boolean; ready: boolean; eventCount: number; error: string | null; hint: string | null } | null;
+  layoutMode?: 'free' | 'columns';
+  onToggleLayoutMode?: (mode: 'free' | 'columns') => void;
+  onOpenRepo?: () => void;
+  isImmersive?: boolean;
+  onToggleImmersive?: () => void;
 }
 
 const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
@@ -32,7 +42,12 @@ const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
   'story': { emoji: '📖', name: '小说创作' },
 };
 
-export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange, newCardInputRef, newCardButtonRef, searchInputRef, resultCount, onOpenSources }: Props) {
+export default function BoardToolbar({
+  board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange,
+  newCardInputRef, newCardButtonRef, searchInputRef, resultCount, onOpenSources,
+  onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus, layoutMode = 'free', onToggleLayoutMode,
+  onOpenRepo, isImmersive, onToggleImmersive
+}: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(board.title);
   const [showNewCard, setShowNewCard] = useState(false);
@@ -40,7 +55,7 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
   const [newCardTitle, setNewCardTitle] = useState('');
   const localFilter = filter ?? EMPTY_FILTER;
   const setFilter = onFilterChange ?? (() => {});
-  const hasFilter = Boolean(localFilter.query || localFilter.status || localFilter.priority || localFilter.tags);
+  const hasFilter = Boolean(localFilter.query || localFilter.status || localFilter.priority || localFilter.tags || localFilter.source);
 
   const commitTitle = () => {
     if (titleDraft.trim() && titleDraft !== board.title) {
@@ -97,6 +112,19 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
         </select>
       </div>
 
+      {/* 关联本地代码仓库 */}
+      <button
+        type="button"
+        onClick={() => onOpenRepo?.()}
+        className="flex items-center gap-1.5 px-2.5 py-1 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded text-xs text-slate-700 transition-colors cursor-pointer group shadow-xs"
+        title={`关联本地代码仓库：${board.working_dir || '未设置 (点击关联)'}`}
+      >
+        <FolderGit className="w-3.5 h-3.5 text-indigo-600 group-hover:scale-110 transition-transform" />
+        <span className="font-mono max-w-[140px] truncate font-medium">
+          {board.working_dir ? board.working_dir.split('/').filter(Boolean).pop() : '关联本地代码'}
+        </span>
+      </button>
+
       <div className="flex-1" />
 
       {/* 搜索 + 筛选切换 */}
@@ -129,6 +157,45 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
           </span>
         )}
         <button
+          onClick={() => onSyncSources?.()}
+          disabled={isSyncingSources}
+          className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:opacity-50 transition-colors font-medium shadow-sm"
+          title="从飞书等已配置数据源同步最新任务到看板"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isSyncingSources ? 'animate-spin' : ''}`} />
+          <span>同步任务</span>
+          {lastSyncedText && (
+            <span className="hidden xl:inline text-[10px] text-blue-500 font-normal ml-0.5">({lastSyncedText})</span>
+          )}
+        </button>
+
+        {larkListenerStatus && (
+          larkListenerStatus.running ? (
+            <button
+              type="button"
+              onClick={() => onOpenSources?.()}
+              className="hidden lg:flex items-center gap-1.5 text-xs px-2 py-1.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors font-medium"
+              title={`飞书实时监听已就绪 (已接收 ${larkListenerStatus.eventCount} 条事件)`}
+            >
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              <span>飞书推送在线</span>
+            </button>
+          ) : (
+            larkListenerStatus.error ? (
+              <button
+                type="button"
+                onClick={() => onOpenSources?.()}
+                className="hidden lg:flex items-center gap-1.5 text-xs px-2 py-1.5 rounded border border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100 transition-colors"
+                title={`飞书监听待配置：${larkListenerStatus.error}`}
+              >
+                <span className="w-2 h-2 rounded-full bg-amber-500" />
+                <span>飞书事件需开通</span>
+              </button>
+            ) : null
+          )
+        )}
+
+        <button
           onClick={() => onOpenSources?.()}
           className="flex items-center gap-1 text-xs px-2 py-1.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50"
           title="管理外部任务数据源（飞书 CLI / 本地记忆），导入待办为卡片"
@@ -144,6 +211,52 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
         >
           <SlidersHorizontal className="w-3.5 h-3.5" /> 筛选
         </button>
+
+        {/* 视图模式切换：分栏看板 vs 自由画布 */}
+        <div className="flex items-center bg-slate-100 rounded p-0.5 border border-slate-200">
+          <button
+            type="button"
+            onClick={() => onToggleLayoutMode?.('columns')}
+            className={`flex items-center gap-1 text-xs px-2 py-1 rounded transition-colors ${
+              layoutMode === 'columns'
+                ? 'bg-white text-indigo-700 shadow-sm font-medium'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+            title="切换为分栏看板视图"
+          >
+            <Columns3 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">分栏</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleLayoutMode?.('free')}
+            className={`flex items-center gap-1 text-xs px-2 py-1 rounded transition-colors ${
+              layoutMode !== 'columns'
+                ? 'bg-white text-indigo-700 shadow-sm font-medium'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+            title="切换为自由画布网格视图"
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">画布</span>
+          </button>
+        </div>
+
+        {onToggleImmersive && (
+          <button
+            type="button"
+            onClick={onToggleImmersive}
+            className={`flex items-center gap-1 text-xs px-2 py-1.5 rounded border transition-colors cursor-pointer shadow-xs ${
+              isImmersive
+                ? 'bg-indigo-50 border-indigo-400 text-indigo-700 font-medium'
+                : 'border-slate-300 text-slate-600 hover:bg-slate-50'
+            }`}
+            title={isImmersive ? '退出沉浸模式（展开顶部导航）' : '收起顶部导航，进入沉浸工作模式'}
+          >
+            {isImmersive ? <Minimize2 className="w-3.5 h-3.5 text-indigo-600" /> : <Maximize2 className="w-3.5 h-3.5 text-slate-500" />}
+            <span className="hidden md:inline">{isImmersive ? '还原' : '沉浸'}</span>
+          </button>
+        )}
       </div>
 
       {showNewCard ? (
@@ -194,6 +307,19 @@ export default function BoardToolbar({ board, onAddCard, onRenameBoard, onChange
             <option value="in_progress">in_progress</option>
             <option value="review">review</option>
             <option value="done">done</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1">
+          <span className="text-slate-500">来源</span>
+          <select
+            value={localFilter.source || ''}
+            onChange={e => setFilter({ ...localFilter, source: e.target.value })}
+            className="border border-slate-300 rounded px-1.5 py-0.5 text-xs bg-white"
+          >
+            <option value="">全部来源</option>
+            <option value="external">仅外部任务 (飞书等)</option>
+            <option value="feishu">飞书任务 (feishu)</option>
+            <option value="local">仅看板自建/本地</option>
           </select>
         </label>
         <label className="flex items-center gap-1">

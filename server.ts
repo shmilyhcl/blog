@@ -87,6 +87,16 @@ setInterval(() => {
     .catch((e) => console.warn('[sources] poll failed:', e?.message || e));
 }, 30_000).unref?.();
 
+// Feishu / Lark real-time event listener (subscribes to task.task.update_user_access_v2)
+import('./src/integrations/larkEventListener').then(({ startLarkEventListener }) => {
+  try {
+    startLarkEventListener('auto');
+  } catch (err: any) {
+    console.warn('[server] larkEventListener startup failed:', err?.message || err);
+  }
+}).catch(() => { /* non-fatal */ });
+
+
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 

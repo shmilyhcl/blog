@@ -18,7 +18,7 @@ import {
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
 import { pushCardUpdateToSource } from './taskSources';
-import { runVerification } from '../projectTooling';
+import { runVerification, getRunCommitSha, getRecentCommits } from '../projectTooling';
 import { notifyFeishu } from './notify';
 
 export interface DecomposeResult {
@@ -235,6 +235,65 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
 }
 
 /**
+ * Generate a structured engineering delivery report for a card, incorporating
+ * git commits, checklist status, objective command results and acceptance criteria.
+ */
+export async function generateDeliveryReport(cardId: string, runId?: string | null): Promise<{
+  report: string;
+  commitSha?: string;
+  checklistSummary: string;
+  acceptanceSummary: string;
+}> {
+  const card = getCard(cardId);
+  if (!card) throw new Error('卡片不存在');
+
+  const run = runId ? getRun(runId) : (card.agent_run_id ? getRun(card.agent_run_id) : null);
+  const checklist = listChecklistItems(cardId);
+  const acceptance = Array.isArray(card.acceptance) ? card.acceptance : [];
+  const acceptanceResults = Array.isArray(card.acceptance_results) ? card.acceptance_results : [];
+
+  let commitSha: string | undefined;
+  if (run?.workingDir) {
+    try {
+      const sha = await getRunCommitSha(run.workingDir, run.id);
+      if (sha) {
+        commitSha = sha;
+      } else {
+        const recent = await getRecentCommits(run.workingDir, 1);
+        if (recent.length > 0) commitSha = recent[0].sha;
+      }
+    } catch { /* best effort */ }
+  }
+
+  const doneCount = checklist.filter(i => i.done).length;
+  const checklistLines = checklist.map((it, idx) => `${idx + 1}. [${it.done ? 'x' : ' '}] ${it.title}`);
+  const passedCriteriaCount = acceptanceResults.filter(r => r.passed).length;
+  const acceptanceLines = acceptance.map((a, idx) => {
+    const res = acceptanceResults.find(r => r.criterion === a);
+    const passed = res?.passed === true;
+    const note = res?.overridden ? '（人工放行）' : (res?.reason ? `（${res.reason}）` : '');
+    return `${idx + 1}. [${passed ? 'x' : ' '}] ${a}${note}`;
+  });
+
+  const report = [
+    `【研发交付结项报告】${card.title}`,
+    `状态：${card.status.toUpperCase()}`,
+    commitSha ? `代码提交 Commit: \`${commitSha.slice(0, 10)}\`` : '',
+    (card as any).verify_command ? `客观验证命令: \`${(card as any).verify_command}\`` : '',
+    acceptance.length ? `验收门禁 (${passedCriteriaCount}/${acceptance.length} 达成)：\n${acceptanceLines.join('\n')}` : '',
+    checklist.length ? `开发事项清单 (${doneCount}/${checklist.length} 完成)：\n${checklistLines.join('\n')}` : '',
+    card.agent_summary ? `研发总结：${card.agent_summary}` : '',
+  ].filter(Boolean).join('\n\n');
+
+  return {
+    report,
+    commitSha,
+    checklistSummary: checklistLines.join('; '),
+    acceptanceSummary: acceptanceLines.join('; '),
+  };
+}
+
+/**
  * Settle a dispatched card after its agent run reached a terminal state:
  * acceptance gate (when criteria exist) → card status → push back to the
  * external task source. Best-effort end to end; never throws.
@@ -265,21 +324,40 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
     // Persist per-criterion verdicts so the board can show "3/5 达标" and the
     // next dispatch can inject the unmet criteria.
     updateCard(cardId, { acceptance_results: verdict.results });
+    const delivery = await generateDeliveryReport(cardId, runId);
+
     if (verdict.passed) {
       updateCardAgent(cardId, {
         agent_status: 'completed',
         agent_summary: verdict.summary || '验收通过',
       });
       updateCard(cardId, { status: 'done' });
-      await pushCardUpdateToSource({ ...card, status: 'done', agent_summary: verdict.summary });
+      await pushCardUpdateToSource({
+        ...card,
+        status: 'done',
+        agent_summary: verdict.summary || '验收通过',
+        commitSha: delivery.commitSha,
+        checklistSummary: delivery.checklistSummary,
+        acceptanceSummary: delivery.acceptanceSummary,
+        report: delivery.report,
+      });
     } else {
       const passCount = verdict.results.filter(r => r.passed).length;
+      const failSummary = `⚠️ 验收 ${passCount}/${verdict.results.length} 条达标：${verdict.failedCriteria.join('；').slice(0, 300)}`;
       updateCardAgent(cardId, {
         agent_status: 'completed',
-        agent_summary: `⚠️ 验收 ${passCount}/${verdict.results.length} 条达标：${verdict.failedCriteria.join('；').slice(0, 300)}`,
+        agent_summary: failSummary,
       });
       updateCard(cardId, { status: 'review' });
-      await pushCardUpdateToSource({ ...card, status: 'review', agent_summary: `验收未通过：${verdict.failedCriteria.join('；')}` });
+      await pushCardUpdateToSource({
+        ...card,
+        status: 'review',
+        agent_summary: `验收未通过：${verdict.failedCriteria.join('；')}`,
+        commitSha: delivery.commitSha,
+        checklistSummary: delivery.checklistSummary,
+        acceptanceSummary: delivery.acceptanceSummary,
+        report: delivery.report,
+      });
       void notifyFeishu(`卡片验收未通过：${card.title}`, [
         `**卡片:** ${card.title}`,
         `**达标:** ${passCount}/${verdict.results.length}`,

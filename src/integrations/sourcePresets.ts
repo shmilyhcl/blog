@@ -39,6 +39,18 @@ const DEFAULT_PRESETS: SourcePreset[] = [
     updateCommandTemplate: 'feishu-cli task update {ref} --status {status} --note "{summary}"',
     hint: '命令按社区 feishu-cli 约定给出；若你使用的 CLI 不同，可在系统设置 sourcePreset_feishu 覆盖任意字段。',
   },
+  {
+    id: 'github',
+    name: 'GitHub Issues',
+    binary: 'gh',
+    installCommand: 'brew install gh',
+    authLoginCommand: 'gh auth login --web',
+    authStatusCommand: 'gh auth status',
+    fetchCommandTemplate: `gh issue list --limit 30 --json number,title,body,url,state --jq '[.[] | {ref: ("#" + (.number|tostring)), title: .title, description: .body, url: .url, status: (if .state == "CLOSED" then "done" else "todo" end)}]'`,
+    updateCommandTemplate: `gh issue comment {ref} --body "【Agent 状态更新】{status}: {summary}"`,
+    hint: '使用官方 GitHub CLI (gh) 导入当前仓库的 Issues，完成时自动回写 Issue 评论。可在系统设置 sourcePreset_github 覆盖。',
+    docsUrl: 'https://cli.github.com',
+  },
 ];
 
 /** Merge user overrides (setting `sourcePreset_<id>` JSON) over the defaults. */

@@ -14,6 +14,7 @@ import { exec } from 'child_process';
 import {
   TaskSourceRow, getTaskSource, listTaskSources,
   markTaskSourceSynced, createCard, updateCard, listCards, getRuns,
+  getCard, listChecklistItems,
 } from '../db/sqlite';
 
 export interface ExternalTask {
@@ -24,6 +25,7 @@ export interface ExternalTask {
   /** Upstream lifecycle status (lowercased) — terminal values drive archival. */
   status?: string;
   tags?: string[];
+  due_date?: string;
 }
 
 export interface SyncResult {
@@ -35,8 +37,14 @@ export interface SyncResult {
 }
 
 export interface SourcePushUpdate {
-  status: 'completed' | 'failed';
+  status: 'completed' | 'failed' | 'in_progress' | 'todo';
   summary: string;
+  commitSha?: string;
+  filesChanged?: string[];
+  verifyResult?: string;
+  checklistSummary?: string;
+  acceptanceSummary?: string;
+  report?: string;
 }
 
 interface TaskSourceConnector {
@@ -59,6 +67,23 @@ function execCommand(cmd: string, timeoutMs: number): Promise<{ code: number | n
   });
 }
 
+function parseDueDate(t: any): string | undefined {
+  const rawDue = t?.due_time ?? t?.due_date ?? t?.deadline ?? t?.due?.timestamp;
+  if (!rawDue) return undefined;
+  if (typeof rawDue === 'number' || (typeof rawDue === 'string' && /^\d+$/.test(rawDue))) {
+    const num = Number(rawDue);
+    const ms = num < 1e11 ? num * 1000 : num;
+    try { return new Date(ms).toISOString(); } catch { return undefined; }
+  }
+  if (typeof rawDue === 'string' && rawDue.trim()) {
+    try {
+      const d = new Date(rawDue);
+      if (!isNaN(d.getTime())) return d.toISOString();
+    } catch { return undefined; }
+  }
+  return undefined;
+}
+
 function normalizeTasks(raw: any): ExternalTask[] {
   const list = Array.isArray(raw) ? raw : Array.isArray(raw?.tasks) ? raw.tasks : [];
   return list
@@ -69,6 +94,7 @@ function normalizeTasks(raw: any): ExternalTask[] {
       url: t?.url || undefined,
       status: t?.status ? String(t.status).toLowerCase() : undefined,
       tags: Array.isArray(t?.tags) ? t.tags.map(String) : undefined,
+      due_date: parseDueDate(t),
     }))
     .filter(t => t.ref && t.title);
 }
@@ -94,11 +120,31 @@ const cliConnector: TaskSourceConnector = {
   async pushUpdate(source, ref, update): Promise<boolean> {
     const tpl = String(source.config?.updateCommandTemplate || '').trim();
     if (!tpl) return false; // source is read-only — not an error
+
+    // Peel off source prefix if present (e.g. "feishu:123" -> "123")
+    const rawRef = ref.startsWith(`${source.id}:`) ? ref.slice(source.id.length + 1) : ref;
     const safe = (v: string) => v.replace(/["`$\\]/g, '');
+
+    const commitSha = update.commitSha ? safe(update.commitSha) : '';
+    const files = Array.isArray(update.filesChanged) ? safe(update.filesChanged.join(', ')) : '';
+    const verifyResult = update.verifyResult ? safe(update.verifyResult) : '';
+    const checklistSummary = update.checklistSummary ? safe(update.checklistSummary) : '';
+    const acceptanceSummary = update.acceptanceSummary ? safe(update.acceptanceSummary) : '';
+    const report = update.report ? safe(update.report) : safe(update.summary);
+
     const cmd = tpl
+      .replace(/\{rawRef\}/g, safe(rawRef))
       .replace(/\{ref\}/g, safe(ref))
+      .replace(/\{fullRef\}/g, safe(ref))
       .replace(/\{status\}/g, safe(update.status))
-      .replace(/\{summary\}/g, safe(update.summary).slice(0, 300));
+      .replace(/\{summary\}/g, safe(update.summary).slice(0, 500))
+      .replace(/\{commitSha\}/g, commitSha)
+      .replace(/\{files\}/g, files)
+      .replace(/\{verifyResult\}/g, verifyResult)
+      .replace(/\{checklistSummary\}/g, checklistSummary)
+      .replace(/\{acceptanceSummary\}/g, acceptanceSummary)
+      .replace(/\{report\}/g, report.slice(0, 1500));
+
     const r = await execCommand(cmd, 30_000);
     return r.code === 0;
   },
@@ -176,10 +222,12 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
         // Incremental semantics: propagate field changes AND lifecycle status
         // from the external source instead of freezing the first import.
         const nextDescription = t.description ?? existing.description ?? null;
+        const nextDueDate = t.due_date ?? existing.due_date ?? null;
         const fieldChanged =
           existing.title !== t.title ||
           existing.description !== nextDescription ||
-          (existing.external_url || null) !== (t.url || null);
+          (existing.external_url || null) !== (t.url || null) ||
+          (existing.due_date || null) !== nextDueDate;
 
         const terminal = t.status ? TERMINAL_STATUSES.has(t.status) : false;
         const reopened = t.status && !terminal && existing.status === 'done';
@@ -190,6 +238,7 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
             title: t.title,
             description: nextDescription,
             external_url: t.url || null,
+            due_date: nextDueDate,
             status: 'done',
           });
           updated++;
@@ -200,6 +249,7 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
             title: t.title,
             description: nextDescription,
             external_url: t.url || null,
+            due_date: nextDueDate,
             status: 'todo',
           });
           updated++;
@@ -210,6 +260,7 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
             title: t.title,
             description: nextDescription,
             external_url: t.url || null,
+            due_date: nextDueDate,
           });
           updated++;
         } else {
@@ -225,6 +276,7 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
         external_ref: ref,
         external_url: t.url,
         tags: t.tags,
+        due_date: t.due_date,
       });
       // Already finished upstream → import straight to done (no busywork).
       if (t.status && TERMINAL_STATUSES.has(t.status)) {
@@ -243,25 +295,88 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
   }
 }
 
-/** Push a card's terminal state back to its external source (best-effort). */
+/** Push a card's state and delivery report back to its external source (best-effort). */
 export async function pushCardUpdateToSource(card: {
   source?: string | null; external_ref?: string | null;
   status?: string; agent_summary?: string | null;
+  commitSha?: string; filesChanged?: string[];
+  verifyResult?: string; checklistSummary?: string;
+  acceptanceSummary?: string; report?: string;
 }): Promise<boolean> {
   if (!card.source || !card.external_ref) return false;
   const source = getTaskSource(card.source);
   if (!source) return false;
   const connector = CONNECTORS[source.type];
   if (!connector) return false;
-  const status = card.status === 'done' ? 'completed' : 'failed';
+  const status = card.status === 'done' ? 'completed' : (card.status === 'in_progress' ? 'in_progress' : (card.status === 'todo' ? 'todo' : 'failed'));
   try {
     return await connector.pushUpdate(source, card.external_ref, {
       status,
       summary: card.agent_summary || '',
+      commitSha: card.commitSha,
+      filesChanged: card.filesChanged,
+      verifyResult: card.verifyResult,
+      checklistSummary: card.checklistSummary,
+      acceptanceSummary: card.acceptanceSummary,
+      report: card.report,
     });
   } catch {
     return false;
   }
+}
+
+/** Push decomposed checklist & acceptance items to external task (Feishu/etc). */
+export async function pushChecklistToSource(cardId: string): Promise<{ ok: boolean; message: string }> {
+  const card = getCard(cardId);
+  if (!card) return { ok: false, message: '卡片不存在' };
+  if (!card.source || !card.external_ref) return { ok: false, message: '该卡片未关联外部任务数据源' };
+  const source = getTaskSource(card.source);
+  if (!source) return { ok: false, message: '关联的数据源不存在' };
+
+  const items = listChecklistItems(cardId);
+  const acceptance = Array.isArray(card.acceptance) ? card.acceptance : [];
+
+  const doneCount = items.filter(i => i.done).length;
+  const checklistLines = items.map((it, idx) => `${idx + 1}. [${it.done ? 'x' : ' '}] ${it.title}`);
+  const acceptanceLines = acceptance.map((a, idx) => `${idx + 1}. ${a}`);
+
+  const summary = `【开发事项已拆解 (${doneCount}/${items.length})】\n${checklistLines.join('\n')}${acceptanceLines.length ? `\n\n【验收标准】\n${acceptanceLines.join('\n')}` : ''}`;
+
+  const ok = await pushCardUpdateToSource({
+    ...card,
+    status: card.status,
+    agent_summary: summary,
+    checklistSummary: checklistLines.join('; '),
+    acceptanceSummary: acceptanceLines.join('; '),
+    report: summary,
+  });
+
+  return { ok, message: ok ? '开发事项已成功回写至外部任务' : '回写命令执行失败，请检查外部数据源配置' };
+}
+
+/** Sync all active task sources for a given board. */
+export async function syncAllBoardSources(boardId: string): Promise<{
+  totalSources: number;
+  imported: number;
+  updated: number;
+  skipped: number;
+  errors: string[];
+}> {
+  const sources = listTaskSources(boardId).filter(s => s.active);
+  let imported = 0;
+  let updated = 0;
+  let skipped = 0;
+  const errors: string[] = [];
+
+  for (const s of sources) {
+    const res = await syncTaskSource(s.id);
+    imported += res.imported;
+    updated += res.updated;
+    skipped += res.skipped;
+    if (res.error) errors.push(`${s.name}: ${res.error}`);
+  }
+
+  return { totalSources: sources.length, imported, updated, skipped, errors };
 }
 
 // ─── Polling scheduler ─────────────────────────────────────────────────────

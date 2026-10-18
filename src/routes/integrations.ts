@@ -15,6 +15,9 @@ import {
   cancelAuthSession, runPresetInstall, createSourceFromPreset,
 } from '../integrations/sourcePresets';
 import { callUnifiedLlm, extractJsonFromLlm } from '../llm';
+import {
+  getLarkEventListenerStatus, startLarkEventListener, stopLarkEventListener,
+} from '../integrations/larkEventListener';
 
 const router = express.Router();
 
@@ -191,4 +194,22 @@ router.post('/assistant/chat', async (req, res) => {
   }
 });
 
+// ─── Lark Event Listener Management ───────────────────────────────────────
+
+router.get('/sources/lark-listener/status', (_req, res) => {
+  res.json(getLarkEventListenerStatus());
+});
+
+router.post('/sources/lark-listener/start', (req, res) => {
+  const identity = req.body?.identity || 'auto';
+  const result = startLarkEventListener(identity);
+  res.json({ ...result, status: getLarkEventListenerStatus() });
+});
+
+router.post('/sources/lark-listener/stop', (_req, res) => {
+  const result = stopLarkEventListener();
+  res.json({ ...result, status: getLarkEventListenerStatus() });
+});
+
 export default router;
+

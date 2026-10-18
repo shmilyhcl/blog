@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Pencil, Trash2, GripHorizontal, Rocket, Loader2 } from 'lucide-react';
+import { Pencil, Trash2, GripHorizontal, Rocket, Loader2, ExternalLink, Code2, Calendar, Clock, AlertCircle } from 'lucide-react';
 import type { Card, CardStatus, Sprint } from '../../types';
 import AgentStatusChip from './AgentStatusChip';
 import { confirmDialog, showToast } from '../feedback';
@@ -9,6 +9,62 @@ export const STATUS_ORDER: CardStatus[] = ['backlog', 'todo', 'in_progress', 're
 
 const nextStatus = (s: CardStatus): CardStatus =>
   STATUS_ORDER[(STATUS_ORDER.indexOf(s) + 1) % STATUS_ORDER.length];
+
+function DueDateBadge({ dueDate }: { dueDate?: string | null }) {
+  if (!dueDate) return null;
+  const due = new Date(dueDate);
+  if (isNaN(due.getTime())) return null;
+
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const target = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
+  const diffDays = Math.round((target - today) / (1000 * 60 * 60 * 24));
+
+  const formatShort = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
+
+  if (diffDays < 0) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-semibold bg-rose-100 text-rose-700 border border-rose-300 animate-pulse"
+        title={`截止时间：${due.toLocaleDateString()}（已逾期 ${Math.abs(diffDays)} 天）`}
+      >
+        <AlertCircle className="w-2.5 h-2.5 text-rose-600" />
+        <span>逾期 {Math.abs(diffDays)}d</span>
+      </span>
+    );
+  }
+  if (diffDays === 0) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-semibold bg-amber-100 text-amber-800 border border-amber-300"
+        title={`截止时间：${due.toLocaleDateString()}（今日截止）`}
+      >
+        <Clock className="w-2.5 h-2.5 text-amber-600" />
+        <span>今日截止</span>
+      </span>
+    );
+  }
+  if (diffDays === 1) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-medium bg-blue-50 text-blue-700 border border-blue-200"
+        title={`截止时间：${due.toLocaleDateString()}（明日截止）`}
+      >
+        <Clock className="w-2.5 h-2.5 text-blue-600" />
+        <span>明日截止</span>
+      </span>
+    );
+  }
+  return (
+    <span
+      className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-medium bg-slate-50 text-slate-600 border border-slate-200"
+      title={`截止时间：${due.toLocaleDateString()}（剩余 ${diffDays} 天）`}
+    >
+      <Calendar className="w-2.5 h-2.5 text-slate-400" />
+      <span>{formatShort(due)}</span>
+    </span>
+  );
+}
 
 interface Props {
   card: Card;
@@ -54,6 +110,29 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
   const descAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const orderedSprints = sprints && sprints.length > 0 ? orderSprintsForSelect(sprints) : null;
   const currentSprint = orderedSprints?.find(s => s.id === card.sprint_id) || null;
+
+  const [openingEditor, setOpeningEditor] = useState(false);
+  const handleQuickOpenEditor = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setOpeningEditor(true);
+    const targetDir = (card as any).execution_target?.cwd || '';
+    if (targetDir) {
+      window.open(`vscode://file/${encodeURI(targetDir)}`, '_self');
+    }
+    try {
+      const r = await fetch(`/api/boards/${card.board_id}/cards/${card.id}/open-editor`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ editor: 'vscode' }),
+      });
+      const d = await r.json();
+      showToast(d.message || '已唤起 VS Code', d.ok ? 'success' : 'info');
+    } catch {
+      showToast('已发送唤起 VS Code 命令', 'info');
+    } finally {
+      setOpeningEditor(false);
+    }
+  };
 
   const handleDelete = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -117,6 +196,14 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
               </button>
             )
           )}
+          <button
+            onClick={handleQuickOpenEditor}
+            disabled={openingEditor}
+            className="p-1 hover:bg-blue-100 rounded text-slate-500 hover:text-blue-700 disabled:opacity-50"
+            title="在本地 VS Code 中打开此卡片工作区"
+          >
+            {openingEditor ? <Loader2 className="w-3 h-3 animate-spin" /> : <Code2 className="w-3 h-3" />}
+          </button>
           <button
             onClick={(e) => { e.stopPropagation(); onEdit(card); }}
             className="p-1 hover:bg-slate-200 rounded text-slate-500 hover:text-slate-800"
@@ -198,6 +285,7 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
           >
             {card.status.replace('_', ' ')}
           </button>
+          <DueDateBadge dueDate={card.due_date} />
           {orderedSprints && onSprintChange && (
             <select
               value={card.sprint_id || ''}
@@ -227,10 +315,23 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
           )}
           {card.source && card.source !== 'local' && (
             <span
-              className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-medium"
-              title={card.external_url ? `来自外部数据源：${card.external_url}` : '来自外部数据源'}
+              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 font-medium border border-blue-200"
+              title={card.external_url ? `外部任务：${card.external_url}` : '外部任务'}
             >
-              ⬇ 导入
+              <span>{card.source.includes('feishu') || (card.external_url || '').includes('feishu') ? '飞书' : (card.source.includes('github') ? 'GH' : '外部')}</span>
+              {card.external_ref && <span className="opacity-75">{card.external_ref.split(':').pop()}</span>}
+              {card.external_url && (
+                <a
+                  href={card.external_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={e => e.stopPropagation()}
+                  className="hover:text-blue-900"
+                  title="在新标签页直接打开外部任务"
+                >
+                  <ExternalLink className="w-2.5 h-2.5" />
+                </a>
+              )}
             </span>
           )}
           {(card.acceptance?.length ?? 0) > 0 && (

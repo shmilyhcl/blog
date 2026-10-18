@@ -64,6 +64,16 @@ describe('preset overrides & status detection', () => {
     // restore for later tests
     sqlite.setSetting('sourcePreset_feishu', JSON.stringify(FAKE_PRESET));
   });
+
+  it('provides built-in GitHub Issues preset with valid defaults', () => {
+    const p = presets.getPreset('github');
+    expect(p).not.toBeNull();
+    expect(p!.id).toBe('github');
+    expect(p!.name).toContain('GitHub');
+    expect(p!.binary).toBe('gh');
+    expect(p!.fetchCommandTemplate).toContain('gh issue list');
+    expect(p!.updateCommandTemplate).toContain('gh issue comment');
+  });
 });
 
 describe('extractAuthUrl', () => {

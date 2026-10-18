@@ -5,6 +5,8 @@
  */
 
 import { spawn } from 'child_process';
+import fs from 'fs';
+import path from 'path';
 import { Type } from '@google/genai';
 import { AgentRun } from './types';
 import { callUnifiedLlm } from './agentRunner';
@@ -239,6 +241,234 @@ export async function getRecentCommits(workingDir: string, limit = 10): Promise<
   }
 }
 
+/**
+ * Get current git branch name in workingDir.
+ */
+export async function getCurrentBranch(workingDir: string): Promise<string> {
+  try {
+    const out = await spawnGit(workingDir, ['branch', '--show-current']);
+    const trimmed = out.trim();
+    if (trimmed) return trimmed;
+    const rev = await spawnGit(workingDir, ['rev-parse', '--short', 'HEAD']);
+    return rev.trim() || 'HEAD';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Switch to an existing branch or create a new branch.
+ */
+export async function switchOrCreateBranch(
+  workingDir: string,
+  branchName: string
+): Promise<{ branch: string; created: boolean; error?: string }> {
+  const clean = branchName.trim().replace(/\s+/g, '-').replace(/[^a-zA-Z0-9_\-\/.]/g, '');
+  if (!clean) {
+    return { branch: '', created: false, error: '分支名称不合法' };
+  }
+  try {
+    const list = await spawnGit(workingDir, ['branch', '--list', clean]);
+    const exists = list.split('\n').some(b => b.replace(/^\*/, '').trim() === clean);
+    if (exists) {
+      await spawnGit(workingDir, ['checkout', clean]);
+      return { branch: clean, created: false };
+    } else {
+      await spawnGit(workingDir, ['checkout', '-b', clean]);
+      return { branch: clean, created: true };
+    }
+  } catch (e: any) {
+    return { branch: clean, created: false, error: e?.message || String(e) };
+  }
+}
+
+/**
+ * Get unified git diff for a card in workingDir.
+ * Checks specific commit if sha provided; otherwise checks working tree changes or latest HEAD commit.
+ */
+export async function getCardGitDiff(
+  workingDir: string,
+  sha?: string
+): Promise<{
+  diff: string;
+  branch: string;
+  filesChanged: string[];
+  statusSummary: string;
+}> {
+  const branch = await getCurrentBranch(workingDir);
+  let filesChanged: string[] = [];
+  let statusSummary = '';
+
+  try {
+    const statusOut = await spawnGit(workingDir, ['status', '--porcelain']);
+    const statusLines = statusOut.trim().split('\n').filter(Boolean);
+    if (statusLines.length > 0) {
+      statusSummary = `${statusLines.length} 个文件有未提交变更`;
+      filesChanged = statusLines.map(l => l.slice(3).trim());
+    }
+  } catch { /* best effort */ }
+
+  if (sha) {
+    try {
+      const diff = await getCommitDiff(workingDir, sha);
+      const filesOut = await spawnGit(workingDir, ['show', '--name-only', '--format=', sha]);
+      const files = filesOut.trim().split('\n').filter(Boolean);
+      return {
+        diff,
+        branch,
+        filesChanged: files.length ? files : filesChanged,
+        statusSummary: `Commit ${sha.slice(0, 8)}`,
+      };
+    } catch { /* fallback to working tree */ }
+  }
+
+  // If no sha and there are uncommitted changes (tracked or untracked), return them
+  if (filesChanged.length > 0) {
+    let diff = '';
+    try {
+      const uncommitted = await spawnGit(workingDir, ['diff', 'HEAD', '--unified=5']);
+      diff = uncommitted.trim();
+    } catch { /* best effort */ }
+    if (!diff) {
+      diff = `(发现 ${filesChanged.length} 个未提交变更或新创建文件: ${filesChanged.join(', ')})`;
+    }
+    return {
+      diff: diff.slice(0, 50_000),
+      branch,
+      filesChanged,
+      statusSummary: statusSummary || `${filesChanged.length} 个文件有未提交变更`,
+    };
+  }
+
+  // Fallback to latest commit diff
+  try {
+    const headDiff = await spawnGit(workingDir, ['show', 'HEAD', '--format=fuller', '--unified=5']);
+    const headFiles = await spawnGit(workingDir, ['show', '--name-only', '--format=', 'HEAD']);
+    const files = headFiles.trim().split('\n').filter(Boolean);
+    return {
+      diff: headDiff.slice(0, 50_000).trim() || '(暂无代码差异)',
+      branch,
+      filesChanged: files,
+      statusSummary: 'HEAD 提交记录',
+    };
+  } catch (e: any) {
+    return {
+      diff: `获取 Diff 失败: ${e?.message || e}`,
+      branch,
+      filesChanged: [],
+      statusSummary: '获取失败',
+    };
+  }
+}
+
+/**
+ * Commit all current changes in workingDir and optionally push to remote origin.
+ */
+export async function gitCommitAndPush(
+  workingDir: string,
+  message: string,
+  push: boolean = false
+): Promise<{
+  success: boolean;
+  sha?: string;
+  branch?: string;
+  pushed?: boolean;
+  filesCommitted?: number;
+  output?: string;
+  error?: string;
+}> {
+  const cleanMsg = (message || '').trim();
+  if (!cleanMsg) {
+    return { success: false, error: 'Commit message 不能为空' };
+  }
+
+  try {
+    const branch = await getCurrentBranch(workingDir);
+    await spawnGit(workingDir, ['add', '-A']);
+
+    const staged = await spawnGit(workingDir, ['diff', '--cached', '--name-only']);
+    const files = staged.trim().split('\n').filter(Boolean);
+    if (files.length === 0) {
+      return { success: false, error: '工作区暂无任何待提交修改' };
+    }
+
+    const commitOut = await spawnGit(workingDir, [
+      '-c', 'user.name=Developer',
+      '-c', 'user.email=dev@local',
+      'commit', '-m', cleanMsg
+    ]);
+
+    const shaMatch = commitOut.match(/\[[a-zA-Z0-9_\-./]+ ([a-f0-9]+)\]/);
+    const sha = shaMatch ? shaMatch[1] : (await spawnGit(workingDir, ['rev-parse', '--short', 'HEAD'])).trim();
+
+    let pushed = false;
+    let pushOut = '';
+
+    if (push) {
+      try {
+        pushOut = await spawnGit(workingDir, ['push', '-u', 'origin', branch]);
+        pushed = true;
+      } catch (pushErr: any) {
+        try {
+          pushOut = await spawnGit(workingDir, ['push']);
+          pushed = true;
+        } catch {
+          return {
+            success: true,
+            sha,
+            branch,
+            pushed: false,
+            filesCommitted: files.length,
+            output: `${commitOut}\n[提示] 代码已在本地完成 Commit，但 Push 远端失败: ${pushErr.message || pushErr}`,
+          };
+        }
+      }
+    }
+
+    return {
+      success: true,
+      sha,
+      branch,
+      pushed,
+      filesCommitted: files.length,
+      output: `${commitOut}${pushed ? `\n${pushOut || 'Push 成功'}` : ''}`,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: `Git 提交失败: ${err?.message || err}`,
+    };
+  }
+}
+
+/**
+ * Launch an editor (VS Code, Cursor, or system default) for a given directory.
+ */
+export async function openInEditor(
+  workingDir: string,
+  editor: 'vscode' | 'cursor' | 'system' = 'vscode'
+): Promise<{ success: boolean; message: string }> {
+  try {
+    if (process.platform === 'darwin') {
+      if (editor === 'vscode') {
+        await spawnShell(process.cwd(), `(which code >/dev/null 2>&1 && code ${escapeShellArg(workingDir)}) || open -a "Visual Studio Code" ${escapeShellArg(workingDir)} || open ${escapeShellArg(workingDir)}`);
+      } else if (editor === 'cursor') {
+        await spawnShell(process.cwd(), `(which cursor >/dev/null 2>&1 && cursor ${escapeShellArg(workingDir)}) || open -a "Cursor" ${escapeShellArg(workingDir)} || open ${escapeShellArg(workingDir)}`);
+      } else {
+        await spawnShell(process.cwd(), `open ${escapeShellArg(workingDir)}`);
+      }
+    } else {
+      const bin = editor === 'cursor' ? 'cursor' : 'code';
+      await spawnShell(process.cwd(), `(${bin} ${escapeShellArg(workingDir)}) || xdg-open ${escapeShellArg(workingDir)} || true`);
+    }
+    return { success: true, message: `已在 ${editor} 中打开工作区` };
+  } catch (e: any) {
+    return { success: false, message: `唤起编辑器失败: ${e?.message || e}` };
+  }
+}
+
+
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -290,6 +520,297 @@ function spawnShellReturn(cwd: string, script: string): Promise<string> {
 
 function escapeShellArg(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+// ---------------------------------------------------------------------------
+// Project Structure, Documents & Git Inspection Tooling
+// ---------------------------------------------------------------------------
+
+export interface FileTreeNode {
+  name: string;
+  path: string;
+  relativePath: string;
+  isDirectory: boolean;
+  size?: number;
+  extension?: string;
+  children?: FileTreeNode[];
+}
+
+const IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  '.next',
+  '.cache',
+  'coverage',
+  '__pycache__',
+  '.turbo',
+  '.venv',
+  'venv',
+]);
+
+const IGNORED_FILES = new Set([
+  '.DS_Store',
+  'Thumbs.db',
+  'skills-lock.json',
+]);
+
+export function getProjectFileTree(workingDir: string, currentRel = '', depth = 0, maxDepth = 4): FileTreeNode[] {
+  if (depth > maxDepth) return [];
+  const fullPath = currentRel ? path.join(workingDir, currentRel) : workingDir;
+  if (!fs.existsSync(fullPath)) return [];
+
+  try {
+    const entries = fs.readdirSync(fullPath, { withFileTypes: true });
+    const nodes: FileTreeNode[] = [];
+
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') && entry.name !== '.env.example' && entry.name !== '.gitignore' && entry.name !== '.agent') {
+        continue;
+      }
+      if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) {
+        continue;
+      }
+      if (!entry.isDirectory() && IGNORED_FILES.has(entry.name)) {
+        continue;
+      }
+
+      const rel = currentRel ? path.join(currentRel, entry.name) : entry.name;
+      const itemFullPath = path.join(fullPath, entry.name);
+
+      if (entry.isDirectory()) {
+        const children = getProjectFileTree(workingDir, rel, depth + 1, maxDepth);
+        nodes.push({
+          name: entry.name,
+          path: itemFullPath,
+          relativePath: rel,
+          isDirectory: true,
+          children,
+        });
+      } else {
+        let size = 0;
+        try {
+          size = fs.statSync(itemFullPath).size;
+        } catch {}
+        const ext = path.extname(entry.name).toLowerCase().replace(/^\./, '');
+        nodes.push({
+          name: entry.name,
+          path: itemFullPath,
+          relativePath: rel,
+          isDirectory: false,
+          size,
+          extension: ext,
+        });
+      }
+    }
+
+    nodes.sort((a, b) => {
+      if (a.isDirectory && !b.isDirectory) return -1;
+      if (!a.isDirectory && b.isDirectory) return 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    return nodes;
+  } catch {
+    return [];
+  }
+}
+
+export interface ProjectDocument {
+  name: string;
+  path: string;
+  relativePath: string;
+  size: number;
+  category: 'readme' | 'design' | 'doc' | 'spec';
+}
+
+export function getProjectDocumentList(workingDir: string): ProjectDocument[] {
+  if (!fs.existsSync(workingDir)) return [];
+  const docs: ProjectDocument[] = [];
+
+  function scan(dir: string, rel: string, depth: number) {
+    if (depth > 3) return;
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const e of entries) {
+        if (e.isDirectory()) {
+          if (IGNORED_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.agent')) continue;
+          scan(path.join(dir, e.name), rel ? path.join(rel, e.name) : e.name, depth + 1);
+        } else if (e.isFile() && (e.name.endsWith('.md') || e.name.endsWith('.markdown') || e.name === 'LICENSE')) {
+          const itemPath = path.join(dir, e.name);
+          const itemRel = rel ? path.join(rel, e.name) : e.name;
+          let category: ProjectDocument['category'] = 'doc';
+          const lower = e.name.toLowerCase();
+          if (lower.startsWith('readme')) category = 'readme';
+          else if (itemRel.includes('.agent') || lower.includes('design') || lower.includes('spec') || lower.includes('architecture')) category = 'design';
+          else if (itemRel.startsWith('doc')) category = 'doc';
+
+          let size = 0;
+          try { size = fs.statSync(itemPath).size; } catch {}
+          docs.push({ name: e.name, path: itemPath, relativePath: itemRel, size, category });
+        }
+      }
+    } catch {}
+  }
+
+  scan(workingDir, '', 0);
+
+  const order: Record<string, number> = { readme: 0, design: 1, doc: 2, spec: 3 };
+  docs.sort((a, b) => {
+    const diff = (order[a.category] ?? 99) - (order[b.category] ?? 99);
+    if (diff !== 0) return diff;
+    return a.relativePath.localeCompare(b.relativePath);
+  });
+
+  return docs;
+}
+
+export interface ProjectRepoInfo {
+  workingDir: string;
+  exists: boolean;
+  isGit: boolean;
+  currentBranch: string;
+  remoteUrl: string;
+  statusSummary: string;
+  uncommittedFiles: Array<{ file: string; status: 'modified' | 'untracked' | 'staged' | 'deleted' }>;
+  recentCommits: Array<{ sha: string; author: string; date: string; subject: string }>;
+  documents: ProjectDocument[];
+}
+
+export async function getProjectRepoInfo(workingDir: string): Promise<ProjectRepoInfo> {
+  const resolved = path.resolve(workingDir || process.cwd());
+  const exists = fs.existsSync(resolved);
+  if (!exists) {
+    return {
+      workingDir: resolved,
+      exists: false,
+      isGit: false,
+      currentBranch: '',
+      remoteUrl: '',
+      statusSummary: '本地路径不存在',
+      uncommittedFiles: [],
+      recentCommits: [],
+      documents: [],
+    };
+  }
+
+  let isGit = false;
+  try {
+    const out = await spawnGit(resolved, ['rev-parse', '--is-inside-work-tree']);
+    isGit = out.trim() === 'true';
+  } catch {
+    isGit = false;
+  }
+
+  const documents = getProjectDocumentList(resolved);
+
+  if (!isGit) {
+    return {
+      workingDir: resolved,
+      exists: true,
+      isGit: false,
+      currentBranch: '',
+      remoteUrl: '',
+      statusSummary: '未初始化 Git 仓库',
+      uncommittedFiles: [],
+      recentCommits: [],
+      documents,
+    };
+  }
+
+  const currentBranch = await getCurrentBranch(resolved);
+  let remoteUrl = '';
+  try {
+    remoteUrl = (await spawnGit(resolved, ['remote', 'get-url', 'origin'])).trim();
+  } catch {}
+
+  const uncommittedFiles: Array<{ file: string; status: 'modified' | 'untracked' | 'staged' | 'deleted' }> = [];
+  let statusSummary = '工作区代码干净 (Clean)';
+
+  try {
+    const statusOut = await spawnGit(resolved, ['status', '--porcelain']);
+    const lines = statusOut.split('\n').filter(Boolean);
+    for (const l of lines) {
+      const code = l.slice(0, 2);
+      const file = l.slice(3).trim();
+      let status: 'modified' | 'untracked' | 'staged' | 'deleted' = 'modified';
+      if (code === '??') status = 'untracked';
+      else if (code.includes('A') || code.startsWith('M ')) status = 'staged';
+      else if (code.includes('D')) status = 'deleted';
+      uncommittedFiles.push({ file, status });
+    }
+    if (uncommittedFiles.length > 0) {
+      statusSummary = `${uncommittedFiles.length} 个文件有未提交变动`;
+    }
+  } catch {}
+
+  const recentCommits = await getRecentCommits(resolved, 15);
+
+  return {
+    workingDir: resolved,
+    exists: true,
+    isGit: true,
+    currentBranch,
+    remoteUrl,
+    statusSummary,
+    uncommittedFiles,
+    recentCommits,
+    documents,
+  };
+}
+
+export async function runProjectGitCommand(
+  workingDir: string,
+  rawCommand: string
+): Promise<{ success: boolean; code: number; stdout: string; stderr: string; command: string }> {
+  const trimmed = rawCommand.trim();
+  const cmdStr = trimmed.startsWith('git ') ? trimmed.slice(4).trim() : (trimmed === 'git' ? 'status' : trimmed);
+
+  if (!cmdStr) {
+    return { success: false, code: 1, stdout: '', stderr: '命令不能为空', command: trimmed };
+  }
+
+  if (/[\&\|\;\`\$\<\>]/.test(cmdStr)) {
+    return { success: false, code: 1, stdout: '', stderr: '出于安全考虑，禁止包含管道、重定向或命令连接符', command: trimmed };
+  }
+
+  const tokens: string[] = [];
+  const regex = /[^\s"']+|"([^"]*)"|'([^']*)'/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(cmdStr)) !== null) {
+    tokens.push(match[1] ?? match[2] ?? match[0]);
+  }
+
+  if (tokens.length === 0) {
+    return { success: false, code: 1, stdout: '', stderr: '命令解析失败', command: trimmed };
+  }
+
+  return new Promise((resolve) => {
+    const child = spawn('git', tokens, { cwd: workingDir, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', d => { stdout += d.toString(); });
+    child.stderr.on('data', d => { stderr += d.toString(); });
+    child.on('exit', (code) => {
+      resolve({
+        success: code === 0,
+        code: code ?? 1,
+        stdout: stdout.slice(0, 100_000),
+        stderr: stderr.slice(0, 100_000),
+        command: `git ${tokens.join(' ')}`,
+      });
+    });
+    child.on('error', (err) => {
+      resolve({
+        success: false,
+        code: 1,
+        stdout: '',
+        stderr: `执行失败: ${err.message}`,
+        command: `git ${tokens.join(' ')}`,
+      });
+    });
+  });
 }
 
 // Re-export types consumed by the caller

@@ -6,17 +6,24 @@ import { useBoardStats } from './hooks/useBoardStats';
 import BoardTabs from './BoardTabs';
 import BoardToolbar, { EMPTY_FILTER, type Filter } from './BoardToolbar';
 import BoardCanvas from './BoardCanvas';
+import BoardColumnView from './BoardColumnView';
 import SprintSidebar from './SprintSidebar';
 import SprintTimeline from './SprintTimeline';
 import CardDetailModal from './CardDetailModal';
 import BoardChatDrawer from './BoardChatDrawer';
 import SourcesModal from './SourcesModal';
 import ShortcutsHelp from './ShortcutsHelp';
+import ProjectRepoModal from './ProjectRepoModal';
 import { showToast } from '../feedback';
 import { pickDefaultSprintId } from './sprintHelpers';
 import type { BoardAgentType, Card, CardStatus } from '../../types';
 
-export default function BoardWorkspace() {
+interface Props {
+  isImmersive?: boolean;
+  onToggleImmersive?: () => void;
+}
+
+export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props = {}) {
   const { boards, activeBoard, activeBoardId, setActiveBoardId,
           createBoard, updateBoard, deleteBoard, loading } = useBoards();
   const { cards, createCard, updateCard, deleteCard, saveLayout, refresh } = useCards(activeBoardId);
@@ -34,9 +41,85 @@ export default function BoardWorkspace() {
   const [showTimeline, setShowTimeline] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [showSources, setShowSources] = useState(false);
+  const [showRepoModal, setShowRepoModal] = useState(false);
   const newCardInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const newCardButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [isSyncingSources, setIsSyncingSources] = useState(false);
+  const [lastSyncedText, setLastSyncedText] = useState<string | null>(null);
+  const [larkListenerStatus, setLarkListenerStatus] = useState<{
+    running: boolean;
+    ready: boolean;
+    eventCount: number;
+    error: string | null;
+    hint: string | null;
+  } | null>(null);
+
+  const loadLarkStatus = useCallback(async () => {
+    try {
+      const r = await fetch('/api/sources/lark-listener/status');
+      if (r.ok) {
+        const d = await r.json();
+        setLarkListenerStatus(d);
+      }
+    } catch { /* best effort */ }
+  }, []);
+
+  useEffect(() => {
+    loadLarkStatus();
+    const t = setInterval(loadLarkStatus, 15000);
+    return () => clearInterval(t);
+  }, [loadLarkStatus]);
+
+  useEffect(() => {
+    if (!activeBoardId) return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(`/api/boards/${activeBoardId}/events`);
+      es.onmessage = (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          if (data.type === 'task_event') {
+            showToast('收到飞书任务变动事件，看板已自动同步', 'info');
+            void refresh();
+            loadLarkStatus();
+          } else if (data.type === 'board_synced') {
+            const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            setLastSyncedText(timeStr);
+            void refresh();
+            loadLarkStatus();
+          }
+        } catch { /* transient */ }
+      };
+    } catch { /* fallback */ }
+
+    return () => {
+      if (es) es.close();
+    };
+  }, [activeBoardId, refresh, loadLarkStatus]);
+
+  const handleSyncAllSources = useCallback(async () => {
+    if (!activeBoard) return;
+    setIsSyncingSources(true);
+    try {
+      const r = await fetch(`/api/boards/${activeBoard.id}/sources/sync-all`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || '同步失败');
+      if (d.totalSources === 0) {
+        showToast('当前项目暂无活跃外部数据源，可点击「数据源」配置飞书等连接器', 'info');
+      } else {
+        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        setLastSyncedText(timeStr);
+        await refresh();
+        loadLarkStatus();
+        showToast(`已同步 ${d.totalSources} 个数据源：导入 ${d.imported}，更新 ${d.updated}，跳过 ${d.skipped}`, 'success');
+      }
+    } catch (err: any) {
+      showToast(`同步外部任务失败：${err?.message || err}`, 'error');
+    } finally {
+      setIsSyncingSources(false);
+    }
+  }, [activeBoard, refresh, loadLarkStatus]);
 
   const handleEditCard = useCallback((card: Card, opts?: { openLogs?: boolean }) => {
     setEditingCard(card);
@@ -136,6 +219,30 @@ export default function BoardWorkspace() {
     }
   }, [activeBoard, updateBoard]);
 
+  const handleToggleLayoutMode = useCallback(async (mode: 'free' | 'columns') => {
+    if (!activeBoard || activeBoard.layout_mode === mode) return;
+    try {
+      await updateBoard(activeBoard.id, { layout_mode: mode });
+    } catch (err: any) {
+      showToast(`切换视图失败：${err?.message || err}`, 'error');
+    }
+  }, [activeBoard, updateBoard]);
+
+  const handleAddCardToStatus = useCallback(async (status: CardStatus) => {
+    const title = window.prompt(`在「${status}」列新建卡片标题：`);
+    if (!title || !title.trim()) return;
+    try {
+      await createCard({
+        title: title.trim(),
+        status,
+        sprint_id: pickDefaultSprintId(selectedSprintId, sprints),
+      });
+      showToast('卡片已创建', 'success');
+    } catch (err: any) {
+      showToast(`创建卡片失败：${err?.message || err}`, 'error');
+    }
+  }, [createCard, selectedSprintId, sprints]);
+
   const clearAllFilters = useCallback(() => {
     setFilter(EMPTY_FILTER);
     setSelectedSprintId(null);
@@ -167,6 +274,19 @@ export default function BoardWorkspace() {
       if (q && !c.title.toLowerCase().includes(q)) return false;
       if (filter.status && c.status !== filter.status) return false;
       if (filter.priority !== '' && c.priority !== Number(filter.priority)) return false;
+      if (filter.source) {
+        if (filter.source === 'external') {
+          if (!c.source || c.source === 'local') return false;
+        } else if (filter.source === 'local') {
+          if (c.source && c.source !== 'local') return false;
+        } else if (filter.source === 'feishu') {
+          const isFeishu = (c.source && c.source.toLowerCase().includes('feishu'))
+            || (c.external_url && c.external_url.toLowerCase().includes('feishu'));
+          if (!isFeishu) return false;
+        } else if (c.source !== filter.source) {
+          return false;
+        }
+      }
       if (tagFilter.length > 0) {
         const cardTags = (c.tags ?? []).map(t => t.toLowerCase());
         if (!tagFilter.some(t => cardTags.includes(t))) return false;
@@ -176,7 +296,8 @@ export default function BoardWorkspace() {
   }, [cards, selectedSprintId, filter]);
 
   const isFiltered = selectedSprintId !== null
-    || Boolean(filter.query.trim() || filter.status || filter.priority !== '' || filter.tags.trim());
+    || Boolean(filter.query.trim() || filter.status || filter.priority !== '' || filter.tags.trim() || filter.source);
+
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -270,24 +391,52 @@ export default function BoardWorkspace() {
         searchInputRef={searchInputRef}
         resultCount={{ shown: filteredCards.length, total: cards.length }}
         onOpenSources={() => setShowSources(true)}
+        onSyncSources={handleSyncAllSources}
+        isSyncingSources={isSyncingSources}
+        lastSyncedText={lastSyncedText}
+        larkListenerStatus={larkListenerStatus}
+        layoutMode={activeBoard.layout_mode || 'free'}
+        onToggleLayoutMode={handleToggleLayoutMode}
+        onOpenRepo={() => setShowRepoModal(true)}
+        isImmersive={isImmersive}
+        onToggleImmersive={onToggleImmersive}
       />
       <div className="flex-1 flex min-h-0">
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
-          <div className="flex-1 overflow-auto bg-slate-50 p-3 min-h-0">
-            <BoardCanvas
-              cards={filteredCards}
-              onLayoutChange={handleLayoutChange}
-              onEditCard={handleEditCard}
-              onDeleteCard={deleteCard}
-              onStatusChange={handleCardStatus}
-              onInlineSave={handleInlineSave}
-              onDispatch={handleQuickDispatch}
-              sprints={sprints}
-              onSprintChange={handleCardSprint}
-              isFiltered={isFiltered}
-              onClearFilter={clearAllFilters}
-              onAddClick={focusNewCard}
-            />
+          <div className="flex-1 overflow-auto bg-slate-50 min-h-0 flex flex-col">
+            {activeBoard.layout_mode === 'columns' ? (
+              <BoardColumnView
+                cards={filteredCards}
+                onEditCard={handleEditCard}
+                onDeleteCard={deleteCard}
+                onStatusChange={handleCardStatus}
+                onInlineSave={handleInlineSave}
+                onDispatch={handleQuickDispatch}
+                sprints={sprints}
+                onSprintChange={handleCardSprint}
+                onAddCardToStatus={handleAddCardToStatus}
+                isFiltered={isFiltered}
+                onClearFilter={clearAllFilters}
+                onAddClick={focusNewCard}
+              />
+            ) : (
+              <div className="flex-1 overflow-auto p-3 min-h-0">
+                <BoardCanvas
+                  cards={filteredCards}
+                  onLayoutChange={handleLayoutChange}
+                  onEditCard={handleEditCard}
+                  onDeleteCard={deleteCard}
+                  onStatusChange={handleCardStatus}
+                  onInlineSave={handleInlineSave}
+                  onDispatch={handleQuickDispatch}
+                  sprints={sprints}
+                  onSprintChange={handleCardSprint}
+                  isFiltered={isFiltered}
+                  onClearFilter={clearAllFilters}
+                  onAddClick={focusNewCard}
+                />
+              </div>
+            )}
           </div>
           {showTimeline && (
             <SprintTimeline sprints={sprints} stats={stats} />
@@ -327,6 +476,17 @@ export default function BoardWorkspace() {
       {showHelp && <ShortcutsHelp onClose={() => setShowHelp(false)} />}
       {showSources && activeBoard && (
         <SourcesModal boardId={activeBoard.id} onClose={() => setShowSources(false)} onImported={() => refresh()} />
+      )}
+      {showRepoModal && activeBoard && (
+        <ProjectRepoModal
+          board={activeBoard}
+          isOpen={showRepoModal}
+          onClose={() => setShowRepoModal(false)}
+          onUpdateBoard={async (patch) => {
+            await updateBoard(activeBoard.id, patch);
+            await refresh();
+          }}
+        />
       )}
       <BoardChatDrawer boardId={activeBoard?.id ?? null} />
     </div>

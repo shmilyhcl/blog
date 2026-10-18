@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useState, useEffect } from 'react';
-import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library, LayoutGrid } from 'lucide-react';
+import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library, LayoutGrid, ChevronDown, ChevronUp } from 'lucide-react';
 import { ToastHost, ConfirmHost } from './components/feedback';
 
 // Code splitting: each panel loads on first visit, then stays mounted
@@ -34,6 +34,24 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>(() => tabFromHash() ?? 'developer');
   const [visitedTabs, setVisitedTabs] = useState<Set<TabKey>>(() => new Set([tabFromHash() ?? 'developer']));
   const [time, setTime] = useState(new Date());
+
+  const [isImmersive, setIsImmersive] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('app_immersive_mode') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleImmersive = () => {
+    setIsImmersive(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('app_immersive_mode', String(next));
+      } catch {}
+      return next;
+    });
+  };
 
   // Mount a panel's chunk on first visit; keep it mounted afterwards.
   // The active tab is mirrored to location.hash so refresh restores it.
@@ -87,7 +105,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-gradient-to-b from-slate-50 to-slate-100 text-slate-900 font-sans antialiased selection:bg-indigo-200/60 flex flex-col">
       {/* Upper Navigation Header */}
-      <header className="border-b border-slate-200 bg-white/80 backdrop-blur-lg sticky top-0 z-40 shadow-sm">
+      <header className={`border-b border-slate-200 bg-white/80 backdrop-blur-lg sticky top-0 z-40 shadow-sm transition-all duration-200 ${isImmersive ? 'hidden' : ''}`}>
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex items-center justify-between gap-4">
 
           {/* Left: Title */}
@@ -245,17 +263,45 @@ export default function App() {
 
             <button
               onClick={fetchStatus}
+              title="刷新状态"
               className="p-1.5 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-700 rounded-lg border border-slate-200 transition-all cursor-pointer hover:shadow-sm"
             >
               <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              onClick={toggleImmersive}
+              title="收起顶部导航 (沉浸工作模式)"
+              className="flex items-center gap-1 px-2 py-1 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-900 rounded-lg border border-slate-200 transition-all cursor-pointer text-xs hover:shadow-sm"
+            >
+              <ChevronUp className="w-3.5 h-3.5 text-slate-500" />
+              <span className="hidden sm:inline text-[11px] font-medium">收起菜单</span>
             </button>
           </div>
 
         </div>
       </header>
 
+      {/* Floating Header Restore Button when Immersive */}
+      {isImmersive && (
+        <div className="fixed top-2.5 right-4 z-50 flex items-center gap-2">
+          <button
+            onClick={toggleImmersive}
+            title="展开顶部导航 (退出沉浸模式)"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-white/95 hover:bg-white text-slate-700 hover:text-slate-900 text-xs font-medium rounded-full shadow-md border border-slate-200/90 backdrop-blur transition-all hover:scale-105 cursor-pointer"
+          >
+            <ChevronDown className="w-3.5 h-3.5 text-indigo-600" />
+            <span>展开菜单</span>
+          </button>
+        </div>
+      )}
+
       {/* Primary Dashboard workspace container */}
-      <main className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-4 space-y-4 flex-1">
+      <main className={
+        isImmersive && activeTab === 'board'
+          ? 'w-full px-2 py-1.5 flex-1 flex flex-col min-h-screen'
+          : 'max-w-7xl mx-auto w-full px-4 sm:px-6 py-4 space-y-4 flex-1'
+      }>
         {/* All panels stay mounted (hidden via CSS) so switching tabs
             preserves each panel's local state — active run, form inputs,
             selected docs, canvas edits. Lazy chunks load on first visit. */}
@@ -282,10 +328,10 @@ export default function App() {
             </div>
           )}
           {visitedTabs.has('board') && (
-            <div className={activeTab === 'board' ? '' : 'hidden'}>
+            <div className={activeTab === 'board' ? (isImmersive ? 'flex-1 flex flex-col min-h-screen' : '') : 'hidden'}>
               <Suspense fallback={<PanelFallback />}>
-                <div className="flex-1 flex flex-col min-h-[calc(100vh-120px)]">
-                  <BoardWorkspace />
+                <div className={isImmersive ? 'flex-1 flex flex-col min-h-[calc(100vh-20px)]' : 'flex-1 flex flex-col min-h-[calc(100vh-120px)]'}>
+                  <BoardWorkspace isImmersive={isImmersive} onToggleImmersive={toggleImmersive} />
                 </div>
               </Suspense>
             </div>
@@ -327,12 +373,14 @@ export default function App() {
       <ConfirmHost />
 
       {/* Subtle bottom footer */}
-      <footer className="bg-white/60 backdrop-blur border-t border-slate-200 py-2 text-[10px] text-slate-400 font-mono">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex justify-between items-center">
-          <span className="text-emerald-500 font-semibold">[就绪]</span>
-          <span>MCP 服务端: {window.location.host}/api/mcp &bull; SQLITE 运行中</span>
-        </div>
-      </footer>
+      {!isImmersive && (
+        <footer className="bg-white/60 backdrop-blur border-t border-slate-200 py-2 text-[10px] text-slate-400 font-mono">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 flex justify-between items-center">
+            <span className="text-emerald-500 font-semibold">[就绪]</span>
+            <span>MCP 服务端: {window.location.host}/api/mcp &bull; SQLITE 运行中</span>
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

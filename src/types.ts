@@ -229,7 +229,7 @@ export interface Board {
   description: string | null;
   agent_type: BoardAgentType;
   working_dir?: string | null;     // project directory dispatched agents run in
-  layout_mode: 'free';
+  layout_mode: 'free' | 'columns';
   sort_index: number;
   created_at: string;
   updated_at: string;
@@ -257,7 +257,8 @@ export interface Card {
   external_ref?: string | null;    // stable id in the external source
   external_url?: string | null;    // link back to the external task
   acceptance?: string[] | null;    // acceptance criteria (from decompose)
-  acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string }> | null;
+  acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string; overridden?: boolean }> | null;
+  due_date?: string | null;        // ISO 8601 string or date string (e.g. from Feishu task due_time)
   order_index: number;
   created_at: string;
   updated_at: string;
