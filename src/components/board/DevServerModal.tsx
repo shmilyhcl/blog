@@ -190,7 +190,7 @@ export default function DevServerModal({ boardId, workingDir, onClose, onStatusC
   };
 
   const handleCopyLogs = () => {
-    const raw = logs.map(l => `[${l.timestamp.slice(11, 19)}] [${l.stream}] ${l.text}`).join('\n');
+    const raw = logs.map(l => `[${l.timestamp?.slice(11, 19) || ''}] [${l.stream}] ${l.text}`).join('\n');
     navigator.clipboard.writeText(raw);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
@@ -239,7 +239,7 @@ export default function DevServerModal({ boardId, workingDir, onClose, onStatusC
                 )}
               </div>
               <p className="text-xs text-slate-400 font-mono mt-0.5 truncate max-w-md">
-                目录: {workingDir || status?.workingDir || process.cwd()}
+                目录: {workingDir || status?.workingDir || '未指定（使用默认目录）'}
               </p>
             </div>
           </div>
@@ -369,7 +369,7 @@ export default function DevServerModal({ boardId, workingDir, onClose, onStatusC
                 return (
                   <div key={log.id} className="leading-relaxed break-all whitespace-pre-wrap flex items-start gap-2">
                     <span className="text-slate-600 select-none flex-shrink-0 text-[10px]">
-                      {log.timestamp.slice(11, 19)}
+                      {log.timestamp?.slice(11, 19) || ''}
                     </span>
                     <span className={colorClass}>{log.text}</span>
                   </div>

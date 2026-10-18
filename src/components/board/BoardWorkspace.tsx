@@ -17,6 +17,7 @@ import ProjectRepoModal from './ProjectRepoModal';
 import DevServerModal, { type DevServerStatus } from './DevServerModal';
 import WebviewPreviewModal from './WebviewPreviewModal';
 import ReleaseApprovalModal from './ReleaseApprovalModal';
+import ErrorBoundary from '../ErrorBoundary';
 import { showToast } from '../feedback';
 import { pickDefaultSprintId } from './sprintHelpers';
 import type { BoardAgentType, Card, CardStatus } from '../../types';
@@ -507,23 +508,27 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
         <SourcesModal boardId={activeBoard.id} onClose={() => setShowSources(false)} onImported={() => refresh()} />
       )}
       {showRepoModal && activeBoard && (
-        <ProjectRepoModal
-          board={activeBoard}
-          isOpen={showRepoModal}
-          onClose={() => setShowRepoModal(false)}
-          onUpdateBoard={async (patch) => {
-            await updateBoard(activeBoard.id, patch);
-            await refresh();
-          }}
-        />
+        <ErrorBoundary fallbackTitle="项目代码仓弹窗加载遇到异常" onReset={() => setShowRepoModal(false)}>
+          <ProjectRepoModal
+            board={activeBoard}
+            isOpen={showRepoModal}
+            onClose={() => setShowRepoModal(false)}
+            onUpdateBoard={async (patch) => {
+              await updateBoard(activeBoard.id, patch);
+              await refresh();
+            }}
+          />
+        </ErrorBoundary>
       )}
       {showDevServerModal && activeBoard && (
-        <DevServerModal
-          boardId={activeBoard.id}
-          workingDir={activeBoard.working_dir || undefined}
-          onClose={() => setShowDevServerModal(false)}
-          onStatusChange={(newStatus) => setDevServerStatus(newStatus)}
-        />
+        <ErrorBoundary fallbackTitle="本地服务控制台渲染遇到异常" onReset={() => setShowDevServerModal(false)}>
+          <DevServerModal
+            boardId={activeBoard.id}
+            workingDir={activeBoard.working_dir || undefined}
+            onClose={() => setShowDevServerModal(false)}
+            onStatusChange={(newStatus) => setDevServerStatus(newStatus)}
+          />
+        </ErrorBoundary>
       )}
       {showWebviewModal && (
         <WebviewPreviewModal

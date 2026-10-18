@@ -1,6 +1,7 @@
 import React, { lazy, Suspense, useState, useEffect } from 'react';
 import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library, LayoutGrid, ChevronDown, ChevronUp } from 'lucide-react';
 import { ToastHost, ConfirmHost } from './components/feedback';
+import ErrorBoundary from './components/ErrorBoundary';
 
 // Code splitting: each panel loads on first visit, then stays mounted
 // (hidden) to preserve its state across tab switches.
@@ -308,60 +309,76 @@ export default function App() {
         <div>
           {visitedTabs.has('developer') && (
             <div className={activeTab === 'developer' ? '' : 'hidden'}>
-              <Suspense fallback={<PanelFallback />}>
-                <Agent1Panel onRefreshStatus={fetchStatus} />
-              </Suspense>
+              <ErrorBoundary fallbackTitle="Agent 开发面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <Agent1Panel onRefreshStatus={fetchStatus} />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
           {visitedTabs.has('tasker') && (
             <div className={activeTab === 'tasker' ? '' : 'hidden'}>
-              <Suspense fallback={<PanelFallback />}>
-                <Agent2Panel onRefreshStatus={fetchStatus} />
-              </Suspense>
+              <ErrorBoundary fallbackTitle="任务编排面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <Agent2Panel onRefreshStatus={fetchStatus} />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
           {visitedTabs.has('story') && (
             <div className={activeTab === 'story' ? '' : 'hidden'}>
-              <Suspense fallback={<PanelFallback />}>
-                <Agent3Panel />
-              </Suspense>
+              <ErrorBoundary fallbackTitle="故事流面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <Agent3Panel />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
           {visitedTabs.has('board') && (
             <div className={activeTab === 'board' ? (isImmersive ? 'flex-1 flex flex-col min-h-screen' : '') : 'hidden'}>
-              <Suspense fallback={<PanelFallback />}>
-                <div className={isImmersive ? 'flex-1 flex flex-col min-h-[calc(100vh-20px)]' : 'flex-1 flex flex-col min-h-[calc(100vh-120px)]'}>
-                  <BoardWorkspace isImmersive={isImmersive} onToggleImmersive={toggleImmersive} />
-                </div>
-              </Suspense>
+              <ErrorBoundary fallbackTitle="工作看板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <div className={isImmersive ? 'flex-1 flex flex-col min-h-[calc(100vh-20px)]' : 'flex-1 flex flex-col min-h-[calc(100vh-120px)]'}>
+                    <BoardWorkspace isImmersive={isImmersive} onToggleImmersive={toggleImmersive} />
+                  </div>
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
           {visitedTabs.has('knowledge') && (
             <div className={activeTab === 'knowledge' ? '' : 'hidden'}>
-              <Suspense fallback={<PanelFallback />}>
-                <KnowledgePanel />
-              </Suspense>
+              <ErrorBoundary fallbackTitle="知识库面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <KnowledgePanel />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
           {visitedTabs.has('projects') && (
             <div className={activeTab === 'projects' ? '' : 'hidden'}>
-              <Suspense fallback={<PanelFallback />}>
-                <ProjectsPanel onRefreshStatus={fetchStatus} />
-              </Suspense>
+              <ErrorBoundary fallbackTitle="项目管理面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <ProjectsPanel onRefreshStatus={fetchStatus} />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
           {visitedTabs.has('templates') && (
             <div className={activeTab === 'templates' ? '' : 'hidden'}>
-              <Suspense fallback={<PanelFallback />}>
-                <TechTemplatesPanel />
-              </Suspense>
+              <ErrorBoundary fallbackTitle="技术模板面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <TechTemplatesPanel />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
           {visitedTabs.has('console') && (
             <div className={activeTab === 'console' ? '' : 'hidden'}>
-              <Suspense fallback={<PanelFallback />}>
-                <Console status={status} onRefreshStatus={fetchStatus} />
-              </Suspense>
+              <ErrorBoundary fallbackTitle="系统控制台遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <Console status={status} onRefreshStatus={fetchStatus} />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
         </div>

@@ -957,7 +957,7 @@ export default function ProjectRepoModal({ board, isOpen, onClose, onUpdateBoard
                 <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800 text-[11px] text-slate-500">
                   <div className="flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                    <span>工作目录: {repoInfo?.workingDir || board.working_dir || process.cwd()}</span>
+                    <span>工作目录: {repoInfo?.workingDir || board.working_dir || '未指定（使用默认目录）'}</span>
                   </div>
                   {lastGitCode !== null && (
                     <span className={lastGitCode === 0 ? 'text-emerald-400' : 'text-rose-400'}>
