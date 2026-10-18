@@ -395,13 +395,15 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      <BoardTabs
-        boards={boards}
-        activeBoardId={activeBoardId}
-        onSelect={setActiveBoardId}
-        onCreate={handleCreateBoard}
-        onDelete={handleDeleteBoard}
-      />
+      {!isImmersive && (
+        <BoardTabs
+          boards={boards}
+          activeBoardId={activeBoardId}
+          onSelect={setActiveBoardId}
+          onCreate={handleCreateBoard}
+          onDelete={handleDeleteBoard}
+        />
+      )}
       <BoardToolbar
         board={activeBoard}
         onAddCard={handleAddCard}
