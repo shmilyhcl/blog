@@ -14,6 +14,9 @@ import BoardChatDrawer from './BoardChatDrawer';
 import SourcesModal from './SourcesModal';
 import ShortcutsHelp from './ShortcutsHelp';
 import ProjectRepoModal from './ProjectRepoModal';
+import DevServerModal, { type DevServerStatus } from './DevServerModal';
+import WebviewPreviewModal from './WebviewPreviewModal';
+import ReleaseApprovalModal from './ReleaseApprovalModal';
 import { showToast } from '../feedback';
 import { pickDefaultSprintId } from './sprintHelpers';
 import type { BoardAgentType, Card, CardStatus } from '../../types';
@@ -42,6 +45,10 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
   const [showHelp, setShowHelp] = useState(false);
   const [showSources, setShowSources] = useState(false);
   const [showRepoModal, setShowRepoModal] = useState(false);
+  const [showDevServerModal, setShowDevServerModal] = useState(false);
+  const [showWebviewModal, setShowWebviewModal] = useState(false);
+  const [showReleaseModal, setShowReleaseModal] = useState(false);
+  const [devServerStatus, setDevServerStatus] = useState<DevServerStatus | null>(null);
   const newCardInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const newCardButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -65,11 +72,27 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
     } catch { /* best effort */ }
   }, []);
 
+  const loadDevServerStatus = useCallback(async () => {
+    if (!activeBoardId) return;
+    try {
+      const r = await fetch(`/api/boards/${activeBoardId}/dev-server`);
+      if (r.ok) {
+        const d = await r.json();
+        if (d.status) setDevServerStatus(d.status);
+      }
+    } catch {}
+  }, [activeBoardId]);
+
   useEffect(() => {
     loadLarkStatus();
+    loadDevServerStatus();
     const t = setInterval(loadLarkStatus, 15000);
-    return () => clearInterval(t);
-  }, [loadLarkStatus]);
+    const dt = setInterval(loadDevServerStatus, 5000);
+    return () => {
+      clearInterval(t);
+      clearInterval(dt);
+    };
+  }, [loadLarkStatus, loadDevServerStatus]);
 
   useEffect(() => {
     if (!activeBoardId) return;
@@ -400,6 +423,10 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
         onOpenRepo={() => setShowRepoModal(true)}
         isImmersive={isImmersive}
         onToggleImmersive={onToggleImmersive}
+        onOpenDevServer={() => setShowDevServerModal(true)}
+        devServerStatus={devServerStatus}
+        onOpenWebview={() => setShowWebviewModal(true)}
+        onOpenReleaseApproval={() => setShowReleaseModal(true)}
       />
       <div className="flex-1 flex min-h-0">
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -486,6 +513,27 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
             await updateBoard(activeBoard.id, patch);
             await refresh();
           }}
+        />
+      )}
+      {showDevServerModal && activeBoard && (
+        <DevServerModal
+          boardId={activeBoard.id}
+          workingDir={activeBoard.working_dir || undefined}
+          onClose={() => setShowDevServerModal(false)}
+          onStatusChange={(newStatus) => setDevServerStatus(newStatus)}
+        />
+      )}
+      {showWebviewModal && (
+        <WebviewPreviewModal
+          initialUrl={devServerStatus?.url || 'http://localhost:3000'}
+          onClose={() => setShowWebviewModal(false)}
+        />
+      )}
+      {showReleaseModal && activeBoard && (
+        <ReleaseApprovalModal
+          board={activeBoard}
+          cards={cards}
+          onClose={() => setShowReleaseModal(false)}
         />
       )}
       <BoardChatDrawer boardId={activeBoard?.id ?? null} />

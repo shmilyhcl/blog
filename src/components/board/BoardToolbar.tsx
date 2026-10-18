@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Plus, Search, X, SlidersHorizontal, Link2, LayoutGrid, Columns3, RefreshCw, FolderGit, Maximize2, Minimize2 } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal, Link2, LayoutGrid, Columns3, RefreshCw, FolderGit, Maximize2, Minimize2, Terminal, Globe, Rocket } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
+import type { DevServerStatus } from './DevServerModal';
 
 export interface Filter {
   query: string;
@@ -34,6 +35,10 @@ interface Props {
   onOpenRepo?: () => void;
   isImmersive?: boolean;
   onToggleImmersive?: () => void;
+  onOpenDevServer?: () => void;
+  devServerStatus?: DevServerStatus | null;
+  onOpenWebview?: () => void;
+  onOpenReleaseApproval?: () => void;
 }
 
 const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
@@ -46,7 +51,7 @@ export default function BoardToolbar({
   board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange,
   newCardInputRef, newCardButtonRef, searchInputRef, resultCount, onOpenSources,
   onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus, layoutMode = 'free', onToggleLayoutMode,
-  onOpenRepo, isImmersive, onToggleImmersive
+  onOpenRepo, isImmersive, onToggleImmersive, onOpenDevServer, devServerStatus, onOpenWebview, onOpenReleaseApproval
 }: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(board.title);
@@ -124,6 +129,73 @@ export default function BoardToolbar({
           {board.working_dir ? board.working_dir.split('/').filter(Boolean).pop() : '关联本地代码'}
         </span>
       </button>
+
+      {/* 本地开发服务管理 */}
+      {onOpenDevServer && (
+        <button
+          type="button"
+          onClick={onOpenDevServer}
+          className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border transition-all cursor-pointer shadow-xs ${
+            devServerStatus?.status === 'running'
+              ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-medium'
+              : devServerStatus?.status === 'starting'
+              ? 'border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 font-medium'
+              : devServerStatus?.status === 'crashed'
+              ? 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+          }`}
+          title="本地服务运行控制台 (Dev Server / 端口监听 / 实时日志)"
+        >
+          {devServerStatus?.status === 'running' ? (
+            <>
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              <Terminal className="w-3.5 h-3.5 text-emerald-600" />
+              <span>{devServerStatus.port ? `:${devServerStatus.port}` : '运行中'}</span>
+            </>
+          ) : devServerStatus?.status === 'starting' ? (
+            <>
+              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+              <Terminal className="w-3.5 h-3.5 text-amber-600" />
+              <span>启动中...</span>
+            </>
+          ) : (
+            <>
+              <Terminal className="w-3.5 h-3.5 text-slate-500" />
+              <span>本地服务</span>
+            </>
+          )}
+        </button>
+      )}
+
+      {/* 实时网页预览 */}
+      {onOpenWebview && (
+        <button
+          type="button"
+          onClick={onOpenWebview}
+          className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border transition-all cursor-pointer shadow-xs ${
+            devServerStatus?.status === 'running'
+              ? 'border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+          }`}
+          title="内置 Webview 实时网页预览面板"
+        >
+          <Globe className="w-3.5 h-3.5 text-indigo-600" />
+          <span>网页预览</span>
+        </button>
+      )}
+
+      {/* 飞书上线/发版审批流 */}
+      {onOpenReleaseApproval && (
+        <button
+          type="button"
+          onClick={onOpenReleaseApproval}
+          className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border border-purple-300 bg-purple-50 hover:bg-purple-100 text-purple-700 transition-all cursor-pointer shadow-xs font-medium"
+          title="发起飞书发版与上线审批流"
+        >
+          <Rocket className="w-3.5 h-3.5 text-purple-600" />
+          <span>发版审批</span>
+        </button>
+      )}
 
       <div className="flex-1" />
 

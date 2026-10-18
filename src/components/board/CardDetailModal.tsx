@@ -4,11 +4,16 @@ import remarkGfm from 'remark-gfm';
 import {
   X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square,
   Sparkles, ExternalLink, Send, FileText, Maximize2, Minimize2, Copy, Check,
-  GitCompare, GitBranch, RefreshCw, Code2, Calendar, Clock, AlertCircle, GitCommit
+  GitCompare, GitBranch, RefreshCw, Code2, Calendar, Clock, AlertCircle, GitCommit, ShieldCheck,
+  GitPullRequest, BellRing, Box
 } from 'lucide-react';
 import type { Board, Card, Sprint } from '../../types';
 import { useCardDispatch } from './hooks/useCardDispatch';
 import { useCardChecklist } from './hooks/useCardChecklist';
+import CodeReviewPanel, { type CodeReviewReport } from './CodeReviewPanel';
+import PullRequestModal from './PullRequestModal';
+import LarkBroadcastModal from './LarkBroadcastModal';
+import CardCommentsSection from './CardCommentsSection';
 import { confirmDialog, showToast } from '../feedback';
 import { orderSprintsForSelect, sprintOptionLabel } from './sprintHelpers';
 
@@ -226,6 +231,72 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
     loadGitBranch();
   }, [loadGitBranch]);
 
+  // ── P1 Feature States: PR, Broadcast, Worktree Isolation ──────────────────
+  const [showPRModal, setShowPRModal] = useState(false);
+  const [showBroadcastModal, setShowBroadcastModal] = useState(false);
+  const [worktreePath, setWorktreePath] = useState<string | null>(null);
+  const [worktreeLoading, setWorktreeLoading] = useState(false);
+
+  const checkWorktreeStatus = useCallback(async () => {
+    try {
+      const r = await fetch(`/api/boards/${board.id}/worktrees`);
+      const d = await r.json();
+      if (r.ok && Array.isArray(d.worktrees)) {
+        const found = d.worktrees.find((w: any) => w.path.endsWith(card.id));
+        if (found) {
+          setWorktreePath(found.path);
+        } else {
+          setWorktreePath(null);
+        }
+      }
+    } catch {}
+  }, [board.id, card.id]);
+
+  useEffect(() => {
+    void checkWorktreeStatus();
+  }, [checkWorktreeStatus]);
+
+  const handleToggleWorktree = async () => {
+    setWorktreeLoading(true);
+    try {
+      if (worktreePath) {
+        const ok = await confirmDialog({
+          title: '清理独立沙箱？',
+          message: '将移除此卡片的独立 Git Worktree 隔离目录，未提交的代码可能丢失。确定清理？',
+          danger: true,
+          confirmText: '清理沙箱',
+        });
+        if (!ok) {
+          setWorktreeLoading(false);
+          return;
+        }
+        const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/worktree`, { method: 'DELETE' });
+        const d = await r.json();
+        if (r.ok && d.ok) {
+          setWorktreePath(null);
+          showToast('已清理独立沙箱', 'success');
+          void loadGitBranch();
+        } else {
+          showToast(d.error || '清理沙箱失败', 'error');
+        }
+      } else {
+        const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/worktree`, { method: 'POST' });
+        const d = await r.json();
+        if (r.ok && d.ok) {
+          setWorktreePath(d.worktreePath);
+          showToast(`已建立卡片独立沙箱（分支: ${d.branch}）`, 'success');
+          void loadGitBranch();
+        } else {
+          showToast(d.error || '创建沙箱失败', 'error');
+        }
+      }
+    } catch (e: any) {
+      showToast(`沙箱操作失败: ${e?.message || e}`, 'error');
+    } finally {
+      setWorktreeLoading(false);
+    }
+  };
+
   // ── Git Commit & Push ─────────────────────────────────────────────────────
   const [commitMsg, setCommitMsg] = useState('');
   const [committing, setCommitting] = useState(false);
@@ -287,6 +358,33 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
       setOpeningEditor(false);
     }
   };
+
+  // ── AI Code Review ────────────────────────────────────────────────────────
+  const [showReview, setShowReview] = useState(false);
+  const [reviewReport, setReviewReport] = useState<CodeReviewReport | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+
+  const loadCardCodeReview = useCallback(async (triggerNew = false) => {
+    setReviewLoading(true);
+    try {
+      const url = `/api/boards/${board.id}/cards/${card.id}/code-review`;
+      const res = triggerNew
+        ? await fetch(url, { method: 'POST' })
+        : await fetch(url);
+      const data = await res.json();
+      if (data.ok && data.report) {
+        setReviewReport(data.report);
+      }
+    } catch {}
+    finally {
+      setReviewLoading(false);
+    }
+  }, [board.id, card.id]);
+
+  useEffect(() => {
+    // Background load previous review if available
+    void loadCardCodeReview(false);
+  }, [loadCardCodeReview]);
 
   // ── Auto-sync Checklist to Feishu ─────────────────────────────────────────
   const [autoSyncChecklist, setAutoSyncChecklist] = useState<boolean>(() => {
@@ -612,6 +710,23 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
                 {branchLoading ? '…' : '切换'}
               </button>
             </div>
+            <div className={`flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full border flex-shrink-0 ${
+              worktreePath ? 'bg-amber-50 border-amber-300 text-amber-800' : 'bg-slate-100 border-slate-200 text-slate-700'
+            }`}>
+              <Box className="w-3 h-3 text-amber-600" />
+              <span className="font-medium" title={worktreePath ? `独立沙箱已启用: ${worktreePath}` : '当前使用主工作区'}>
+                {worktreePath ? '独立沙箱' : '主目录'}
+              </span>
+              <button
+                type="button"
+                onClick={handleToggleWorktree}
+                disabled={worktreeLoading}
+                className="hover:text-amber-800 ml-0.5 underline cursor-pointer text-[10px]"
+                title={worktreePath ? '释放并清理当前卡片的独立 Git Worktree 沙箱' : '为此卡片创建独立的 Git Worktree 沙箱环境，避免并发代码修改冲突'}
+              >
+                {worktreeLoading ? '…' : (worktreePath ? '释放' : '沙箱隔离')}
+              </button>
+            </div>
           </div>
           <div className="flex items-center gap-1 flex-shrink-0">
             {saveState === 'saving' && (
@@ -704,6 +819,47 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
             <span>结项交付报告</span>
           </button>
 
+          <button
+            onClick={() => {
+              if (!showReview) void loadCardCodeReview(false);
+              setShowReview(v => !v);
+            }}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium transition-colors shadow-xs ${
+              showReview
+                ? 'bg-purple-100 border-purple-400 text-purple-800'
+                : 'bg-purple-50 border-purple-300 text-purple-700 hover:bg-purple-100'
+            }`}
+            title="由 AI 架构师审查本次代码变更的安全隐患、逻辑Bug与代码质量"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-purple-600" />
+            <span>AI 代码审查</span>
+            {reviewReport && (
+              <span className={`text-[10px] px-1 rounded-full font-bold ${
+                reviewReport.passed ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+              }`}>
+                {reviewReport.score}分
+              </span>
+            )}
+          </button>
+
+          <button
+            onClick={() => setShowPRModal(true)}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-indigo-50 border border-indigo-300 text-indigo-700 hover:bg-indigo-100 font-medium transition-colors shadow-xs"
+            title="生成结构化 Pull Request / Merge Request 描述并跳转远端对比页面"
+          >
+            <GitPullRequest className="w-3.5 h-3.5 text-indigo-600" />
+            <span>生成 PR</span>
+          </button>
+
+          <button
+            onClick={() => setShowBroadcastModal(true)}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-blue-50 border border-blue-300 text-blue-700 hover:bg-blue-100 font-medium transition-colors shadow-xs"
+            title="向飞书项目群推送富文本互动卡片，同步研发进展"
+          >
+            <BellRing className="w-3.5 h-3.5 text-blue-600" />
+            <span>飞书播报</span>
+          </button>
+
           {/* Editor Action Buttons */}
           <div className="flex items-center gap-1 border-l border-slate-300 pl-2 ml-1">
             <span className="text-[10px] text-slate-500 font-medium">IDE:</span>
@@ -778,6 +934,31 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
             ) : (
               <div className="text-slate-400 italic py-2">生成交付报告中…</div>
             )}
+          </div>
+        )}
+
+        {showReview && (
+          <div className="m-4 p-4 bg-white border border-purple-200 rounded-xl text-xs space-y-3 shadow-md">
+            <div className="flex items-center justify-between border-b border-purple-100 pb-2">
+              <span className="font-semibold text-purple-900 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-purple-600" />
+                AI 代码审查与质量门禁 (Code Review Gate)
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowReview(false)}
+                className="text-slate-400 hover:text-slate-600 text-xs cursor-pointer"
+              >
+                收起
+              </button>
+            </div>
+            <CodeReviewPanel
+              boardId={board.id}
+              cardId={card.id}
+              report={reviewReport}
+              onRefreshReview={() => loadCardCodeReview(true)}
+              isReviewing={reviewLoading}
+            />
           </div>
         )}
 
@@ -1165,6 +1346,11 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
             </form>
           </section>
 
+          {/* 任务讨论与飞书双向评论流 */}
+          <section className="border-t border-slate-200 pt-3 mt-1">
+            <CardCommentsSection boardId={board.id} card={card} />
+          </section>
+
           {/* Agent 区块 */}
           <section className="border-t border-slate-200 pt-3 mt-1">
             <div className="flex items-center justify-between mb-2">
@@ -1370,6 +1556,13 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
           <button onClick={onClose} className="px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-100 rounded">关闭</button>
         </footer>
       </div>
+
+      {showPRModal && (
+        <PullRequestModal board={board} card={card} onClose={() => setShowPRModal(false)} />
+      )}
+      {showBroadcastModal && (
+        <LarkBroadcastModal board={board} card={card} onClose={() => setShowBroadcastModal(false)} />
+      )}
     </div>
   );
 }

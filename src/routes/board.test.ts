@@ -425,6 +425,203 @@ describe('Board API', () => {
     expect(injectData.success).toBe(false);
     expect(injectData.stderr).toContain('安全');
   });
+
+  // ─── Dev Server & Process Management ──────────────────────────────────────
+
+  it('GET & POST /api/boards/:boardId/dev-server — manages dev server lifecycle', async () => {
+    // 1. Get initial status & detected scripts
+    const getRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/dev-server`);
+    expect(getRes.status).toBe(200);
+    const getData = await getRes.json();
+    expect(getData.ok).toBe(true);
+    expect(getData.status.status).toBe('stopped');
+    expect(Array.isArray(getData.scripts)).toBe(true);
+
+    // 2. Start a test command
+    const startRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/dev-server/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'node -e "console.log(\'Server port 9090\'); setInterval(()=>{}, 500);"' }),
+    });
+    expect(startRes.status).toBe(200);
+    const startData = await startRes.json();
+    expect(startData.ok).toBe(true);
+    expect(['starting', 'running']).toContain(startData.status.status);
+
+    // 3. Check logs
+    const logsRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/dev-server/logs`);
+    expect(logsRes.status).toBe(200);
+    const logsData = await logsRes.json();
+    expect(logsData.ok).toBe(true);
+    expect(Array.isArray(logsData.logs)).toBe(true);
+
+    // 4. Stop dev server
+    const stopRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/dev-server/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(stopRes.status).toBe(200);
+    const stopData = await stopRes.json();
+    expect(stopData.ok).toBe(true);
+    expect(stopData.status.status).toBe('stopped');
+  });
+
+  // ─── AI Code Review Gate ──────────────────────────────────────────────────
+
+  it('POST & GET /api/boards/:boardId/cards/:cardId/code-review — performs code review', async () => {
+    const listCardsRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`);
+    const listCardsData = await listCardsRes.json();
+    const targetCard = listCardsData.cards[0];
+    expect(targetCard).toBeDefined();
+
+    // Trigger code review
+    const reviewRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/code-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ diffOverride: 'diff --git a/test.ts b/test.ts\n+console.log("hello");' }),
+    });
+    expect(reviewRes.status).toBe(200);
+    const reviewData = await reviewRes.json();
+    expect(reviewData.ok).toBe(true);
+    expect(reviewData.report).toBeDefined();
+    expect(typeof reviewData.report.score).toBe('number');
+
+    // Retrieve cached review
+    const getReviewRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/code-review`);
+    expect(getReviewRes.status).toBe(200);
+    const getReviewData = await getReviewRes.json();
+    expect(getReviewData.ok).toBe(true);
+    expect(getReviewData.report.id).toBe(reviewData.report.id);
+  });
+
+  // ─── P1 Feature Routes (PR, Lark Broadcast, Worktrees) ───────────────────
+
+  it('POST /api/boards/:boardId/cards/:cardId/generate-pr — generates PR markdown and details', async () => {
+    const listCardsRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`);
+    const listCardsData = await listCardsRes.json();
+    const targetCard = listCardsData.cards[0];
+
+    const prRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/generate-pr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseBranch: 'main' }),
+    });
+    expect(prRes.status).toBe(200);
+    const prData = await prRes.json();
+    expect(prData.ok).toBe(true);
+    expect(prData.prTitle).toContain(targetCard.title);
+    expect(prData.prBody).toContain('## 🎯 需求背景与目标');
+    expect(prData.baseBranch).toBe('main');
+  });
+
+  it('POST /api/boards/:boardId/cards/:cardId/broadcast-lark — handles broadcast request', async () => {
+    const listCardsRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`);
+    const listCardsData = await listCardsRes.json();
+    const targetCard = listCardsData.cards[0];
+
+    const broadcastRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/broadcast-lark`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        webhookUrl: 'https://open.feishu.cn/mock-hook',
+        summary: '功能研发完毕，待走评审流程',
+      }),
+    });
+    expect(broadcastRes.status).toBe(200);
+    const broadcastData = await broadcastRes.json();
+    // In test environment, network call might fail to connect to mock-hook, but API gracefully returns success=false or true without throwing 500
+    expect(typeof broadcastData.success).toBe('boolean');
+    expect(typeof broadcastData.message).toBe('string');
+  });
+
+  it('GET & POST & DELETE /api/boards/:boardId/cards/:cardId/worktree — worktree management', async () => {
+    const listCardsRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`);
+    const listCardsData = await listCardsRes.json();
+    const targetCard = listCardsData.cards[0];
+
+    // List worktrees
+    const listWtRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/worktrees`);
+    expect(listWtRes.status).toBe(200);
+    const listWtData = await listWtRes.json();
+    expect(listWtData.ok).toBe(true);
+    expect(Array.isArray(listWtData.worktrees)).toBe(true);
+
+    // Create / ensure worktree
+    const createWtRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/worktree`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ branchName: `feat/test-wt-${Date.now()}` }),
+    });
+    expect(createWtRes.status).toBe(200);
+    const createWtData = await createWtRes.json();
+    expect(createWtData.worktreePath).toBeDefined();
+
+    // Clean up worktree
+    const delWtRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/worktree`, {
+      method: 'DELETE',
+    });
+    expect(delWtRes.status).toBe(200);
+    const delWtData = await delWtRes.json();
+    expect(delWtData.ok).toBe(true);
+  });
+
+  it('GET & POST & DELETE /api/boards/:boardId/cards/:cardId/comments — manages comments and discussion', async () => {
+    const listCardsRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards`);
+    const listCardsData = await listCardsRes.json();
+    const targetCard = listCardsData.cards[0];
+
+    // Post comment
+    const postRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        author: '研发负责人',
+        content: '已完成单元测试编写与代码自查',
+      }),
+    });
+    expect(postRes.status).toBe(200);
+    const postData = await postRes.json();
+    expect(postData.ok).toBe(true);
+    expect(postData.comment.content).toBe('已完成单元测试编写与代码自查');
+
+    // List comments
+    const getRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/comments`);
+    expect(getRes.status).toBe(200);
+    const getData = await getRes.json();
+    expect(getData.ok).toBe(true);
+    expect(getData.comments.some((c: any) => c.id === postData.comment.id)).toBe(true);
+
+    // Delete comment
+    const delRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/cards/${targetCard.id}/comments/${postData.comment.id}`, {
+      method: 'DELETE',
+    });
+    expect(delRes.status).toBe(200);
+  });
+
+  it('POST & GET /api/boards/:boardId/release-approval — handles release approval flow', async () => {
+    const approvalRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/release-approval`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        version: 'v2.0.0',
+        title: 'Q4 核心特性发布',
+        description: '全链路研发看板升级上线',
+        applicant: '测试工程师',
+      }),
+    });
+    expect(approvalRes.status).toBe(200);
+    const approvalData = await approvalRes.json();
+    expect(approvalData.ok).toBe(true);
+    expect(approvalData.version).toBe('v2.0.0');
+    expect(approvalData.status).toBe('submitted');
+
+    // List approvals
+    const listRes = await fetch(`${baseUrl}/api/boards/${testBoardId}/release-approvals`);
+    expect(listRes.status).toBe(200);
+    const listData = await listRes.json();
+    expect(listData.ok).toBe(true);
+    expect(listData.approvals.some((a: any) => a.version === 'v2.0.0')).toBe(true);
+  });
 });
 
 

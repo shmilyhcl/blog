@@ -289,6 +289,15 @@ export interface ChecklistItem {
   updated_at: string;
 }
 
+export interface CardComment {
+  id: string;
+  card_id: string;
+  author: string;
+  content: string;
+  source: string;                    // 'local' | 'feishu' | 'system'
+  created_at: string;
+}
+
 export interface BoardStats {
   byStatus: Record<CardStatus, number>;
   sprints: Array<Sprint & { total: number; done: number; progress: number; remaining_days: number | null }>;

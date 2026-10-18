@@ -5,18 +5,19 @@ import {
   X, Folder, FolderOpen, FileText, GitBranch, GitCommit,
   Terminal, RefreshCw, Code2, Copy, Check, Sparkles, Send,
   Loader2, AlertCircle, CheckCircle2, ChevronRight, ChevronDown,
-  Search, FileCode, File, Layers, BookOpen, GitCompare, Edit3
+  Search, FileCode, File, Layers, BookOpen, GitCompare, Edit3, ShieldCheck
 } from 'lucide-react';
 import type { Board } from '../../types';
 import { showToast } from '../feedback';
 import type { FileTreeNode, ProjectDocument, ProjectRepoInfo } from '../../projectTooling';
+import CodeReviewPanel, { type CodeReviewReport } from './CodeReviewPanel';
 
 interface Props {
   board: Board;
   isOpen: boolean;
   onClose: () => void;
   onUpdateBoard?: (patch: Partial<Board>) => Promise<void>;
-  initialTab?: 'tree' | 'docs' | 'diff' | 'git';
+  initialTab?: 'tree' | 'docs' | 'diff' | 'review' | 'git';
 }
 
 function getFileIcon(extension?: string) {
@@ -115,10 +116,31 @@ function FileTreeNodeItem({
 }
 
 export default function ProjectRepoModal({ board, isOpen, onClose, onUpdateBoard, initialTab = 'tree' }: Props) {
-  const [tab, setTab] = useState<'tree' | 'docs' | 'diff' | 'git'>(initialTab);
+  const [tab, setTab] = useState<'tree' | 'docs' | 'diff' | 'review' | 'git'>(initialTab);
   const [repoInfo, setRepoInfo] = useState<ProjectRepoInfo | null>(null);
   const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
   const [loading, setLoading] = useState(false);
+
+  // AI Code Review
+  const [reviewReport, setReviewReport] = useState<CodeReviewReport | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+
+  const loadRepoCodeReview = useCallback(async (triggerNew = false) => {
+    setReviewLoading(true);
+    try {
+      const url = `/api/boards/${board.id}/repo/code-review`;
+      const res = triggerNew
+        ? await fetch(url, { method: 'POST' })
+        : await fetch(url);
+      const data = await res.json();
+      if (data.ok && data.report) {
+        setReviewReport(data.report);
+      }
+    } catch {}
+    finally {
+      setReviewLoading(false);
+    }
+  }, [board.id]);
 
   // Path edit
   const [isEditingPath, setIsEditingPath] = useState(false);
@@ -507,6 +529,28 @@ export default function ProjectRepoModal({ board, isOpen, onClose, onUpdateBoard
             </button>
 
             <button
+              onClick={() => {
+                setTab('review');
+                if (!reviewReport) void loadRepoCodeReview(false);
+              }}
+              className={`py-2.5 border-b-2 flex items-center gap-1.5 transition-colors cursor-pointer ${
+                tab === 'review'
+                  ? 'border-purple-600 text-purple-700 font-semibold'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4 text-purple-600" />
+              <span>AI 代码审查</span>
+              {reviewReport && (
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                  reviewReport.passed ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+                }`}>
+                  {reviewReport.score}分
+                </span>
+              )}
+            </button>
+
+            <button
               onClick={() => setTab('git')}
               className={`py-2.5 border-b-2 flex items-center gap-1.5 transition-colors cursor-pointer ${
                 tab === 'git'
@@ -840,6 +884,18 @@ export default function ProjectRepoModal({ board, isOpen, onClose, onUpdateBoard
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* TAB: AI CODE REVIEW */}
+          {tab === 'review' && (
+            <div className="flex-1 overflow-auto p-4 max-w-4xl mx-auto w-full">
+              <CodeReviewPanel
+                boardId={board.id}
+                report={reviewReport}
+                onRefreshReview={() => loadRepoCodeReview(true)}
+                isReviewing={reviewLoading}
+              />
             </div>
           )}
 

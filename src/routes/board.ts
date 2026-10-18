@@ -15,8 +15,21 @@ import { pushChecklistToSource, syncAllBoardSources, pushCardUpdateToSource } fr
 import {
   getCardGitDiff, getCurrentBranch, switchOrCreateBranch, gitCommitAndPush, openInEditor,
   getProjectRepoInfo, getProjectFileTree, runProjectGitCommand, ensureGitRepo,
+  ensureCardWorktree, removeCardWorktree, listCardWorktrees,
 } from '../projectTooling';
 import { larkEventEmitter } from '../integrations/larkEventListener';
+import {
+  startDevServer, stopDevServer, restartDevServer,
+  getDevServerStatus, getDevServerLogs, clearDevServerLogs,
+  subscribeDevServerLogs, detectAvailableScripts,
+} from '../services/devServerService';
+import {
+  runAiCodeReview, getLatestCodeReviewReport, adoptReviewIssueToChecklist,
+} from '../services/codeReviewService';
+import { generatePullRequestDetails } from '../services/pullRequestService';
+import { sendLarkCardBroadcast } from '../services/larkBroadcastService';
+import { getCardComments, addCommentToCard, removeCardComment } from '../services/larkCommentService';
+import { createReleaseApproval, listReleaseApprovals } from '../services/larkApprovalService';
 
 const router = express.Router();
 
@@ -604,6 +617,292 @@ router.post('/:boardId/repo/git-init', async (req, res) => {
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '初始化 Git 仓库失败' });
   }
+});
+
+// ─── Local Dev Server & Process Management ────────────────────────────────
+
+router.get('/:boardId/dev-server', (req, res) => {
+  const workingDir = resolveBoardWorkingDir(req.params.boardId);
+  const status = getDevServerStatus(req.params.boardId, workingDir);
+  const scripts = detectAvailableScripts(workingDir);
+  res.json({ ok: true, status, scripts });
+});
+
+router.post('/:boardId/dev-server/start', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { command } = req.body || {};
+    const status = await startDevServer(req.params.boardId, workingDir, command);
+    res.json({ ok: true, status });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '启动服务失败' });
+  }
+});
+
+router.post('/:boardId/dev-server/stop', async (req, res) => {
+  try {
+    const status = await stopDevServer(req.params.boardId);
+    res.json({ ok: true, status });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '停止服务失败' });
+  }
+});
+
+router.post('/:boardId/dev-server/restart', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { command } = req.body || {};
+    const status = await restartDevServer(req.params.boardId, workingDir, command);
+    res.json({ ok: true, status });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '重启服务失败' });
+  }
+});
+
+router.get('/:boardId/dev-server/logs', (req, res) => {
+  const since = req.query.since ? parseInt(String(req.query.since), 10) : undefined;
+  const logs = getDevServerLogs(req.params.boardId, since);
+  res.json({ ok: true, logs });
+});
+
+router.post('/:boardId/dev-server/clear-logs', (req, res) => {
+  clearDevServerLogs(req.params.boardId);
+  res.json({ ok: true });
+});
+
+router.get('/:boardId/dev-server/stream', (req, res) => {
+  const workingDir = resolveBoardWorkingDir(req.params.boardId);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  (res as any).flushHeaders?.();
+
+  // Send initial batch of existing logs
+  const existing = getDevServerLogs(req.params.boardId);
+  for (const item of existing) {
+    res.write(`data: ${JSON.stringify({ type: 'log', item })}\n\n`);
+  }
+
+  // Subscribe to live logs
+  const unsubscribe = subscribeDevServerLogs(req.params.boardId, workingDir, (item) => {
+    res.write(`data: ${JSON.stringify({ type: 'log', item })}\n\n`);
+  });
+
+  // Heartbeat ping
+  const ping = setInterval(() => {
+    res.write(': ping\n\n');
+  }, 15000);
+
+  req.on('close', () => {
+    clearInterval(ping);
+    unsubscribe();
+  });
+});
+
+// ─── AI Code Review Gate ──────────────────────────────────────────────────
+
+router.post('/:boardId/cards/:id/code-review', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const { diffOverride } = req.body || {};
+    const report = await runAiCodeReview({
+      boardId: req.params.boardId,
+      cardId: card.id,
+      workingDir,
+      diffOverride,
+      contextTitle: card.title,
+    });
+    res.json({ ok: true, report });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '代码审查失败' });
+  }
+});
+
+router.get('/:boardId/cards/:id/code-review', (req, res) => {
+  const report = getLatestCodeReviewReport(req.params.boardId, req.params.id);
+  res.json({ ok: true, report });
+});
+
+router.post('/:boardId/cards/:id/code-review/adopt', (req, res) => {
+  const { issueId } = req.body || {};
+  if (!issueId) return res.status(400).json({ error: 'issueId is required' });
+  const result = adoptReviewIssueToChecklist(req.params.boardId, req.params.id, issueId);
+  if (!result.success) {
+    return res.status(400).json({ ok: false, error: '采纳问题失败，未找到该问题或审查报告' });
+  }
+  res.json({ ok: true, ...result });
+});
+
+router.post('/:boardId/repo/code-review', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { diffOverride } = req.body || {};
+    const report = await runAiCodeReview({
+      boardId: req.params.boardId,
+      workingDir,
+      diffOverride,
+    });
+    res.json({ ok: true, report });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '代码审查失败' });
+  }
+});
+
+router.get('/:boardId/repo/code-review', (req, res) => {
+  const report = getLatestCodeReviewReport(req.params.boardId);
+  res.json({ ok: true, report });
+});
+
+// ─── Git Worktree Isolation per Card ──────────────────────────────────────
+
+router.post('/:boardId/cards/:id/worktree', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    let branchName = req.body?.branchName;
+    if (!branchName) {
+      const cleanRef = (card.external_ref || card.id).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 30);
+      branchName = `feat/task-${cleanRef}`;
+    }
+    const result = await ensureCardWorktree(workingDir, card.id, branchName);
+    res.json({ ok: result.success, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '创建工作区沙箱失败' });
+  }
+});
+
+router.delete('/:boardId/cards/:id/worktree', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const result = await removeCardWorktree(workingDir, card.id);
+    res.json({ ok: result.success, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '删除工作区沙箱失败' });
+  }
+});
+
+router.get('/:boardId/worktrees', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const worktrees = await listCardWorktrees(workingDir);
+    res.json({ ok: true, worktrees });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '获取工作区列表失败' });
+  }
+});
+
+// ─── Pull Request / Merge Request Generator ───────────────────────────────
+
+router.post('/:boardId/cards/:id/generate-pr', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const { baseBranch = 'main' } = req.body || {};
+    const details = await generatePullRequestDetails(card, workingDir, baseBranch);
+    res.json({ ok: true, ...details });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '生成 PR 失败' });
+  }
+});
+
+// ─── Lark / Feishu Interactive Card Broadcast ─────────────────────────────
+
+router.post('/:boardId/cards/:id/broadcast-lark', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const branch = await getCurrentBranch(workingDir).catch(() => undefined);
+    const { webhookUrl, eventType, summary, gitSha } = req.body || {};
+
+    const result = await sendLarkCardBroadcast({
+      webhookUrl,
+      card,
+      eventType: eventType || (card.status === 'done' ? 'done' : 'review'),
+      summary,
+      gitSha,
+      branch,
+    });
+    res.json(result);
+  } catch (e: any) {
+    res.status(500).json({ success: false, message: e?.message || '飞书群推送失败' });
+  }
+});
+
+// ─── Card Comments & Lark Discussion Sync ─────────────────────────────────
+
+router.get('/:boardId/cards/:id/comments', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const comments = await getCardComments(card);
+    res.json({ ok: true, comments });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '获取评论失败' });
+  }
+});
+
+router.post('/:boardId/cards/:id/comments', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card) return res.status(404).json({ error: '卡片不存在' });
+    const { author, content, syncToFeishu } = req.body || {};
+    const result = await addCommentToCard(card, { author, content, syncToFeishu });
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '发表评论失败' });
+  }
+});
+
+router.delete('/:boardId/cards/:id/comments/:commentId', (req, res) => {
+  try {
+    removeCardComment(req.params.commentId);
+    res.json({ ok: true });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '删除评论失败' });
+  }
+});
+
+// ─── Feishu Release / Launch Approval Workflow ────────────────────────────
+
+router.post('/:boardId/release-approval', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { version, title, description, cardIds = [], applicant = '研发团队', webhookUrl } = req.body || {};
+    if (!version || !title) {
+      return res.status(400).json({ error: 'version and title are required' });
+    }
+    const allCards = listCards(req.params.boardId);
+    const selectedCards = cardIds.length > 0
+      ? allCards.filter(c => cardIds.includes(c.id))
+      : allCards.filter(c => c.status === 'done' || c.status === 'review');
+
+    const result = await createReleaseApproval({
+      boardId: req.params.boardId,
+      version,
+      title,
+      description: description || `发布版本 ${version}，包含 ${selectedCards.length} 项变更。`,
+      cardIds: selectedCards.map(c => c.id),
+      cards: selectedCards,
+      applicant,
+      workingDir,
+      webhookUrl,
+    });
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '发起发版审批失败' });
+  }
+});
+
+router.get('/:boardId/release-approvals', (req, res) => {
+  const approvals = listReleaseApprovals(req.params.boardId);
+  res.json({ ok: true, approvals });
 });
 
 export default router;

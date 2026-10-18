@@ -813,5 +813,94 @@ export async function runProjectGitCommand(
   });
 }
 
+/**
+ * Create or reuse an isolated Git Worktree directory for a card.
+ * Path: <workingDir>/.worktrees/<cardId>
+ */
+export async function ensureCardWorktree(
+  workingDir: string,
+  cardId: string,
+  branchName: string
+): Promise<{ success: boolean; worktreePath: string; branch: string; isNew: boolean; error?: string }> {
+  const base = path.resolve(workingDir);
+  const worktreeDir = path.join(base, '.worktrees');
+  const cardWorktreePath = path.join(worktreeDir, cardId);
+
+  try {
+    if (!fs.existsSync(worktreeDir)) {
+      fs.mkdirSync(worktreeDir, { recursive: true });
+    }
+
+    if (fs.existsSync(cardWorktreePath)) {
+      return { success: true, worktreePath: cardWorktreePath, branch: branchName, isNew: false };
+    }
+
+    // Check if branch exists
+    let branchExists = false;
+    try {
+      await spawnGit(base, ['rev-parse', '--verify', branchName]);
+      branchExists = true;
+    } catch {}
+
+    if (branchExists) {
+      await spawnGit(base, ['worktree', 'add', cardWorktreePath, branchName]);
+    } else {
+      await spawnGit(base, ['worktree', 'add', '-b', branchName, cardWorktreePath]);
+    }
+
+    return { success: true, worktreePath: cardWorktreePath, branch: branchName, isNew: true };
+  } catch (err: any) {
+    return { success: false, worktreePath: base, branch: branchName, isNew: false, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * Remove an existing Git Worktree for a card
+ */
+export async function removeCardWorktree(
+  workingDir: string,
+  cardId: string
+): Promise<{ success: boolean; error?: string }> {
+  const base = path.resolve(workingDir);
+  const cardWorktreePath = path.join(base, '.worktrees', cardId);
+
+  try {
+    if (fs.existsSync(cardWorktreePath)) {
+      await spawnGit(base, ['worktree', 'remove', '--force', cardWorktreePath]);
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * List all active worktrees
+ */
+export async function listCardWorktrees(
+  workingDir: string
+): Promise<Array<{ path: string; head: string; branch: string }>> {
+  try {
+    const out = await spawnGit(workingDir, ['worktree', 'list', '--porcelain']);
+    const worktrees: Array<{ path: string; head: string; branch: string }> = [];
+    const blocks = out.split('\n\n').filter(Boolean);
+    for (const b of blocks) {
+      const lines = b.split('\n');
+      let wtPath = '';
+      let head = '';
+      let branch = '';
+      for (const l of lines) {
+        if (l.startsWith('worktree ')) wtPath = l.slice(9).trim();
+        else if (l.startsWith('HEAD ')) head = l.slice(5).trim();
+        else if (l.startsWith('branch ')) branch = l.slice(7).trim().replace('refs/heads/', '');
+      }
+      if (wtPath) worktrees.push({ path: wtPath, head, branch });
+    }
+    return worktrees;
+  } catch {
+    return [];
+  }
+}
+
 // Re-export types consumed by the caller
 export type { AgentRun } from './types';

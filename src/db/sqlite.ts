@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { AgentRun, AgentLog, CronSchedule, CollectedItem, SubTask } from '../types';
+import { AgentRun, AgentLog, CronSchedule, CollectedItem, SubTask, CardComment } from '../types';
 import path from 'path';
 import fs from 'fs';
 
@@ -276,6 +276,17 @@ export function initDb() {
       FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS card_comments (
+      id TEXT PRIMARY KEY,
+      card_id TEXT NOT NULL,
+      author TEXT NOT NULL,
+      content TEXT NOT NULL,
+      source TEXT DEFAULT 'local',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_card_comments_card_id ON card_comments(card_id);
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_docId ON doc_chunks(docId);
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_hasEmbedding ON doc_chunks(hasEmbedding);
     CREATE INDEX IF NOT EXISTS idx_knowledge_docs_status ON knowledge_docs(status);
@@ -1642,3 +1653,38 @@ export function deleteTaskSource(id: string): void {
   const localDb = initDb();
   localDb.prepare('DELETE FROM task_sources WHERE id = ?').run(id);
 }
+
+// ─── Card Comments ──────────────────────────────────────────────────────────
+
+export function addCardComment(
+  cardId: string,
+  author: string,
+  content: string,
+  source: string = 'local'
+): CardComment {
+  const localDb = initDb();
+  const id = makeId('cmt');
+  const now = new Date().toISOString();
+  localDb.prepare(`
+    INSERT INTO card_comments (id, card_id, author, content, source, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(id, cardId, author, content, source, now);
+
+  return { id, card_id: cardId, author, content, source, created_at: now };
+}
+
+export function listCardComments(cardId: string): CardComment[] {
+  const localDb = initDb();
+  return localDb.prepare(`
+    SELECT id, card_id, author, content, source, created_at
+    FROM card_comments
+    WHERE card_id = ?
+    ORDER BY created_at ASC
+  `).all(cardId) as CardComment[];
+}
+
+export function deleteCardComment(id: string): void {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM card_comments WHERE id = ?').run(id);
+}
+
