@@ -17,6 +17,7 @@ import ProjectRepoModal from './ProjectRepoModal';
 import DevServerModal, { type DevServerStatus } from './DevServerModal';
 import WebviewPreviewModal from './WebviewPreviewModal';
 import ReleaseApprovalModal from './ReleaseApprovalModal';
+import BoardActivityBar from './BoardActivityBar';
 import ErrorBoundary from '../ErrorBoundary';
 import { showToast } from '../feedback';
 import { pickDefaultSprintId } from './sprintHelpers';
@@ -330,45 +331,80 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
       const isInput = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || (target?.getAttribute('contenteditable') === 'true');
       if (isInput) return;
 
-      if (showHelp) {
-        if (e.key === 'Escape' || e.key === '?') {
+      if (e.key === 'Escape') {
+        if (showHelp) {
           e.preventDefault();
           setShowHelp(false);
+          return;
         }
-        return;
-      }
-
-      if (editingCard) {
-        if (e.key === 'Escape') {
+        if (editingCard) {
           e.preventDefault();
           setEditingCard(null);
+          return;
         }
-        return;
+        if (showRepoModal || showDevServerModal || showWebviewModal || showReleaseModal || showSources) {
+          e.preventDefault();
+          setShowRepoModal(false);
+          setShowDevServerModal(false);
+          setShowWebviewModal(false);
+          setShowReleaseModal(false);
+          setShowSources(false);
+          return;
+        }
       }
 
       // Don't hijack browser/editor combos like Cmd+R, Cmd+S
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.key === 'n') {
+      const key = e.key.toLowerCase();
+
+      if (key === 'n') {
         e.preventDefault();
         focusNewCard();
-      } else if (e.key === 's') {
+      } else if (key === 's') {
         e.preventDefault();
         setShowSidebar(v => !v);
-      } else if (e.key === 't') {
+      } else if (key === 't') {
         e.preventDefault();
         setShowTimeline(v => !v);
+      } else if (key === 'v') {
+        e.preventDefault();
+        if (activeBoard) {
+          handleToggleLayoutMode(activeBoard.layout_mode === 'columns' ? 'free' : 'columns');
+        }
+      } else if (key === 'g') {
+        e.preventDefault();
+        setShowRepoModal(v => !v);
+      } else if (key === 'd') {
+        e.preventDefault();
+        setShowDevServerModal(v => !v);
+      } else if (key === 'p') {
+        e.preventDefault();
+        setShowWebviewModal(v => !v);
+      } else if (key === 'r') {
+        e.preventDefault();
+        setShowReleaseModal(v => !v);
+      } else if (key === 'e') {
+        e.preventDefault();
+        setShowSources(v => !v);
+      } else if (key === 'z') {
+        e.preventDefault();
+        onToggleImmersive?.();
       } else if (e.key === '/') {
         e.preventDefault();
         searchInputRef.current?.focus();
       } else if (e.key === '?') {
         e.preventDefault();
-        setShowHelp(true);
+        setShowHelp(v => !v);
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [editingCard, showHelp, focusNewCard]);
+  }, [
+    editingCard, showHelp, focusNewCard, showRepoModal, showDevServerModal,
+    showWebviewModal, showReleaseModal, showSources, activeBoard,
+    handleToggleLayoutMode, onToggleImmersive
+  ]);
 
   if (loading) {
     return <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">加载中…</div>;
@@ -432,6 +468,25 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
         onOpenReleaseApproval={() => setShowReleaseModal(true)}
       />
       <div className="flex-1 flex min-h-0">
+        <BoardActivityBar
+          board={activeBoard}
+          layoutMode={activeBoard.layout_mode || 'free'}
+          onToggleLayoutMode={handleToggleLayoutMode}
+          onNewCard={focusNewCard}
+          onOpenRepo={() => setShowRepoModal(v => !v)}
+          onOpenDevServer={() => setShowDevServerModal(v => !v)}
+          devServerStatus={devServerStatus}
+          onOpenWebview={() => setShowWebviewModal(v => !v)}
+          onOpenReleaseApproval={() => setShowReleaseModal(v => !v)}
+          onOpenSources={() => setShowSources(v => !v)}
+          showSidebar={showSidebar}
+          onToggleSidebar={() => setShowSidebar(v => !v)}
+          showTimeline={showTimeline}
+          onToggleTimeline={() => setShowTimeline(v => !v)}
+          isImmersive={isImmersive}
+          onToggleImmersive={onToggleImmersive}
+          onOpenHelp={() => setShowHelp(true)}
+        />
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
           <div className="flex-1 overflow-auto bg-slate-50 min-h-0 flex flex-col">
             {activeBoard.layout_mode === 'columns' ? (

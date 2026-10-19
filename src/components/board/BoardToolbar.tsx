@@ -133,12 +133,13 @@ export default function BoardToolbar({
             type="button"
             onClick={() => onOpenRepo?.()}
             className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md hover:bg-white hover:shadow-xs text-slate-700 hover:text-slate-900 transition-all cursor-pointer whitespace-nowrap"
-            title={`关联本地代码仓库：${board.working_dir || '未设置 (点击关联)'}`}
+            title={`关联本地代码仓库 (G)：${board.working_dir || '未设置 (点击关联)'}`}
           >
             <FolderGit className="w-3.5 h-3.5 text-indigo-600" />
             <span className="font-mono max-w-[120px] truncate font-medium">
               {board.working_dir ? board.working_dir.split('/').filter(Boolean).pop() : '关联本地代码'}
             </span>
+            <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">G</kbd>
           </button>
 
           {/* Dev Server Console */}
@@ -155,7 +156,7 @@ export default function BoardToolbar({
                   ? 'bg-rose-50 text-rose-700 shadow-xs'
                   : 'text-slate-600 hover:bg-white hover:text-slate-900 hover:shadow-xs'
               }`}
-              title="本地服务运行控制台 (Dev Server / 端口监听 / 实时日志)"
+              title="本地服务控制台 (D)"
             >
               {devServerStatus?.status === 'running' ? (
                 <>
@@ -175,6 +176,7 @@ export default function BoardToolbar({
                   <span>本地服务</span>
                 </>
               )}
+              <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">D</kbd>
             </button>
           )}
 
@@ -188,10 +190,11 @@ export default function BoardToolbar({
                   ? 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 shadow-xs'
                   : 'text-slate-600 hover:bg-white hover:text-slate-900 hover:shadow-xs'
               }`}
-              title="内置 Webview 实时网页预览面板"
+              title="网页实时预览面板 (P)"
             >
               <Globe className="w-3.5 h-3.5 text-indigo-600" />
               <span>网页预览</span>
+              <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">P</kbd>
             </button>
           )}
 
@@ -201,10 +204,11 @@ export default function BoardToolbar({
               type="button"
               onClick={onOpenReleaseApproval}
               className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md text-purple-700 hover:bg-white hover:shadow-xs transition-all cursor-pointer whitespace-nowrap font-medium"
-              title="发起飞书发版与上线审批流"
+              title="发起飞书发版与上线审批流 (R)"
             >
               <Rocket className="w-3.5 h-3.5 text-purple-600" />
               <span>发版审批</span>
+              <kbd className="hidden lg:inline-block text-[9px] text-purple-400 bg-purple-100/60 px-1 py-0.2 rounded font-mono">R</kbd>
             </button>
           )}
         </div>
@@ -265,10 +269,11 @@ export default function BoardToolbar({
         <button
           onClick={() => onOpenSources?.()}
           className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors font-medium shadow-xs whitespace-nowrap"
-          title="管理外部任务数据源（飞书 CLI / 外部连接器）"
+          title="管理外部任务数据源 (E)"
         >
           <Link2 className="w-3.5 h-3.5 text-slate-500" />
           <span>数据源</span>
+          <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">E</kbd>
         </button>
 
         {/* Filter Toggle */}
@@ -295,7 +300,7 @@ export default function BoardToolbar({
                 ? 'bg-white text-indigo-700 shadow-xs font-semibold'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
-            title="切换为分栏看板视图"
+            title="切换为分栏看板视图 (V)"
           >
             <Columns3 className="w-3.5 h-3.5" />
             <span>分栏</span>
@@ -308,7 +313,7 @@ export default function BoardToolbar({
                 ? 'bg-white text-indigo-700 shadow-xs font-semibold'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
-            title="切换为自由画布网格视图"
+            title="切换为自由画布网格视图 (V)"
           >
             <LayoutGrid className="w-3.5 h-3.5" />
             <span>画布</span>
@@ -325,10 +330,11 @@ export default function BoardToolbar({
                 ? 'bg-indigo-50 border-indigo-400 text-indigo-700'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
-            title={isImmersive ? '退出沉浸模式（展开全局顶部导航）' : '收起全局顶部导航，进入沉浸全屏看板'}
+            title={isImmersive ? '退出沉浸模式 (Z)' : '进入沉浸全屏看板 (Z)'}
           >
             {isImmersive ? <Minimize2 className="w-3.5 h-3.5 text-indigo-600" /> : <Maximize2 className="w-3.5 h-3.5 text-slate-500" />}
             <span>{isImmersive ? '还原' : '沉浸'}</span>
+            <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">Z</kbd>
           </button>
         )}
 
@@ -360,11 +366,12 @@ export default function BoardToolbar({
           <button
             ref={newCardButtonRef}
             onClick={() => setShowNewCard(true)}
-            className="h-8 inline-flex items-center gap-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium shadow-xs transition-colors whitespace-nowrap"
-            title="新建卡片 (快捷键: n)"
+            className="h-8 inline-flex items-center gap-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium shadow-xs transition-colors whitespace-nowrap cursor-pointer"
+            title="新建卡片 (快捷键: N)"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>新卡片</span>
+            <kbd className="hidden sm:inline-block text-[9px] text-indigo-200 bg-indigo-500/60 px-1 py-0.2 rounded font-mono">N</kbd>
           </button>
         )}
       </div>
