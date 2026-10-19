@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
 
 export interface Filter {
@@ -14,7 +14,7 @@ export const EMPTY_FILTER: Filter = { query: '', status: '', priority: '', tags:
 
 interface Props {
   board: Board;
-  onAddCard: (title: string) => void;
+  onAddCard: (title?: string) => void;
   onRenameBoard: (title: string) => void;
   onChangeAgent: (agent: BoardAgentType) => void;
   filter?: Filter;
@@ -28,6 +28,8 @@ interface Props {
   isSyncingSources?: boolean;
   lastSyncedText?: string | null;
   larkListenerStatus?: { running: boolean; ready: boolean; eventCount: number; error: string | null; hint: string | null } | null;
+  isImmersive?: boolean;
+  onToggleImmersive?: () => void;
 }
 
 const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
@@ -39,13 +41,12 @@ const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
 export default function BoardToolbar({
   board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange,
   newCardInputRef, newCardButtonRef, searchInputRef, resultCount,
-  onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus
+  onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus,
+  isImmersive, onToggleImmersive
 }: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(board.title);
-  const [showNewCard, setShowNewCard] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
-  const [newCardTitle, setNewCardTitle] = useState('');
   const localFilter = filter ?? EMPTY_FILTER;
   const setFilter = onFilterChange ?? (() => {});
   const hasFilter = Boolean(localFilter.query || localFilter.status || localFilter.priority || localFilter.tags || localFilter.source);
@@ -57,15 +58,6 @@ export default function BoardToolbar({
       setTitleDraft(board.title);
     }
     setIsEditingTitle(false);
-  };
-
-  const handleAddCard = () => {
-    if (!newCardTitle.trim()) return;
-    onAddCard(newCardTitle.trim());
-    // Keep the input open + focused so several cards can be added in a row;
-    // Esc or clicking elsewhere (empty) dismisses it.
-    setNewCardTitle('');
-    (newCardInputRef as React.RefObject<HTMLInputElement>).current?.focus();
   };
 
   const agentInfo = AGENT_LABELS[board.agent_type];
@@ -191,39 +183,29 @@ export default function BoardToolbar({
         </button>
 
         {/* Primary Action: Add Card */}
-        {showNewCard ? (
-          <div className="h-8 flex items-center gap-1 bg-white border border-indigo-400 rounded-lg px-2 shadow-xs">
-            <input
-              ref={newCardInputRef}
-              data-board-new-card
-              autoFocus
-              placeholder="卡片标题…"
-              value={newCardTitle}
-              onChange={e => setNewCardTitle(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter') handleAddCard();
-                if (e.key === 'Escape') { setShowNewCard(false); setNewCardTitle(''); }
-              }}
-              onBlur={() => { if (!newCardTitle.trim()) setShowNewCard(false); }}
-              className="text-xs bg-transparent outline-none w-32 text-slate-800"
-            />
-            <button
-              onClick={handleAddCard}
-              className="h-6 px-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[11px] font-medium"
-            >
-              添加
-            </button>
-          </div>
-        ) : (
+        <button
+          ref={newCardButtonRef}
+          type="button"
+          onClick={() => onAddCard()}
+          className="h-8 inline-flex items-center gap-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium shadow-xs transition-colors whitespace-nowrap cursor-pointer"
+          title="新建卡片 (快捷键: N，点击即建，内容区可直接改名)"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>新卡片</span>
+          <kbd className="hidden sm:inline-block text-[9px] text-indigo-200 bg-indigo-500/60 px-1 py-0.2 rounded font-mono">N</kbd>
+        </button>
+
+        {/* Restore Header Button when in Immersive Mode (in-flow, never overlaps) */}
+        {isImmersive && onToggleImmersive && (
           <button
-            ref={newCardButtonRef}
-            onClick={() => setShowNewCard(true)}
-            className="h-8 inline-flex items-center gap-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium shadow-xs transition-colors whitespace-nowrap cursor-pointer"
-            title="新建卡片 (快捷键: N)"
+            type="button"
+            onClick={onToggleImmersive}
+            className="h-8 inline-flex items-center gap-1 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded-lg border border-slate-200 transition-colors whitespace-nowrap cursor-pointer shadow-xs"
+            title="展开全局顶部导航 (快捷键: Z)"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>新卡片</span>
-            <kbd className="hidden sm:inline-block text-[9px] text-indigo-200 bg-indigo-500/60 px-1 py-0.2 rounded font-mono">N</kbd>
+            <ChevronDown className="w-3.5 h-3.5 text-indigo-600" />
+            <span>展开菜单</span>
+            <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200 px-1 py-0.2 rounded font-mono">Z</kbd>
           </button>
         )}
       </div>

@@ -155,16 +155,35 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
     saveLayout(items);
   }, [saveLayout]);
 
-  const handleAddCard = useCallback(async (title: string) => {
+const RANDOM_CARD_TITLES = [
+  '实现核心功能特性',
+  '优化系统接口性能',
+  '重构前端组件结构',
+  '完善数据持久化逻辑',
+  '编写端到端自动化测试',
+  '集成外部数据源 API',
+  '排查并修复异常隐患',
+  '设计新功能原型',
+  '梳理业务需求与架构',
+  '自动化发布流程配置',
+];
+
+function generateRandomCardTitle(count: number): string {
+  const prefix = RANDOM_CARD_TITLES[count % RANDOM_CARD_TITLES.length];
+  return `${prefix} #${count + 1}`;
+}
+
+  const handleAddCard = useCallback(async (title?: string) => {
     try {
       // Sidebar filter selection wins; otherwise the board's enabled (active)
       // sprint; otherwise Backlog.
-      await createCard({ title, sprint_id: pickDefaultSprintId(selectedSprintId, sprints) });
-      showToast('卡片已创建', 'success');
+      const finalTitle = (title && title.trim()) || generateRandomCardTitle(cards.length);
+      await createCard({ title: finalTitle, sprint_id: pickDefaultSprintId(selectedSprintId, sprints) });
+      showToast(`已创建卡片「${finalTitle}」，内容区点击标题可直接改名`, 'success');
     } catch (err: any) {
       showToast(`创建卡片失败：${err?.message || err}`, 'error');
     }
-  }, [createCard, selectedSprintId, sprints]);
+  }, [createCard, selectedSprintId, sprints, cards.length]);
 
   const handleCardSprint = useCallback(async (card: Card, sprintId: string | null) => {
     if ((card.sprint_id || null) === sprintId) return;
@@ -254,33 +273,28 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
   }, [activeBoard, updateBoard]);
 
   const handleAddCardToStatus = useCallback(async (status: CardStatus) => {
-    const title = window.prompt(`在「${status}」列新建卡片标题：`);
-    if (!title || !title.trim()) return;
     try {
+      const finalTitle = generateRandomCardTitle(cards.length);
       await createCard({
-        title: title.trim(),
+        title: finalTitle,
         status,
         sprint_id: pickDefaultSprintId(selectedSprintId, sprints),
       });
-      showToast('卡片已创建', 'success');
+      showToast(`已在「${status}」列创建「${finalTitle}」，点击标题可直接改名`, 'success');
     } catch (err: any) {
       showToast(`创建卡片失败：${err?.message || err}`, 'error');
     }
-  }, [createCard, selectedSprintId, sprints]);
+  }, [createCard, selectedSprintId, sprints, cards.length]);
 
   const clearAllFilters = useCallback(() => {
     setFilter(EMPTY_FILTER);
     setSelectedSprintId(null);
   }, []);
 
-  // Open the new-card input (or click the toggle button when the input is not mounted)
+  // Quick-add new card directly without prompt or input modal
   const focusNewCard = useCallback(() => {
-    if (newCardInputRef.current) {
-      newCardInputRef.current.focus();
-    } else {
-      newCardButtonRef.current?.click();
-    }
-  }, []);
+    void handleAddCard();
+  }, [handleAddCard]);
 
   // When the active board changes, clear filters
   useEffect(() => {
@@ -456,6 +470,8 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
         isSyncingSources={isSyncingSources}
         lastSyncedText={lastSyncedText}
         larkListenerStatus={larkListenerStatus}
+        isImmersive={isImmersive}
+        onToggleImmersive={onToggleImmersive}
       />
       <div className="flex-1 flex min-h-0">
         <BoardActivityBar

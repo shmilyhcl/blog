@@ -283,8 +283,8 @@ export default function App() {
         </div>
       </header>
 
-      {/* Floating Header Restore Button when Immersive */}
-      {isImmersive && (
+      {/* Floating Header Restore Button when Immersive (not shown in board to prevent overlap with board toolbar) */}
+      {isImmersive && activeTab !== 'board' && (
         <div className="fixed top-2.5 right-4 z-50 flex items-center gap-2">
           <button
             onClick={toggleImmersive}

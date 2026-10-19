@@ -238,13 +238,18 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
             className="text-sm font-medium text-slate-900 w-full border border-indigo-300 rounded px-1 py-0.5 focus:outline-none focus:ring-1 focus:ring-indigo-400"
           />
         ) : (
-          <h3
+          <div
             onClick={e => startEdit('title', e)}
-            className="text-sm font-medium text-slate-900 line-clamp-2 flex-1 cursor-text hover:bg-indigo-50/60 rounded px-0.5 -mx-0.5 transition-colors"
-            title="点击编辑标题，Enter 或点击空白处保存"
+            className="group/title flex items-start justify-between gap-1.5 cursor-text hover:bg-indigo-50/70 rounded-md px-1 py-0.5 -mx-1 transition-all"
+            title="点击直接修改标题，Enter 或点击空白处保存"
           >
-            {card.title}
-          </h3>
+            <h3 className="text-sm font-semibold text-slate-800 line-clamp-2 flex-1 leading-snug">
+              {card.title}
+            </h3>
+            <span className="opacity-0 group-hover/title:opacity-100 text-indigo-500 p-0.5 rounded transition-opacity flex-shrink-0" title="点击直接改名">
+              <Pencil className="w-3 h-3" />
+            </span>
+          </div>
         )}
         {editing === 'desc' ? (
           <textarea
