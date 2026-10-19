@@ -452,20 +452,10 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
         newCardButtonRef={newCardButtonRef}
         searchInputRef={searchInputRef}
         resultCount={{ shown: filteredCards.length, total: cards.length }}
-        onOpenSources={() => setShowSources(true)}
         onSyncSources={handleSyncAllSources}
         isSyncingSources={isSyncingSources}
         lastSyncedText={lastSyncedText}
         larkListenerStatus={larkListenerStatus}
-        layoutMode={activeBoard.layout_mode || 'free'}
-        onToggleLayoutMode={handleToggleLayoutMode}
-        onOpenRepo={() => setShowRepoModal(true)}
-        isImmersive={isImmersive}
-        onToggleImmersive={onToggleImmersive}
-        onOpenDevServer={() => setShowDevServerModal(true)}
-        devServerStatus={devServerStatus}
-        onOpenWebview={() => setShowWebviewModal(true)}
-        onOpenReleaseApproval={() => setShowReleaseModal(true)}
       />
       <div className="flex-1 flex min-h-0">
         <BoardActivityBar

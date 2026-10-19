@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
-import { Plus, Search, X, SlidersHorizontal, Link2, LayoutGrid, Columns3, RefreshCw, FolderGit, Maximize2, Minimize2, Terminal, Globe, Rocket } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
-import type { DevServerStatus } from './DevServerModal';
 
 export interface Filter {
   query: string;
@@ -25,20 +24,10 @@ interface Props {
   searchInputRef?: React.Ref<HTMLInputElement>;
   /** 筛选生效时显示的匹配计数 */
   resultCount?: { shown: number; total: number };
-  onOpenSources?: () => void;
   onSyncSources?: () => void;
   isSyncingSources?: boolean;
   lastSyncedText?: string | null;
   larkListenerStatus?: { running: boolean; ready: boolean; eventCount: number; error: string | null; hint: string | null } | null;
-  layoutMode?: 'free' | 'columns';
-  onToggleLayoutMode?: (mode: 'free' | 'columns') => void;
-  onOpenRepo?: () => void;
-  isImmersive?: boolean;
-  onToggleImmersive?: () => void;
-  onOpenDevServer?: () => void;
-  devServerStatus?: DevServerStatus | null;
-  onOpenWebview?: () => void;
-  onOpenReleaseApproval?: () => void;
 }
 
 const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
@@ -49,9 +38,8 @@ const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
 
 export default function BoardToolbar({
   board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange,
-  newCardInputRef, newCardButtonRef, searchInputRef, resultCount, onOpenSources,
-  onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus, layoutMode = 'free', onToggleLayoutMode,
-  onOpenRepo, isImmersive, onToggleImmersive, onOpenDevServer, devServerStatus, onOpenWebview, onOpenReleaseApproval
+  newCardInputRef, newCardButtonRef, searchInputRef, resultCount,
+  onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus
 }: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(board.title);
@@ -124,94 +112,16 @@ export default function BoardToolbar({
           </select>
         </div>
 
-        <div className="h-4 w-px bg-slate-200 mx-1 flex-shrink-0" />
-
-        {/* Dev Tools Group (Repo, Dev Server, Webview Preview, Release Approval) */}
-        <div className="flex items-center gap-1 bg-slate-50/80 p-0.5 rounded-lg border border-slate-200/80">
-          {/* Associated Git Repo */}
-          <button
-            type="button"
-            onClick={() => onOpenRepo?.()}
-            className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md hover:bg-white hover:shadow-xs text-slate-700 hover:text-slate-900 transition-all cursor-pointer whitespace-nowrap"
-            title={`关联本地代码仓库 (G)：${board.working_dir || '未设置 (点击关联)'}`}
+        {/* Optional working directory badge if bound */}
+        {board.working_dir && (
+          <span
+            className="hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono text-slate-500 bg-slate-100 max-w-[180px] truncate"
+            title={`关联本地代码仓库: ${board.working_dir}`}
           >
-            <FolderGit className="w-3.5 h-3.5 text-indigo-600" />
-            <span className="font-mono max-w-[120px] truncate font-medium">
-              {board.working_dir ? board.working_dir.split('/').filter(Boolean).pop() : '关联本地代码'}
-            </span>
-            <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">G</kbd>
-          </button>
-
-          {/* Dev Server Console */}
-          {onOpenDevServer && (
-            <button
-              type="button"
-              onClick={onOpenDevServer}
-              className={`h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md transition-all cursor-pointer whitespace-nowrap font-medium ${
-                devServerStatus?.status === 'running'
-                  ? 'bg-emerald-50 text-emerald-700 shadow-xs'
-                  : devServerStatus?.status === 'starting'
-                  ? 'bg-amber-50 text-amber-700 shadow-xs'
-                  : devServerStatus?.status === 'crashed'
-                  ? 'bg-rose-50 text-rose-700 shadow-xs'
-                  : 'text-slate-600 hover:bg-white hover:text-slate-900 hover:shadow-xs'
-              }`}
-              title="本地服务控制台 (D)"
-            >
-              {devServerStatus?.status === 'running' ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  <Terminal className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>{devServerStatus.port ? `:${devServerStatus.port}` : '运行中'}</span>
-                </>
-              ) : devServerStatus?.status === 'starting' ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-                  <Terminal className="w-3.5 h-3.5 text-amber-600" />
-                  <span>启动中…</span>
-                </>
-              ) : (
-                <>
-                  <Terminal className="w-3.5 h-3.5 text-slate-500" />
-                  <span>本地服务</span>
-                </>
-              )}
-              <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">D</kbd>
-            </button>
-          )}
-
-          {/* Webview Live Preview */}
-          {onOpenWebview && (
-            <button
-              type="button"
-              onClick={onOpenWebview}
-              className={`h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md transition-all cursor-pointer whitespace-nowrap font-medium ${
-                devServerStatus?.status === 'running'
-                  ? 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 shadow-xs'
-                  : 'text-slate-600 hover:bg-white hover:text-slate-900 hover:shadow-xs'
-              }`}
-              title="网页实时预览面板 (P)"
-            >
-              <Globe className="w-3.5 h-3.5 text-indigo-600" />
-              <span>网页预览</span>
-              <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">P</kbd>
-            </button>
-          )}
-
-          {/* Release Approval */}
-          {onOpenReleaseApproval && (
-            <button
-              type="button"
-              onClick={onOpenReleaseApproval}
-              className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md text-purple-700 hover:bg-white hover:shadow-xs transition-all cursor-pointer whitespace-nowrap font-medium"
-              title="发起飞书发版与上线审批流 (R)"
-            >
-              <Rocket className="w-3.5 h-3.5 text-purple-600" />
-              <span>发版审批</span>
-              <kbd className="hidden lg:inline-block text-[9px] text-purple-400 bg-purple-100/60 px-1 py-0.2 rounded font-mono">R</kbd>
-            </button>
-          )}
-        </div>
+            <FolderGit className="w-3 h-3 text-slate-400 flex-shrink-0" />
+            <span className="truncate">{board.working_dir.split('/').filter(Boolean).pop()}</span>
+          </span>
+        )}
       </div>
 
       {/* ── Center Section: Quick Search ───────────────────────────────── */}
@@ -265,21 +175,10 @@ export default function BoardToolbar({
           )}
         </button>
 
-        {/* Data Sources */}
-        <button
-          onClick={() => onOpenSources?.()}
-          className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors font-medium shadow-xs whitespace-nowrap"
-          title="管理外部任务数据源 (E)"
-        >
-          <Link2 className="w-3.5 h-3.5 text-slate-500" />
-          <span>数据源</span>
-          <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">E</kbd>
-        </button>
-
         {/* Filter Toggle */}
         <button
           onClick={() => setShowFilters(v => !v)}
-          className={`h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border transition-all font-medium whitespace-nowrap shadow-xs ${
+          className={`h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border transition-all font-medium whitespace-nowrap shadow-xs cursor-pointer ${
             showFilters || hasFilter
               ? 'border-indigo-400 text-indigo-700 bg-indigo-50'
               : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -288,55 +187,8 @@ export default function BoardToolbar({
         >
           <SlidersHorizontal className="w-3.5 h-3.5" />
           <span>筛选</span>
+          {hasFilter && <span className="w-1.5 h-1.5 rounded-full bg-indigo-600" />}
         </button>
-
-        {/* View Mode Segmented Control: Columns vs Free Canvas */}
-        <div className="h-8 p-0.5 bg-slate-100 rounded-lg flex items-center border border-slate-200">
-          <button
-            type="button"
-            onClick={() => onToggleLayoutMode?.('columns')}
-            className={`h-7 inline-flex items-center gap-1 px-2.5 rounded-md transition-all text-xs whitespace-nowrap ${
-              layoutMode === 'columns'
-                ? 'bg-white text-indigo-700 shadow-xs font-semibold'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-            title="切换为分栏看板视图 (V)"
-          >
-            <Columns3 className="w-3.5 h-3.5" />
-            <span>分栏</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onToggleLayoutMode?.('free')}
-            className={`h-7 inline-flex items-center gap-1 px-2.5 rounded-md transition-all text-xs whitespace-nowrap ${
-              layoutMode !== 'columns'
-                ? 'bg-white text-indigo-700 shadow-xs font-semibold'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-            title="切换为自由画布网格视图 (V)"
-          >
-            <LayoutGrid className="w-3.5 h-3.5" />
-            <span>画布</span>
-          </button>
-        </div>
-
-        {/* Immersive Mode */}
-        {onToggleImmersive && (
-          <button
-            type="button"
-            onClick={onToggleImmersive}
-            className={`h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border transition-all cursor-pointer shadow-xs whitespace-nowrap font-medium ${
-              isImmersive
-                ? 'bg-indigo-50 border-indigo-400 text-indigo-700'
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-            }`}
-            title={isImmersive ? '退出沉浸模式 (Z)' : '进入沉浸全屏看板 (Z)'}
-          >
-            {isImmersive ? <Minimize2 className="w-3.5 h-3.5 text-indigo-600" /> : <Maximize2 className="w-3.5 h-3.5 text-slate-500" />}
-            <span>{isImmersive ? '还原' : '沉浸'}</span>
-            <kbd className="hidden lg:inline-block text-[9px] text-slate-400 bg-slate-200/60 px-1 py-0.2 rounded font-mono">Z</kbd>
-          </button>
-        )}
 
         {/* Primary Action: Add Card */}
         {showNewCard ? (
