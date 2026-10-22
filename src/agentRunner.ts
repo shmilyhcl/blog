@@ -5398,7 +5398,7 @@ async function executeSingleAgentTask(runId: string, run: AgentRun, task: SubTas
   // base must be committed pre-run. (Previously the base commit happened
   // after the agent finished, the patch was always empty, and the 3-way
   // merge never triggered.)
-  const { execSync } = await import('child_process');
+  const { execSync, execFileSync } = await import('child_process');
   const gitSelf = '-c user.name=parallel-agent -c user.email=agent@local';
   try {
     execSync('git init -q', { cwd: tmpDir, encoding: 'utf8', timeout: 5000 });
@@ -5487,12 +5487,14 @@ ${task.dependsOn ? `依赖的子任务已完成：${task.dependsOn}` : '此任�
             throw new Error(`合并冲突（文件: ${changedFiles.slice(0, 5).join(', ') || '未知'}）— 未覆盖现有文件，需人工解决`);
           }
 
-          // Commit merged changes (title is LLM-derived — neutralize double quotes)
+          // Commit merged changes safely using execFileSync array argv (immune to shell command injection)
           try {
-            const safeTitle = task.title.replace(/"/g, "'");
-            execSync(`git add -A && git ${gitSelf} commit -q -m "Agent: ${safeTitle}"`, {
-              cwd: mainDir, encoding: 'utf8', timeout: 10000
-            });
+            execFileSync('git', ['add', '-A'], { cwd: mainDir, encoding: 'utf8', timeout: 10000 });
+            execFileSync(
+              'git',
+              ['-c', 'user.name=parallel-agent', '-c', 'user.email=agent@local', 'commit', '-q', '-m', `Agent: ${task.title}`],
+              { cwd: mainDir, encoding: 'utf8', timeout: 10000 }
+            );
           } catch (e: any) {
             const msg = String(e?.message || e?.stderr || '');
             // Distinguish "no changes" from actual errors

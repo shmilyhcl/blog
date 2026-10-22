@@ -237,6 +237,20 @@ export function detectAvailableScripts(workingDir: string): AvailableScript[] {
 /**
  * Start a long-running dev server in the board's workingDir
  */
+/**
+ * Guardrail for dev-server command execution.
+ * Allows common package managers, build runners, and dev runtimes.
+ * Strictly forbids command chaining, shell substitution, redirections, or destructive commands.
+ */
+export function isSafeDevServerCommand(cmd: string): boolean {
+  if (!cmd || cmd.length > 200) return false;
+  // Strip balanced quoted strings to evaluate shell chaining/redirection operators
+  const unquoted = cmd.replace(/"[^"]*"/g, '').replace(/'[^']*'/g, '');
+  if (/[;&|<>`$]/.test(unquoted)) return false; // no chaining, pipe, redirect, substitution
+  if (/(^|\s)(sudo|rm|dd|mkfs|curl|wget|nc|ssh\b)/i.test(cmd)) return false;
+  return /^(npm|pnpm|yarn|bun|node|npx|vite|python3?|make|cargo|go|dotnet|mvn|gradle|ruby|php)\b/.test(cmd.trim());
+}
+
 export async function startDevServer(
   boardId: string,
   workingDir: string,
@@ -249,8 +263,15 @@ export async function startDevServer(
     return toPublicStatus(instance);
   }
 
+  if (rawCommand && !isSafeDevServerCommand(rawCommand.trim())) {
+    throw new Error(`非法的服务启动命令 (禁止包含重定向、管道、替换或未允许的执行指令): ${rawCommand.slice(0, 80)}`);
+  }
+
   const scripts = detectAvailableScripts(instance.workingDir);
   const command = rawCommand?.trim() || instance.command || scripts.find(s => s.isDefault)?.command || 'npm run dev';
+  if (!isSafeDevServerCommand(command)) {
+    throw new Error(`启动命令未通过安全校验: ${command.slice(0, 80)}`);
+  }
   instance.command = command;
   instance.status = 'starting';
   instance.port = undefined;

@@ -122,6 +122,19 @@ export function isInternalUrl(url: string): boolean {
   return typeof url === 'string' && INTERNAL_URL_PATTERN.test(url);
 }
 
+/**
+ * Guardrail for LLM-suggested verify commands: allow a single plain
+ * project-tool invocation; reject chaining, redirection, interpreters and
+ * anything destructive.
+ */
+export function isSafeVerifyCommand(cmd: string): boolean {
+  if (!cmd || cmd.length > 200) return false;
+  if (/[;&|<>`$]/.test(cmd)) return false; // no chaining/redirect/substitution
+  if (/(^|\s)(sudo|rm|dd|mkfs|sh\b|bash\b|zsh\b|curl|wget|nc|ssh\b)/.test(cmd)) return false;
+  // must look like a known project tool invocation (word chars + optional flags)
+  return /^(npm|pnpm|yarn|make|mvn|gradle|pytest|python3? -m pytest|go|cargo|tsc|eslint|jest|vitest)\b/.test(cmd.trim());
+}
+
 function argsToString(args: any): string {  if (args == null) return '';
   if (typeof args === 'string') return args;
   try { return JSON.stringify(args); } catch { return String(args); }

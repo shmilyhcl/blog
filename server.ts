@@ -53,6 +53,7 @@ import {
 import { executeMcpCall, mcpToolsList } from './src/mcpserver';
 import { getRunCommitSha, getCommitDiff, getRecentCommits } from './src/projectTooling';
 import { AgentRun } from './src/types';
+import { isInternalUrl } from './src/safetyRules';
 import storyRoutes from './src/routes/story';
 import knowledgeRoutes from './src/routes/knowledge';
 import boardRoutes from './src/routes/board';
@@ -116,6 +117,7 @@ app.use((req, res, next) => {
 });
 
 const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '127.0.0.1';
 
 // API Route 1: Base Status
 app.get('/api/status', (req, res) => {
@@ -1009,6 +1011,26 @@ app.post('/api/settings', (req, res) => {
     // Agent advanced config
     codingModel, reviewModel, researchModel, maxRetries, fallbackProvider
   } = req.body;
+
+  // SSRF guard for external service URLs
+  const urlsToCheck = [
+    { name: 'deepseekUrl', url: deepseekUrl },
+    { name: 'openaiUrl', url: openaiUrl },
+    { name: 'openrouterUrl', url: openrouterUrl },
+    { name: 'dashscopeUrl', url: dashscopeUrl },
+    { name: 'feishuWebhook', url: feishuWebhook },
+  ];
+  for (const item of urlsToCheck) {
+    if (item.url && typeof item.url === 'string') {
+      if (!/^https?:\/\//i.test(item.url)) {
+        return res.status(400).json({ error: `${item.name} 协议非法（仅允许 http/https）` });
+      }
+      if (isInternalUrl(item.url)) {
+        return res.status(400).json({ error: `禁止将 ${item.name} 设置为内网或回环地址（SSRF 防护）` });
+      }
+    }
+  }
+
   if (provider) setSetting('selectedProvider', provider);
   if (model) setSetting('selectedModel', model);
   // Only overwrite stored keys when a non-empty value is provided
@@ -1071,6 +1093,15 @@ app.post('/api/settings/kv', (req, res) => {
   if (SECRET_KEY_PATTERN.test(key) && typeof value === 'string' && value.startsWith('••••')) {
     return res.json({ success: true, skipped: 'masked value ignored' });
   }
+  // SSRF guard for URL settings
+  if (/(url|webhook)/i.test(key) && typeof value === 'string' && value.trim()) {
+    if (!/^https?:\/\//i.test(value)) {
+      return res.status(400).json({ error: 'URL 协议非法（仅允许 http/https）' });
+    }
+    if (isInternalUrl(value)) {
+      return res.status(400).json({ error: '禁止设置为内网或回环地址（SSRF 防护）' });
+    }
+  }
   setSetting(key, value || '');
   res.json({ success: true });
 });
@@ -1103,6 +1134,9 @@ app.get('/api/provider/models', async (req, res) => {
   }
   if (!/^https?:\/\//i.test(baseUrl)) {
     return res.status(400).json({ error: '存储的 Base URL 协议非法（仅允许 http/https）' });
+  }
+  if (isInternalUrl(baseUrl)) {
+    return res.status(400).json({ error: '禁止向内网或回环地址发起请求（SSRF 防护）' });
   }
 
   const url = `${baseUrl.trim().replace(/\/$/, '')}/models`;
@@ -1537,8 +1571,16 @@ async function bootstrap() {
   // No default webhook URL is set — users must configure their own.
 
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server launched successfully at http://localhost:${PORT}`);
+  if ((HOST === '0.0.0.0' || HOST === '::') && !AUTH_TOKEN) {
+    console.warn('\n⚠️  ==============================================================');
+    console.warn('⚠️  [SECURITY WARNING] Server is listening on 0.0.0.0 without AUTH_TOKEN!');
+    console.warn('⚠️  Remote devices on your local network could access command execution endpoints.');
+    console.warn('⚠️  Please configure AUTH_TOKEN in your .env or bind to 127.0.0.1 (default).');
+    console.warn('⚠️  ==============================================================\n');
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(`Server launched successfully at http://${HOST}:${PORT}`);
   });
 }
 

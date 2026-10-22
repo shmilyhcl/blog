@@ -16,7 +16,7 @@ vi.mock('./projectTooling', () => ({
 vi.mock('./llm', async importOriginal => ({
   ...await importOriginal<typeof import('./llm')>(), callUnifiedLlm: vi.fn(),
 }));
-vi.mock('child_process', () => ({ spawn: vi.fn(), execSync: vi.fn(() => '') }));
+vi.mock('child_process', () => ({ spawn: vi.fn(), execSync: vi.fn(() => ''), execFileSync: vi.fn(() => '') }));
 vi.mock('fs', () => ({ existsSync: vi.fn(() => false), readFileSync: vi.fn() }));
 
 import { callUnifiedLlm } from './llm';

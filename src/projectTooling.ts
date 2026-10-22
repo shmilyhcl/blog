@@ -10,6 +10,7 @@ import path from 'path';
 import { Type } from '@google/genai';
 import { AgentRun } from './types';
 import { callUnifiedLlm } from './agentRunner';
+import { isSafeVerifyCommand } from './safetyRules';
 
 const DEFAULT_GITIGNORE = `node_modules/
 dist/
@@ -147,9 +148,18 @@ export async function generateVerificationCommand(run: AgentRun): Promise<{
       }
     });
     const parsed = JSON.parse(raw || '{}');
+    const rawCommands: string[] = Array.isArray(parsed.commands) ? parsed.commands : [];
+    const safeCommands = rawCommands.filter(c => typeof c === 'string' && isSafeVerifyCommand(c.trim()));
+    if (rawCommands.length > 0 && safeCommands.length === 0) {
+      return {
+        hasVerification: false,
+        commands: [],
+        reason: `LLM 生成的验证命令未通过安全白名单校验 (已拦截: ${rawCommands.join('; ')})`
+      };
+    }
     return {
-      hasVerification: !!parsed.hasVerification,
-      commands: Array.isArray(parsed.commands) ? parsed.commands : [],
+      hasVerification: !!parsed.hasVerification && safeCommands.length > 0,
+      commands: safeCommands,
       reason: String(parsed.reason || '')
     };
   } catch (e: any) {
@@ -160,41 +170,75 @@ export async function generateVerificationCommand(run: AgentRun): Promise<{
 /**
  * Run a chain of verification commands (joined with &&) in workingDir.
  * 5-minute timeout; captures stdout+stderr regardless of exit code.
+ * Strips secrets from child environment and enforces safe-command whitelist.
  */
 export async function runVerification(
   workingDir: string,
   commands: string[]
 ): Promise<{ passed: boolean; output: string; exitCode: number }> {
-  if (!commands.length) {
+  const safeCommands = commands.filter(c => typeof c === 'string' && isSafeVerifyCommand(c.trim()));
+  if (!safeCommands.length) {
+    if (commands.length > 0) {
+      return {
+        passed: false,
+        output: `[SECURITY] 所有验证命令均未通过安全白名单校验，拒绝执行: ${commands.join('; ')}`,
+        exitCode: -1
+      };
+    }
     return { passed: true, output: '(no verification commands)', exitCode: 0 };
   }
-  const script = commands.join(' && ');
+  const script = safeCommands.join(' && ');
   const fullCmd = `cd ${escapeShellArg(workingDir)} && ${script}`;
+
+  // Strip sensitive API keys/secrets from child process environment
+  const safeEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: process.env.HOME,
+    USER: process.env.USER,
+    LANG: process.env.LANG || 'en_US.UTF-8',
+    NODE_ENV: process.env.NODE_ENV || 'test',
+    CI: '1',
+    FORCE_COLOR: '0',
+  };
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (/API_KEY|APIKEY|_TOKEN|_SECRET|_PASSWORD|PRIVATE_KEY/i.test(k)) continue;
+    safeEnv[k] = v;
+  }
 
   return new Promise((resolve) => {
     const child = spawn('bash', ['-c', fullCmd], {
-      env: { ...process.env, PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
+      env: safeEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
     let stdout = '';
     let stderr = '';
+    let isExited = false;
     child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
     child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
 
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
+      const killTimer = setTimeout(() => {
+        if (!isExited) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, 5000);
+      killTimer.unref?.();
       const output = `[TIMEOUT] 验证超时（5分钟）\n---stdout---\n${stdout.slice(0, 2000)}\n---stderr---\n${stderr.slice(0, 2000)}`;
       resolve({ passed: false, output, exitCode: -1 });
     }, 300_000);
 
     child.on('exit', (code) => {
+      isExited = true;
       clearTimeout(timer);
       const output = `---stdout---\n${stdout.slice(0, 4000)}\n---stderr---\n${stderr.slice(0, 4000)}`;
       resolve({ passed: code === 0, output, exitCode: code ?? -1 });
     });
 
     child.on('error', (err) => {
+      isExited = true;
       clearTimeout(timer);
       resolve({ passed: false, output: `spawn error: ${err.message}`, exitCode: -2 });
     });
