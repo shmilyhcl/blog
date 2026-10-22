@@ -105,6 +105,41 @@ export default function SprintSidebar({
         全部 / Backlog
       </button>
 
+      {stats?.metrics && (
+        <div className="border border-slate-200 rounded-lg p-2.5 bg-slate-50/70 text-xs">
+          <div className="font-semibold text-slate-700 mb-2 flex items-center justify-between">
+            <span>交付效能度量</span>
+            <span className="text-[10px] text-slate-400 font-normal">最近统计</span>
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-[11px]">
+            <div className="bg-white p-1.5 rounded border border-slate-100 shadow-2xs">
+              <div className="text-slate-400 text-[10px]">平均交付耗时</div>
+              <div className="font-bold text-slate-800 text-sm mt-0.5">
+                {stats.metrics.avgCycleTimeHours > 0 ? `${stats.metrics.avgCycleTimeHours}h` : '—'}
+              </div>
+            </div>
+            <div className="bg-white p-1.5 rounded border border-slate-100 shadow-2xs">
+              <div className="text-slate-400 text-[10px]">近7天吞吐量</div>
+              <div className="font-bold text-indigo-600 text-sm mt-0.5">
+                {stats.metrics.throughputPast7Days} 张
+              </div>
+            </div>
+            <div className="bg-white p-1.5 rounded border border-slate-100 shadow-2xs">
+              <div className="text-slate-400 text-[10px]">验收通过率</div>
+              <div className="font-bold text-emerald-600 text-sm mt-0.5">
+                {stats.metrics.acceptancePassRate}%
+              </div>
+            </div>
+            <div className="bg-white p-1.5 rounded border border-slate-100 shadow-2xs">
+              <div className="text-slate-400 text-[10px]">前置受阻卡片</div>
+              <div className={`font-bold text-sm mt-0.5 ${stats.metrics.blockedCardsCount > 0 ? 'text-amber-600' : 'text-slate-600'}`}>
+                {stats.metrics.blockedCardsCount} 张
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {sprints.map(s => {
         const stat = sprintStatsMap.get(s.id);
         const progress = stat ? Math.round(stat.progress * 100) : 0;

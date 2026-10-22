@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown, Archive, Download } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
 
 export interface Filter {
@@ -30,6 +30,7 @@ interface Props {
   larkListenerStatus?: { running: boolean; ready: boolean; eventCount: number; error: string | null; hint: string | null } | null;
   isImmersive?: boolean;
   onToggleImmersive?: () => void;
+  onOpenArchiveTrash?: () => void;
 }
 
 const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
@@ -42,7 +43,7 @@ export default function BoardToolbar({
   board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange,
   newCardInputRef, newCardButtonRef, searchInputRef, resultCount,
   onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus,
-  isImmersive, onToggleImmersive
+  isImmersive, onToggleImmersive, onOpenArchiveTrash
 }: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(board.title);
@@ -165,6 +166,30 @@ export default function BoardToolbar({
           {larkListenerStatus?.running && (
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" title="飞书实时事件监听在线" />
           )}
+        </button>
+
+        {/* Archive & Trash */}
+        {onOpenArchiveTrash && (
+          <button
+            onClick={onOpenArchiveTrash}
+            className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors font-medium shadow-xs whitespace-nowrap cursor-pointer"
+            title="查看已归档卡片与回收站"
+          >
+            <Archive className="w-3.5 h-3.5 text-slate-500" />
+            <span className="hidden md:inline">归档/回收站</span>
+          </button>
+        )}
+
+        {/* Export Board */}
+        <button
+          onClick={() => {
+            window.open(`/api/boards/${board.id}/export`, '_blank');
+          }}
+          className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors font-medium shadow-xs whitespace-nowrap cursor-pointer"
+          title="导出看板完整备份 (JSON)"
+        >
+          <Download className="w-3.5 h-3.5 text-slate-500" />
+          <span className="hidden md:inline">导出</span>
         </button>
 
         {/* Filter Toggle */}

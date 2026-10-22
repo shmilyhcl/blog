@@ -5,7 +5,7 @@ import {
   X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square,
   Sparkles, ExternalLink, Send, FileText, Maximize2, Minimize2, Copy, Check,
   GitCompare, GitBranch, RefreshCw, Code2, Calendar, Clock, AlertCircle, GitCommit, ShieldCheck,
-  GitPullRequest, BellRing, Box
+  GitPullRequest, BellRing, Box, GitFork, PauseCircle
 } from 'lucide-react';
 import type { Board, Card, Sprint } from '../../types';
 import { useCardDispatch } from './hooks/useCardDispatch';
@@ -57,6 +57,7 @@ interface Props {
   card: Card;
   board: Board;
   sprints: Sprint[];
+  allCards?: Card[];
   /** Opened via a 日志 affordance — auto-expand the run's logs (live stream
    *  while running, expanded details once finished). */
   autoOpenLogs?: boolean;
@@ -66,18 +67,19 @@ interface Props {
   onUpdateBoard?: (patch: { working_dir?: string | null }) => Promise<void>;
 }
 
-export default function CardDetailModal({ card, board, sprints, autoOpenLogs, onClose, onSave, onDelete, onUpdateBoard }: Props) {
+export default function CardDetailModal({ card, board, sprints, allCards, autoOpenLogs, onClose, onSave, onDelete, onUpdateBoard }: Props) {
   const [title, setTitle] = useState(card.title);
   const [description, setDescription] = useState(card.description || '');
   const [status, setStatus] = useState(card.status);
   const [priority, setPriority] = useState(card.priority);
   const [tagsText, setTagsText] = useState(card.tags.join(', '));
   const [sprintId, setSprintId] = useState(card.sprint_id || '');
+  const [dependsOn, setDependsOn] = useState<string[]>(Array.isArray(card.depends_on) ? card.depends_on : []);
   const [previewMode, setPreviewMode] = useState(false);
   const [newItem, setNewItem] = useState('');
   const [logs, setLogs] = useState<Array<{ sender?: string; message?: string; timestamp?: string }> | null>(null);
   const [logsLoading, setLogsLoading] = useState(false);
-  const { dispatch, agentStatus, agentSummary, fetchLogs } = useCardDispatch(board.id, card);
+  const { dispatch, resume, cancelQueue, agentStatus, agentSummary, fetchLogs } = useCardDispatch(board.id, card);
   const { items, addItem, toggleItem, updateItem, deleteItem } = useCardChecklist(board.id, card.id);
   const [agents, setAgents] = useState<AgentInfo[]>([{ id: 'claude', name: 'Claude Code', available: true, deep: true, description: '' }]);
   const [executor, setExecutor] = useState('claude');
@@ -1209,6 +1211,79 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
             </div>
           </div>
 
+          {/* 前置依赖卡片 */}
+          <section className="bg-slate-50/70 border border-slate-200/80 rounded-lg p-2.5">
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="text-xs font-semibold text-slate-700 flex items-center gap-1">
+                <GitFork className="w-3.5 h-3.5 text-amber-600" />
+                <span>前置依赖卡片 ({dependsOn.length})</span>
+              </label>
+              {allCards && allCards.filter(c => c.id !== card.id && !dependsOn.includes(c.id)).length > 0 && (
+                <select
+                  value=""
+                  onChange={async (e) => {
+                    const addId = e.target.value;
+                    if (!addId) return;
+                    const next = [...dependsOn, addId];
+                    setDependsOn(next);
+                    await onSave({ depends_on: next });
+                  }}
+                  className="text-xs border border-slate-300 rounded px-1.5 py-0.5 bg-white text-slate-700 cursor-pointer"
+                >
+                  <option value="">＋ 添加前置依赖…</option>
+                  {allCards
+                    .filter(c => c.id !== card.id && !dependsOn.includes(c.id))
+                    .map(c => (
+                      <option key={c.id} value={c.id}>
+                        {c.title} ({c.status})
+                      </option>
+                    ))}
+                </select>
+              )}
+            </div>
+
+            {dependsOn.length === 0 ? (
+              <p className="text-[11px] text-slate-400 italic">暂无前置依赖，可直接派发执行</p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5 mt-1">
+                {dependsOn.map(depId => {
+                  const depCard = allCards?.find(c => c.id === depId);
+                  const isDone = depCard?.status === 'done';
+                  return (
+                    <span
+                      key={depId}
+                      className={`inline-flex items-center gap-1.5 text-xs px-2 py-1 rounded-md border font-medium ${
+                        isDone
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                      }`}
+                    >
+                      <span>{isDone ? '✓' : '⚠️'}</span>
+                      <span className="max-w-[200px] truncate" title={depCard?.title || depId}>
+                        {depCard?.title || depId}
+                      </span>
+                      <span className={`text-[10px] px-1 py-0.2 rounded font-mono ${isDone ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                        {depCard?.status || 'unknown'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const next = dependsOn.filter(id => id !== depId);
+                          setDependsOn(next);
+                          await onSave({ depends_on: next });
+                        }}
+                        className="text-slate-400 hover:text-rose-600 cursor-pointer ml-0.5"
+                        title="移除该依赖"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
           {/* 描述 + Markdown 预览 */}
           <section>
             <div className="flex items-center justify-between mb-1">
@@ -1520,6 +1595,28 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
                 <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">再次执行</button>
               </div>
             )}
+            {agentStatus === 'interrupted' && (
+              <div className="text-xs space-y-2">
+                <div className="text-orange-700 font-medium flex items-center gap-1">
+                  <PauseCircle className="w-3.5 h-3.5 text-orange-600" /> 已中断
+                </div>
+                {agentSummary && (
+                  <div className="text-slate-600 bg-orange-50 border border-orange-200 p-2 rounded whitespace-pre-wrap">
+                    {agentSummary}
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => resume(executor, workingDirDraft || null)}
+                    className="px-2.5 py-1 bg-orange-600 hover:bg-orange-700 text-white rounded text-xs font-medium cursor-pointer shadow-xs inline-flex items-center gap-1"
+                  >
+                    <span>从断点继续执行 (Resume)</span>
+                  </button>
+                  <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">从头重新执行</button>
+                </div>
+              </div>
+            )}
             {agentStatus === 'failed' && (
               <div className="text-xs space-y-2">
                 <div className="text-rose-700 font-medium flex items-center gap-1">
@@ -1538,7 +1635,11 @@ export default function CardDetailModal({ card, board, sprints, autoOpenLogs, on
                     <LogList logs={logs} tone="error" />
                   )}
                 </details>
-                <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">重试</button>
+                <div className="flex items-center gap-2">
+                  <button onClick={() => resume(executor, workingDirDraft || null)} className="text-orange-600 hover:underline font-medium">从断点恢复 (Resume)</button>
+                  <span className="text-slate-300">|</span>
+                  <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">重试</button>
+                </div>
               </div>
             )}
           </section>

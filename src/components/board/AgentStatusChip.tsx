@@ -1,9 +1,9 @@
-import { Loader2, CheckCircle2, XCircle, Clock } from 'lucide-react';
+import { Loader2, CheckCircle2, XCircle, Clock, PauseCircle } from 'lucide-react';
 
 export default function AgentStatusChip({
   status, runId, onOpenLogs,
 }: {
-  status: 'idle' | 'running' | 'completed' | 'failed' | 'queued';
+  status: 'idle' | 'running' | 'completed' | 'failed' | 'queued' | 'interrupted';
   runId?: string | null;
   /** Open this card's run logs (detail modal, auto-expanded). Renders the 日志
    *  affordance; without it no link is shown — the old #/console link pointed
@@ -12,10 +12,11 @@ export default function AgentStatusChip({
 }) {
   if (status === 'idle') return null;
   const map = {
-    queued:    { Icon: Clock,        className: 'bg-amber-100 text-amber-700',    label: '排队中', spin: false },
-    running:   { Icon: Loader2,      className: 'bg-blue-100 text-blue-700',      label: '执行中', spin: true },
-    completed: { Icon: CheckCircle2, className: 'bg-emerald-100 text-emerald-700', label: '已完成', spin: false },
-    failed:    { Icon: XCircle,      className: 'bg-rose-100 text-rose-700',       label: '失败',   spin: false },
+    queued:      { Icon: Clock,        className: 'bg-amber-100 text-amber-700',    label: '排队中', spin: false },
+    running:     { Icon: Loader2,      className: 'bg-blue-100 text-blue-700',      label: '执行中', spin: true },
+    completed:   { Icon: CheckCircle2, className: 'bg-emerald-100 text-emerald-700', label: '已完成', spin: false },
+    failed:      { Icon: XCircle,      className: 'bg-rose-100 text-rose-700',       label: '失败',   spin: false },
+    interrupted: { Icon: PauseCircle,  className: 'bg-orange-100 text-orange-700',  label: '已中断', spin: false },
   } as const;
   const s = map[status];
   const { Icon, className, label, spin } = s;

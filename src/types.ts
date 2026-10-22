@@ -306,4 +306,11 @@ export interface CardComment {
 export interface BoardStats {
   byStatus: Record<CardStatus, number>;
   sprints: Array<Sprint & { total: number; done: number; progress: number; remaining_days: number | null }>;
+  metrics?: {
+    avgCycleTimeHours: number;
+    throughputPast7Days: number;
+    blockedCardsCount: number;
+    acceptancePassRate: number;
+    totalCompleted: number;
+  };
 }

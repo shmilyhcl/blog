@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import type { Card } from '../../../types';
 
 export function useCardDispatch(boardId: string | null, card: Card | null) {
-  const [agentStatus, setAgentStatus] = useState<'idle' | 'running' | 'completed' | 'failed' | 'queued'>('idle');
+  const [agentStatus, setAgentStatus] = useState<'idle' | 'running' | 'completed' | 'failed' | 'interrupted' | 'queued'>('idle');
   const [agentSummary, setAgentSummary] = useState<string | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -78,6 +78,30 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     setRunId(data.runId);
   }, [boardId, card]);
 
+  const resume = useCallback(async (executor?: string, workingDir?: string | null) => {
+    if (!card || !boardId) return;
+    setAgentStatus('running');
+    setAgentSummary(null);
+    const r = await fetch(`/api/boards/${boardId}/cards/${card.id}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ executor: executor || 'claude', workingDir: workingDir || undefined }),
+    });
+    if (!r.ok) {
+      setAgentStatus(card.agent_status || 'failed');
+      const errData = await r.json().catch(() => null);
+      setAgentSummary(errData?.error || 'Resume failed');
+      return;
+    }
+    const data = await r.json();
+    if (data.queued) {
+      setAgentStatus('queued');
+      setAgentSummary(`排队中（第 ${data.position ?? 1} 位）`);
+      return;
+    }
+    setRunId(data.runId);
+  }, [boardId, card]);
+
   const cancelQueue = useCallback(async () => {
     if (!card || !boardId) return;
     try {
@@ -103,5 +127,5 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     }
   }, [runId]);
 
-  return { dispatch, cancelQueue, agentStatus, agentSummary, runId, fetchLogs };
+  return { dispatch, resume, cancelQueue, agentStatus, agentSummary, runId, fetchLogs };
 }

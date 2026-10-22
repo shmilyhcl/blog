@@ -18,6 +18,7 @@ import DevServerModal, { type DevServerStatus } from './DevServerModal';
 import WebviewPreviewModal from './WebviewPreviewModal';
 import ReleaseApprovalModal from './ReleaseApprovalModal';
 import TrendingHubModal from './TrendingHubModal';
+import ArchiveTrashModal from './ArchiveTrashModal';
 import BoardActivityBar from './BoardActivityBar';
 import ErrorBoundary from '../ErrorBoundary';
 import { showToast } from '../feedback';
@@ -52,6 +53,7 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
   const [showWebviewModal, setShowWebviewModal] = useState(false);
   const [showReleaseModal, setShowReleaseModal] = useState(false);
   const [showTrendingModal, setShowTrendingModal] = useState(false);
+  const [showArchiveTrash, setShowArchiveTrash] = useState(false);
   const [devServerStatus, setDevServerStatus] = useState<DevServerStatus | null>(null);
   const newCardInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -478,6 +480,7 @@ function generateRandomCardTitle(count: number): string {
         larkListenerStatus={larkListenerStatus}
         isImmersive={isImmersive}
         onToggleImmersive={onToggleImmersive}
+        onOpenArchiveTrash={() => setShowArchiveTrash(true)}
       />
       <div className="flex-1 flex min-h-0">
         <BoardActivityBar
@@ -558,6 +561,7 @@ function generateRandomCardTitle(count: number): string {
           autoOpenLogs={editingOpenLogs}
           board={activeBoard}
           sprints={sprints}
+          allCards={cards}
           onClose={() => { setEditingCard(null); setEditingOpenLogs(false); }}
           onSave={async (patch) => {
             // Autosave target — the modal stays open; no explicit save button.
@@ -572,6 +576,13 @@ function generateRandomCardTitle(count: number): string {
         />
       )}
       {showHelp && <ShortcutsHelp onClose={() => setShowHelp(false)} />}
+      {showArchiveTrash && activeBoard && (
+        <ArchiveTrashModal
+          boardId={activeBoard.id}
+          onClose={() => setShowArchiveTrash(false)}
+          onCardRestored={() => refresh()}
+        />
+      )}
       {showSources && activeBoard && (
         <SourcesModal boardId={activeBoard.id} onClose={() => setShowSources(false)} onImported={() => refresh()} />
       )}

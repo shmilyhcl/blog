@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Pencil, Trash2, GripHorizontal, Rocket, Loader2, ExternalLink, Code2, Calendar, Clock, AlertCircle } from 'lucide-react';
+import { Pencil, Trash2, GripHorizontal, Rocket, Loader2, ExternalLink, Code2, Calendar, Clock, AlertCircle, GitFork } from 'lucide-react';
 import type { Card, CardStatus, Sprint } from '../../types';
 import AgentStatusChip from './AgentStatusChip';
 import { confirmDialog, showToast } from '../feedback';
@@ -353,6 +353,15 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
               {card.acceptance_results && card.acceptance_results.length > 0
                 ? `✓ ${card.acceptance_results.filter(r => r.passed).length}/${card.acceptance.length}`
                 : `✓ ${card.acceptance.length}`}
+            </span>
+          )}
+          {(card.depends_on?.length ?? 0) > 0 && (
+            <span
+              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-medium bg-amber-50 text-amber-800 border border-amber-200"
+              title={`包含 ${card.depends_on!.length} 个前置依赖卡片`}
+            >
+              <GitFork className="w-2.5 h-2.5" />
+              <span>前置: {card.depends_on!.length}</span>
             </span>
           )}
           {card.tags.slice(0, 3).map(t => (
