@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
-import { Plus, SearchX } from 'lucide-react';
+import { Plus, SearchX, Archive, Trash2, CheckSquare, Square, X, Layers, ArrowRight } from 'lucide-react';
 import BoardCard, { STATUS_ORDER } from './BoardCard';
 import type { Card, CardStatus, Sprint } from '../../types';
+import { showToast, confirmDialog } from '../feedback';
+import { orderSprintsForSelect, sprintOptionLabel } from './sprintHelpers';
 
 interface Props {
   cards: Card[];
@@ -16,6 +18,7 @@ interface Props {
   isFiltered?: boolean;
   onClearFilter?: () => void;
   onAddClick?: () => void;
+  onRefresh?: () => void;
 }
 
 const COLUMN_CONFIG: Record<CardStatus, { label: string; bg: string; border: string; headerBg: string; text: string; dot: string }> = {
@@ -74,8 +77,48 @@ export default function BoardColumnView({
   isFiltered,
   onClearFilter,
   onAddClick,
+  onRefresh,
 }: Props) {
   const [dragOverCol, setDragOverCol] = useState<CardStatus | null>(null);
+  const [selectedCardIds, setSelectedCardIds] = useState<Set<string>>(new Set());
+
+  const handleBulkAction = async (action: 'move_status' | 'move_sprint' | 'archive' | 'trash' | 'delete', extra?: any) => {
+    if (selectedCardIds.size === 0) return;
+    const boardId = cards[0]?.board_id;
+    if (!boardId) return;
+
+    if (action === 'delete') {
+      const ok = await confirmDialog({
+        title: '批量永久删除卡片？',
+        message: `确定要彻底删除已选中的 ${selectedCardIds.size} 张卡片吗？此操作无法撤销。`,
+        danger: true,
+        confirmText: '永久删除',
+      });
+      if (!ok) return;
+    }
+
+    try {
+      const res = await fetch(`/api/boards/${boardId}/cards/bulk-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cardIds: Array.from(selectedCardIds),
+          action,
+          ...extra,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(err?.error || '批量操作失败');
+      }
+      const d = await res.json();
+      showToast(`批量操作成功 (已更新 ${d.affected} 张卡片)`, 'success');
+      setSelectedCardIds(new Set());
+      onRefresh?.();
+    } catch (err: any) {
+      showToast(`批量操作失败: ${err.message}`, 'error');
+    }
+  };
 
   if (cards.length === 0) {
     if (isFiltered) {
@@ -179,25 +222,50 @@ export default function BoardColumnView({
 
               {/* Cards List / Drop Zone */}
               <div className="flex-1 overflow-y-auto p-2 space-y-2.5">
-                {colCards.map(card => (
-                  <div
-                    key={card.id}
-                    draggable
-                    onDragStart={(e) => handleDragStart(e, card.id)}
-                    className="min-h-[155px] cursor-grab active:cursor-grabbing"
-                  >
-                    <BoardCard
-                      card={card}
-                      onEdit={onEditCard}
-                      onDelete={onDeleteCard}
-                      onStatusChange={onStatusChange}
-                      onInlineSave={onInlineSave}
-                      onDispatch={onDispatch}
-                      sprints={sprints}
-                      onSprintChange={onSprintChange}
-                    />
-                  </div>
-                ))}
+                {colCards.map(card => {
+                  const isSelected = selectedCardIds.has(card.id);
+                  return (
+                    <div
+                      key={card.id}
+                      draggable
+                      onDragStart={(e) => handleDragStart(e, card.id)}
+                      className={`relative min-h-[155px] cursor-grab active:cursor-grabbing group/card-wrapper rounded-lg transition-all ${
+                        isSelected ? 'ring-2 ring-indigo-500 shadow-md' : ''
+                      }`}
+                    >
+                      {/* Multi-select checkbox */}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const next = new Set(selectedCardIds);
+                          if (next.has(card.id)) next.delete(card.id);
+                          else next.add(card.id);
+                          setSelectedCardIds(next);
+                        }}
+                        className={`absolute top-2 left-2 z-20 p-0.5 rounded bg-white/90 shadow-2xs border border-slate-300 text-slate-500 hover:text-indigo-600 transition-opacity cursor-pointer ${
+                          selectedCardIds.size > 0 || isSelected
+                            ? 'opacity-100 text-indigo-600'
+                            : 'opacity-0 group-hover/card-wrapper:opacity-80'
+                        }`}
+                        title={isSelected ? '取消勾选' : '勾选此卡片参与批量操作'}
+                      >
+                        {isSelected ? <CheckSquare className="w-3.5 h-3.5 text-indigo-600" /> : <Square className="w-3.5 h-3.5" />}
+                      </button>
+
+                      <BoardCard
+                        card={card}
+                        onEdit={onEditCard}
+                        onDelete={onDeleteCard}
+                        onStatusChange={onStatusChange}
+                        onInlineSave={onInlineSave}
+                        onDispatch={onDispatch}
+                        sprints={sprints}
+                        onSprintChange={onSprintChange}
+                      />
+                    </div>
+                  );
+                })}
                 {colCards.length === 0 && (
                   <div className="h-28 flex items-center justify-center border-2 border-dashed border-slate-200/80 rounded-lg text-slate-400 text-xs italic">
                     拖拽卡片至此
@@ -208,6 +276,86 @@ export default function BoardColumnView({
           );
         })}
       </div>
+
+      {/* Floating Bulk Action Bar */}
+      {selectedCardIds.size > 0 && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 text-white px-4 py-2.5 rounded-xl shadow-2xl border border-slate-700 flex items-center gap-3 backdrop-blur-md text-xs select-none animate-in fade-in slide-in-from-bottom-3 duration-200">
+          <div className="flex items-center gap-1.5 font-semibold text-indigo-300 pr-2 border-r border-slate-700">
+            <CheckSquare className="w-4 h-4" />
+            <span>已选 {selectedCardIds.size} 项</span>
+          </div>
+
+          {/* Move status */}
+          <div className="flex items-center gap-1">
+            <span className="text-slate-400 text-[11px]">移至:</span>
+            <select
+              value=""
+              onChange={(e) => {
+                if (e.target.value) handleBulkAction('move_status', { status: e.target.value });
+              }}
+              className="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none cursor-pointer"
+            >
+              <option value="">状态…</option>
+              {STATUS_ORDER.map(s => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* Move sprint */}
+          {sprints && sprints.length > 0 && (
+            <div className="flex items-center gap-1">
+              <span className="text-slate-400 text-[11px]">迭代:</span>
+              <select
+                value=""
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val) handleBulkAction('move_sprint', { sprintId: val === 'backlog' ? null : val });
+                }}
+                className="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none cursor-pointer"
+              >
+                <option value="">分配迭代…</option>
+                <option value="backlog">移出迭代 (Backlog)</option>
+                {orderSprintsForSelect(sprints).map(s => (
+                  <option key={s.id} value={s.id}>{sprintOptionLabel(s)}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Archive */}
+          <button
+            type="button"
+            onClick={() => handleBulkAction('archive')}
+            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-slate-200 font-medium flex items-center gap-1 transition-colors cursor-pointer"
+            title="批量移入归档区"
+          >
+            <Archive className="w-3.5 h-3.5 text-slate-400" />
+            <span>归档</span>
+          </button>
+
+          {/* Trash */}
+          <button
+            type="button"
+            onClick={() => handleBulkAction('trash')}
+            className="px-2.5 py-1 bg-slate-800 hover:bg-rose-900/60 border border-slate-700 hover:border-rose-700 rounded text-rose-300 font-medium flex items-center gap-1 transition-colors cursor-pointer"
+            title="批量移入回收站"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+            <span>移入回收站</span>
+          </button>
+
+          {/* Cancel */}
+          <button
+            type="button"
+            onClick={() => setSelectedCardIds(new Set())}
+            className="p-1 text-slate-400 hover:text-white rounded hover:bg-slate-800 transition-colors ml-1 cursor-pointer"
+            title="取消选择"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

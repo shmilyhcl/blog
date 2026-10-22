@@ -481,6 +481,10 @@ function generateRandomCardTitle(count: number): string {
         isImmersive={isImmersive}
         onToggleImmersive={onToggleImmersive}
         onOpenArchiveTrash={() => setShowArchiveTrash(true)}
+        onImportBoard={(importedBoardId) => {
+          setActiveBoardId(importedBoardId);
+          refresh();
+        }}
       />
       <div className="flex-1 flex min-h-0">
         <BoardActivityBar
@@ -519,6 +523,7 @@ function generateRandomCardTitle(count: number): string {
                 isFiltered={isFiltered}
                 onClearFilter={clearAllFilters}
                 onAddClick={focusNewCard}
+                onRefresh={() => refresh()}
               />
             ) : (
               <div className="flex-1 overflow-auto p-3 min-h-0">

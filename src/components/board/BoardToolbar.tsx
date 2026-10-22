@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown, Archive, Download } from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown, Archive, Download, Upload } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
+import { showToast } from '../feedback';
 
 export interface Filter {
   query: string;
@@ -31,6 +32,7 @@ interface Props {
   isImmersive?: boolean;
   onToggleImmersive?: () => void;
   onOpenArchiveTrash?: () => void;
+  onImportBoard?: (newBoardId: string) => void;
 }
 
 const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
@@ -43,11 +45,37 @@ export default function BoardToolbar({
   board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange,
   newCardInputRef, newCardButtonRef, searchInputRef, resultCount,
   onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus,
-  isImmersive, onToggleImmersive, onOpenArchiveTrash
+  isImmersive, onToggleImmersive, onOpenArchiveTrash, onImportBoard
 }: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(board.title);
   const [showFilters, setShowFilters] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await fetch('/api/boards/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: parsed }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(err?.error || '导入失败');
+      }
+      const d = await res.json();
+      showToast(`看板已成功恢复导入 (${d.cardsCount ?? 0} 张卡片)`, 'success');
+      onImportBoard?.(d.boardId);
+    } catch (err: any) {
+      showToast(`导入失败: ${err.message}`, 'error');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
   const localFilter = filter ?? EMPTY_FILTER;
   const setFilter = onFilterChange ?? (() => {});
   const hasFilter = Boolean(localFilter.query || localFilter.status || localFilter.priority || localFilter.tags || localFilter.source);
@@ -190,6 +218,23 @@ export default function BoardToolbar({
         >
           <Download className="w-3.5 h-3.5 text-slate-500" />
           <span className="hidden md:inline">导出</span>
+        </button>
+
+        {/* Import Board */}
+        <input
+          type="file"
+          ref={fileInputRef}
+          accept=".json"
+          onChange={handleImportFile}
+          className="hidden"
+        />
+        <button
+          onClick={() => fileInputRef.current?.click()}
+          className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors font-medium shadow-xs whitespace-nowrap cursor-pointer"
+          title="从备份 JSON 文件恢复/导入看板"
+        >
+          <Upload className="w-3.5 h-3.5 text-slate-500" />
+          <span className="hidden md:inline">导入</span>
         </button>
 
         {/* Filter Toggle */}

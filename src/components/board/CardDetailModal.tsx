@@ -16,6 +16,7 @@ import LarkBroadcastModal from './LarkBroadcastModal';
 import CardCommentsSection from './CardCommentsSection';
 import { confirmDialog, showToast } from '../feedback';
 import { orderSprintsForSelect, sprintOptionLabel } from './sprintHelpers';
+import { ACCEPTANCE_TEMPLATES } from './acceptanceTemplates';
 
 interface AgentInfo {
   id: string; name: string; available: boolean; deep: boolean; description: string;
@@ -532,6 +533,41 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
     } catch (err: any) {
       showToast(`操作失败：${err?.message || err}`, 'error');
     }
+  };
+
+  // ── 验收标准模板库与自定义标准 ───────────────────────────────────────────
+  const [newCriterion, setNewCriterion] = useState('');
+  const [showTemplateSelector, setShowTemplateSelector] = useState(false);
+
+  const handleApplyTemplate = async (templateId: string) => {
+    const tmpl = ACCEPTANCE_TEMPLATES.find(t => t.id === templateId);
+    if (!tmpl) return;
+    const existing = card.acceptance || [];
+    const merged = Array.from(new Set([...existing, ...tmpl.criteria]));
+    await onSave({ acceptance: merged });
+    showToast(`已应用「${tmpl.name}」验收模板（共 ${merged.length} 条标准）`, 'success');
+    setShowTemplateSelector(false);
+  };
+
+  const handleAddCriterion = async () => {
+    const text = newCriterion.trim();
+    if (!text) return;
+    const existing = card.acceptance || [];
+    if (existing.includes(text)) {
+      showToast('该验收标准已存在', 'info');
+      return;
+    }
+    const next = [...existing, text];
+    await onSave({ acceptance: next });
+    setNewCriterion('');
+    showToast('已添加验收标准', 'success');
+  };
+
+  const handleDeleteCriterion = async (criterion: string) => {
+    const existing = card.acceptance || [];
+    const next = existing.filter(c => c !== criterion);
+    const nextResults = (card.acceptance_results || []).filter(r => r.criterion !== criterion);
+    await onSave({ acceptance: next, acceptance_results: nextResults });
   };
 
   // ── 自动保存：字段变更 600ms 防抖后直接 PATCH，无需"保存"按钮 ──────────────
@@ -1446,48 +1482,73 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
               </select>
             </div>
 
-            {/* AI 拆解：待办清单 + 验收标准 */}
-            <div className="mb-3 flex items-center gap-2">
-              <button
-                onClick={handleDecompose}
-                disabled={decomposing}
-                className="text-xs px-2 py-1 rounded border border-teal-300 text-teal-700 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 flex items-center gap-1"
-                title="用模型把卡片拆解为待办清单 + 验收标准（可结合外部知识库）"
-              >
-                {decomposing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
-                AI 拆解
-              </button>
+            {/* AI 拆解与验收标准模板库 */}
+            <div className="mb-3 flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handleDecompose}
+                  disabled={decomposing}
+                  className="text-xs px-2.5 py-1 rounded border border-teal-300 text-teal-700 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 flex items-center gap-1 cursor-pointer font-medium"
+                  title="用模型把卡片拆解为待办清单 + 验收标准（可结合内置知识库）"
+                >
+                  {decomposing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                  AI 拆解
+                </button>
+
+                {/* 验收模板库下拉 */}
+                <select
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value) handleApplyTemplate(e.target.value);
+                  }}
+                  className="text-xs border border-indigo-200 bg-indigo-50/70 text-indigo-700 rounded px-2 py-1 font-medium cursor-pointer"
+                  title="选择标准化验收模板，直接套用到卡片"
+                >
+                  <option value="">＋ 应用验收模板…</option>
+                  {ACCEPTANCE_TEMPLATES.map(t => (
+                    <option key={t.id} value={t.id}>
+                      [{t.category}] {t.name} ({t.criteria.length}条)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {(card.acceptance?.length ?? 0) > 0 && (
-                <span className="text-[11px] text-slate-500">已配置 {card.acceptance.length} 条验收标准</span>
+                <span className="text-[11px] text-slate-500 font-medium">已配置 {card.acceptance.length} 条标准</span>
               )}
             </div>
+
             {decomposePlan && (
               <div className="mb-3 text-[11px] text-slate-600 bg-teal-50 border border-teal-200 rounded p-2 whitespace-pre-wrap">
                 {decomposePlan}
               </div>
             )}
-            {(card.acceptance?.length ?? 0) > 0 && (
-              <div className="mb-3">
-                <div className="flex items-center justify-between mb-1">
-                  <div className="text-[11px] font-semibold text-slate-500">验收标准</div>
-                  {(card.acceptance_results || []).some(r => !r.passed) && (
-                    <button
-                      type="button"
-                      onClick={handleOverrideAllAndMarkDone}
-                      className="text-[10px] text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded px-1.5 py-0.5 flex items-center gap-1 transition-colors font-medium"
-                      title="强制放行所有验收标准，并将卡片置为 Done"
-                    >
-                      <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                      全部人工放行并完成
-                    </button>
-                  )}
-                </div>
-                <ul className="text-[11px] text-slate-600 space-y-1">
+
+            <div className="mb-3">
+              <div className="flex items-center justify-between mb-1.5">
+                <div className="text-[11px] font-semibold text-slate-700">验收标准列表</div>
+                {(card.acceptance_results || []).some(r => !r.passed) && (
+                  <button
+                    type="button"
+                    onClick={handleOverrideAllAndMarkDone}
+                    className="text-[10px] text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded px-1.5 py-0.5 flex items-center gap-1 transition-colors font-medium cursor-pointer"
+                    title="强制放行所有验收标准，并将卡片置为 Done"
+                  >
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    全部人工放行并完成
+                  </button>
+                )}
+              </div>
+
+              {(card.acceptance || []).length === 0 ? (
+                <p className="text-[11px] text-slate-400 italic mb-2">未配置验收标准，可通过上方「AI 拆解」或「应用验收模板」快速生成。</p>
+              ) : (
+                <ul className="text-[11px] text-slate-600 space-y-1 mb-2">
                   {(card.acceptance || []).map((a, i) => {
                     const verdict = card.acceptance_results?.find(r => r.criterion === a)
                       ?? card.acceptance_results?.[i];
                     return (
-                      <li key={i} className="flex items-start gap-1 p-1 rounded hover:bg-slate-50 transition-colors">
+                      <li key={i} className="flex items-start gap-1 p-1 rounded hover:bg-slate-100/60 transition-colors group">
                         {verdict ? (
                           verdict.passed
                             ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 mt-0.5 flex-shrink-0" />
@@ -1506,7 +1567,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                               <button
                                 type="button"
                                 onClick={() => handleOverrideCriterion(a, false)}
-                                className="text-slate-400 hover:text-slate-600 underline ml-0.5"
+                                className="text-slate-400 hover:text-slate-600 underline ml-0.5 cursor-pointer"
                                 title="撤销放行"
                               >
                                 撤销
@@ -1514,22 +1575,52 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                             </span>
                           )}
                         </div>
-                        {verdict && !verdict.passed && (
+                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          {verdict && !verdict.passed && (
+                            <button
+                              type="button"
+                              onClick={() => handleOverrideCriterion(a, true)}
+                              className="text-[10px] text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded px-1.5 py-0.5 flex-shrink-0 transition-colors cursor-pointer"
+                              title="标记此项为人工放行"
+                            >
+                              人工放行
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => handleOverrideCriterion(a, true)}
-                            className="text-[10px] text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded px-1.5 py-0.5 flex-shrink-0 transition-colors"
-                            title="标记此项为人工放行"
+                            onClick={() => handleDeleteCriterion(a)}
+                            className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                            title="删除该条验收标准"
                           >
-                            人工放行
+                            <Trash2 className="w-3 h-3" />
                           </button>
-                        )}
+                        </div>
                       </li>
                     );
                   })}
                 </ul>
+              )}
+
+              {/* 手动新增单条验收标准 */}
+              <div className="flex items-center gap-1.5 mt-1.5">
+                <input
+                  value={newCriterion}
+                  onChange={e => setNewCriterion(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') { e.preventDefault(); handleAddCriterion(); }
+                  }}
+                  placeholder="自定义添加验收标准（Enter 确认）…"
+                  className="flex-1 text-xs px-2 py-1 border border-slate-200 rounded outline-none focus:border-indigo-400 bg-white"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddCriterion}
+                  className="px-2 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-medium cursor-pointer"
+                >
+                  添加
+                </button>
               </div>
-            )}
+            </div>
 
             {card.source && card.source !== 'local' && (
               <div className="mb-3 text-[11px] text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-2 py-1">

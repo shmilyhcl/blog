@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { X, RefreshCw, Trash2, Plus, Link2, HardDrive, Zap, Loader2, QrCode, ExternalLink, CheckCircle2 } from 'lucide-react';
+import { X, RefreshCw, Trash2, Plus, Link2, HardDrive, Zap, Loader2, QrCode, ExternalLink, CheckCircle2, Copy, Check } from 'lucide-react';
 import { showToast } from '../feedback';
 
 interface SourceRow {
@@ -48,6 +48,9 @@ interface Props {
  * generic manual connector form.
  */
 export default function SourcesModal({ boardId, onClose, onImported }: Props) {
+  const [activeTab, setActiveTab] = useState<'sources' | 'webhook'>('sources');
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedCurl, setCopiedCurl] = useState(false);
   const [sources, setSources] = useState<SourceRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncingId, setSyncingId] = useState<string | null>(null);
@@ -314,6 +317,115 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
           <button onClick={onClose} className="p-1 text-slate-400 hover:text-slate-700"><X className="w-4 h-4" /></button>
         </div>
 
+        {/* Tab switch */}
+        <div className="flex border-b border-slate-200 px-4 bg-slate-50/60 text-xs">
+          <button
+            onClick={() => setActiveTab('sources')}
+            className={`py-2 px-3 border-b-2 font-medium cursor-pointer transition-colors ${
+              activeTab === 'sources'
+                ? 'border-indigo-600 text-indigo-700 font-semibold'
+                : 'border-transparent text-slate-500 hover:text-slate-700'
+            }`}
+          >
+            数据源配置与飞书
+          </button>
+          <button
+            onClick={() => setActiveTab('webhook')}
+            className={`py-2 px-3 border-b-2 font-medium cursor-pointer transition-colors flex items-center gap-1 ${
+              activeTab === 'webhook'
+                ? 'border-indigo-600 text-indigo-700 font-semibold'
+                : 'border-transparent text-slate-500 hover:text-slate-700'
+            }`}
+          >
+            <span>入站 Webhook 直连</span>
+            <span className="text-[10px] bg-indigo-100 text-indigo-700 px-1.5 py-0.2 rounded-full font-semibold">New</span>
+          </button>
+        </div>
+
+        {activeTab === 'webhook' ? (
+          <div className="flex-1 overflow-auto p-4 space-y-4 text-xs">
+            {/* Header info */}
+            <div className="border border-indigo-200 bg-indigo-50/50 rounded-lg p-3 space-y-2">
+              <div className="font-semibold text-slate-800 text-sm flex items-center justify-between">
+                <span>看板专属入站 Webhook 地址</span>
+                <span className="text-[10px] text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded font-mono">POST</span>
+              </div>
+              <div className="flex items-center gap-2 bg-white border border-indigo-200 rounded p-1.5 font-mono text-[11px] text-slate-700 select-all">
+                <span className="flex-1 truncate">{typeof window !== 'undefined' ? `${window.location.origin}/api/boards/${boardId}/inbound-webhook` : `/api/boards/${boardId}/inbound-webhook`}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = `${window.location.origin}/api/boards/${boardId}/inbound-webhook`;
+                    navigator.clipboard.writeText(url);
+                    setCopiedUrl(true);
+                    setTimeout(() => setCopiedUrl(false), 2000);
+                    showToast('已复制 Webhook URL', 'success');
+                  }}
+                  className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded font-sans text-xs flex items-center gap-1 cursor-pointer flex-shrink-0"
+                >
+                  {copiedUrl ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedUrl ? '已复制' : '复制'}</span>
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                外部系统直接向此端点发送 HTTP POST 请求，即可自动在当前看板新建卡片，无需安装任何客户端。
+              </p>
+            </div>
+
+            {/* GitHub Issues integration */}
+            <div className="border border-slate-200 rounded-lg p-3 space-y-1.5 bg-slate-50/50">
+              <div className="font-semibold text-slate-800 flex items-center gap-1.5">
+                <span>GitHub Issues 自动化集成</span>
+                <span className="text-[10px] bg-slate-200 text-slate-700 px-1.5 py-0.2 rounded font-mono">原生兼容</span>
+              </div>
+              <ol className="list-decimal list-inside text-slate-600 space-y-1 leading-relaxed pl-1 text-[11px]">
+                <li>打开你的 GitHub 仓库 → <strong>Settings</strong> → <strong>Webhooks</strong> → <strong>Add webhook</strong></li>
+                <li><strong>Payload URL</strong> 粘贴上方的看板 Webhook 地址</li>
+                <li><strong>Content type</strong> 选择 <code className="bg-white border px-1 rounded">application/json</code></li>
+                <li><strong>Which events?</strong> 勾选 <code className="bg-white border px-1 rounded">Let me select individual events</code> 并选中 <strong>Issues</strong></li>
+              </ol>
+              <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-2 mt-1">
+                ✓ 每次在 GitHub 开启新 Issue 时，将自动在当前看板创建同名卡片，同步 Issue 描述，并打上 <code>github</code> 标签与编号回链。
+              </div>
+            </div>
+
+            {/* CI / Monitoring alert integration */}
+            <div className="border border-slate-200 rounded-lg p-3 space-y-1.5 bg-slate-50/50">
+              <div className="font-semibold text-slate-800">CI / CD 与监控告警直通</div>
+              <p className="text-slate-600 text-[11px]">支持监控系统或构建脚本自动在看板提单：</p>
+              <pre className="text-[11px] font-mono bg-slate-900 text-slate-100 rounded p-2.5 overflow-x-auto leading-relaxed">{`{
+  "alert": "生产构建失败: Run #142",
+  "message": "前端 TypeScript 编译未通过，需定位修复",
+  "url": "https://ci.example.com/job/142"
+}`}</pre>
+            </div>
+
+            {/* Generic cURL example */}
+            <div className="border border-slate-200 rounded-lg p-3 space-y-2 bg-slate-50/50">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-800">通用 cURL 测试请求</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+                    const curlCmd = `curl -X POST "${origin}/api/boards/${boardId}/inbound-webhook" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title": "从外部系统创建的新任务", "description": "详细任务描述", "tags": ["外部", "自动"]}'`;
+                    navigator.clipboard.writeText(curlCmd);
+                    setCopiedCurl(true);
+                    setTimeout(() => setCopiedCurl(false), 2000);
+                    showToast('已复制 cURL 调试命令', 'success');
+                  }}
+                  className="text-indigo-600 hover:text-indigo-800 font-medium flex items-center gap-1 cursor-pointer text-xs"
+                >
+                  {copiedCurl ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedCurl ? '已复制命令' : '复制 cURL'}</span>
+                </button>
+              </div>
+              <pre className="text-[11px] font-mono bg-slate-900 text-slate-100 rounded p-2.5 overflow-x-auto leading-relaxed">{`curl -X POST "${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}/api/boards/${boardId}/inbound-webhook" \\
+  -H "Content-Type: application/json" \\
+  -d '{"title": "从外部系统创建的新任务", "description": "详细任务描述", "tags": ["外部", "自动"]}'`}</pre>
+            </div>
+          </div>
+        ) : (
         <div className="flex-1 overflow-auto p-4 space-y-4">
           {/* ── Guided setup presets ──────────────────────────────────────── */}
           {presets.map(p => {
@@ -647,6 +759,7 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
             外部知识库（MetaRag）在「知识库 → 设置」中配置 metarag_base_url / metarag_api_key。
           </p>
         </div>
+        )}
       </div>
     </div>
   );
