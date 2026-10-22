@@ -8,7 +8,13 @@ const llmState = vi.hoisted(() => ({
   respond: '{}',
 }));
 
-const verifyState = vi.hoisted(() => ({ lastCmd: '' as string, lastDir: '' as string }));
+const verifyState = vi.hoisted(() => ({
+  lastCmd: '' as string,
+  lastDir: '' as string,
+  passed: true as boolean,
+  exitCode: 0 as number,
+  output: 'Tests 5 passed' as string,
+}));
 
 vi.mock('../projectTooling', () => ({
   ensureGitRepo: vi.fn(), commitRunChanges: vi.fn(),
@@ -16,7 +22,11 @@ vi.mock('../projectTooling', () => ({
   runVerification: vi.fn(async (dir: string, cmds: string[]) => {
     verifyState.lastDir = dir;
     verifyState.lastCmd = cmds.join(' && ');
-    return { passed: true, exitCode: 0, output: 'Tests 5 passed' };
+    return {
+      passed: verifyState.passed,
+      exitCode: verifyState.exitCode,
+      output: verifyState.output,
+    };
   }),
 }));
 
@@ -63,6 +73,9 @@ beforeEach(() => {
   llmState.lastPrompt = '';
   verifyState.lastCmd = '';
   verifyState.lastDir = '';
+  verifyState.passed = true;
+  verifyState.exitCode = 0;
+  verifyState.output = 'Tests 5 passed';
 });
 
 function seedDispatchedCard(acceptance: string[]): { cardId: string; runId: string } {
@@ -158,6 +171,27 @@ describe('objective verification in acceptance', () => {
     await pipeline.judgeAcceptance(cardId, runId);
     expect(verifyState.lastCmd).toBe(''); // not executed
     expect(llmState.lastPrompt).toContain('没有工作目录');
+  });
+
+  it('mechanically fails acceptance when objective verify command fails even if LLM said passed', async () => {
+    const { cardId, runId } = seedDispatchedCard(['测试通过']);
+    sqlite.updateRun({ id: runId, workingDir: '/tmp/proj-x' });
+    sqlite.updateCard(cardId, { verify_command: 'npm test' });
+    verifyState.passed = false;
+    verifyState.exitCode = 1;
+    verifyState.output = 'FAIL src/auth.test.ts (2 tests failed)';
+    llmState.respond = JSON.stringify({
+      results: [{ criterion: '测试通过', passed: true, reason: 'LLM认为应该算过' }],
+      summary: '全部通过',
+    });
+
+    const verdict = await pipeline.judgeAcceptance(cardId, runId);
+    expect(verdict.passed).toBe(false);
+    expect(verdict.failedCriteria[0]).toContain('npm test');
+    expect(verdict.failedCriteria[0]).toContain('退出码 1');
+    // Reset verifyState for other tests
+    verifyState.passed = true;
+    verifyState.exitCode = 0;
   });
 });
 

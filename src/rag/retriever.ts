@@ -285,7 +285,17 @@ export function initFtsIndex(): void {
         content,
         content='doc_chunks',
         content_rowid='rowid'
-      )
+      );
+      CREATE TRIGGER IF NOT EXISTS doc_chunks_ai AFTER INSERT ON doc_chunks BEGIN
+        INSERT INTO doc_chunks_fts(rowid, content) VALUES (new.rowid, new.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS doc_chunks_ad AFTER DELETE ON doc_chunks BEGIN
+        INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS doc_chunks_au AFTER UPDATE ON doc_chunks BEGIN
+        INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+        INSERT INTO doc_chunks_fts(rowid, content) VALUES (new.rowid, new.content);
+      END;
     `);
 
     // Populate FTS index

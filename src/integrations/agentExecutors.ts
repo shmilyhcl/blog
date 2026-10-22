@@ -132,18 +132,22 @@ export function runGenericAgentCli(
     child.stdout.on('data', (c: Buffer) => { stdout += c.toString(); });
     child.stderr.on('data', (c: Buffer) => { stderr += c.toString(); });
 
-    const settle = (exitCode: number | null) => {
+    const settle = (exitCode: number | null, customOutput?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const tail = (stdout + (stderr ? `\n[stderr]\n${stderr}` : '')).trim();
+      const tail = customOutput !== undefined
+        ? customOutput
+        : (stdout + (stderr ? `\n[stderr]\n${stderr}` : '')).trim();
       resolve({ exitCode, output: tail.slice(-16_000), timedOut });
     };
 
     // spawn() can fail asynchronously (ENOENT) — 'error' alone never fires exit.
     child.on('error', (err: Error) => {
-      settle(-1);
-      if (!stdout && !stderr) resolve({ exitCode: -1, output: `无法启动 ${spec.binary}: ${err.message}`, timedOut });
+      const msg = (!stdout && !stderr)
+        ? `无法启动 ${spec.binary}: ${err.message}`
+        : (stdout + (stderr ? `\n[stderr]\n${stderr}` : '')).trim();
+      settle(-1, msg);
     });
     child.on('exit', (code) => settle(code));
 

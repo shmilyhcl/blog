@@ -19,8 +19,11 @@ type TabKey = 'developer' | 'tasker' | 'story' | 'board' | 'knowledge' | 'projec
 const TAB_KEYS: TabKey[] = ['developer', 'tasker', 'story', 'board', 'knowledge', 'projects', 'templates', 'console'];
 
 function tabFromHash(): TabKey | null {
-  const key = window.location.hash.replace(/^#/, '') as TabKey;
-  return TAB_KEYS.includes(key) ? key : null;
+  const hash = window.location.hash.replace(/^#/, '');
+  if (hash.startsWith('board-') || hash === 'board') {
+    return 'board';
+  }
+  return TAB_KEYS.includes(hash as TabKey) ? (hash as TabKey) : null;
 }
 
 function PanelFallback() {
@@ -63,6 +66,19 @@ export default function App() {
       window.history.replaceState(null, '', `#${tab}`);
     }
   };
+
+  // Sync active tab when browser back/forward or hash changes
+  useEffect(() => {
+    const onHashChange = () => {
+      const nextTab = tabFromHash();
+      if (nextTab) {
+        setActiveTab(nextTab);
+        setVisitedTabs(prev => (prev.has(nextTab) ? prev : new Set(prev).add(nextTab)));
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   // Server health state
   const [status, setStatus] = useState({

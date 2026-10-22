@@ -67,10 +67,16 @@ function startDispatchWatcher(runId: string, cardId: string) {
       // Acceptance gate + card settlement + external-source push-back.
       // The watcher stays light: settle runs async and never throws.
       void settleDispatchedCard(cardId, runId);
+    } else if (run.status === 'interrupted') {
+      clearInterval(timer);
+      watchers.delete(runId);
+      finishDispatch(runId, cardId, 'failed', 'Server 重启或执行被中断，卡片已转为失败状态，可重新派发');
+      updateCard(cardId, { status: 'review' });
     } else if (ticks >= WATCHER_MAX_TICKS) {
       clearInterval(timer);
       watchers.delete(runId);
       finishDispatch(runId, cardId, 'failed', `watcher 超时：run 状态停留在 "${run.status}"`);
+      updateCard(cardId, { status: 'review' });
     }
   }, WATCHER_INTERVAL_MS);
   timer.unref?.();
@@ -87,7 +93,22 @@ export function recoverDispatchWatchers() {
     for (const board of listBoards()) {
       for (const card of listCards(board.id)) {
         if (card.agent_status === 'running' && card.agent_run_id) {
-          startDispatchWatcher(card.agent_run_id, card.id);
+          const run = getRun(card.agent_run_id);
+          if (!run || run.status === 'interrupted' || run.status === 'failed') {
+            // Already interrupted by recoverAfterRestart() or run missing — settle immediately without 6h timer!
+            finishDispatch(
+              card.agent_run_id,
+              card.id,
+              'failed',
+              run ? `Server 重启导致执行中断（原状态: ${run.status}）` : '关联的 Agent run 已丢失'
+            );
+            updateCard(card.id, { status: 'review' });
+          } else if (run.status === 'completed') {
+            void settleDispatchedCard(card.id, card.agent_run_id);
+          } else {
+            // Still active / running
+            startDispatchWatcher(card.agent_run_id, card.id);
+          }
         }
       }
     }

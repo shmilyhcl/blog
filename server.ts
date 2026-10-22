@@ -74,6 +74,15 @@ import('./src/rag/vectorStore').then(({ initVectorStore }) => {
   }
 }).catch(() => { /* module unavailable — vectorStore lazy init covers it */ });
 
+// Initialize FTS5 index for full-text / hybrid knowledge retrieval
+import('./src/rag/retriever').then(({ initFtsIndex }) => {
+  try {
+    initFtsIndex();
+  } catch (err: any) {
+    console.warn('[server] initFtsIndex failed:', err.message);
+  }
+}).catch(() => {});
+
 // Recover from any stale runs left by a previous server crash
 recoverAfterRestart();
 

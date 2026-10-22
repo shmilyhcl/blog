@@ -13,7 +13,7 @@
 import { Type } from '@google/genai';
 import {
   getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
-  createChecklistItem, getLogs, getRun, listProjects,
+  createChecklistItem, replaceChecklistAndDecompose, getLogs, createLog, getRun, listProjects,
 } from '../db/sqlite';
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
@@ -105,20 +105,31 @@ ${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${buildMemoryContext()}
     throw new Error('拆解结果为空（模型未返回有效的 todos/acceptance）');
   }
 
-  // Re-decompose replaces the previous checklist wholesale.
-  for (const item of listChecklistItems(cardId)) {
-    deleteChecklistItem(item.id);
-  }
-  for (let i = 0; i < todos.length; i++) {
-    createChecklistItem({ card_id: cardId, title: todos[i], done: 0, sort_index: i });
-  }
-
-  updateCard(cardId, {
+  // Atomically replace previous checklist items and update card metadata in a single transaction
+  replaceChecklistAndDecompose({
+    cardId,
+    todos,
     acceptance,
-    verify_command: verifyCommand || null,
-    status: card.status === 'backlog' ? 'todo' : card.status,
-    description: plan && !card.description ? `**实现思路**：${plan}\n\n${card.description || ''}` : card.description,
+    verifyCommand: verifyCommand || null,
+    newStatus: card.status === 'backlog' ? 'todo' : undefined,
+    description: plan && !card.description ? `**实现思路**：${plan}\n\n${card.description || ''}` : undefined,
   });
+
+  const runId = (card as any)?.agent_run_id;
+  if (runId) {
+    try {
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'agent_thought',
+        message: `📋 卡片需求已拆解完成：\n- 检查项 (${todos.length} 条):\n${todos.map((t, i) => `  ${i + 1}. ${t}`).join('\n')}\n- 验收标准 (${acceptance.length} 条):\n${acceptance.map((a, i) => `  ${i + 1}. ${a}`).join('\n')}${verifyCommand ? `\n- 客观验证命令: \`${verifyCommand}\`` : ''}`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString(),
+      });
+    } catch { /* best effort */ }
+  }
 
   return { todos, acceptance, plan, verifyCommand };
 }
@@ -147,15 +158,55 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
   const acceptance: string[] = Array.isArray(card?.acceptance) ? card.acceptance : [];
 
   if (!card || !run || acceptance.length === 0) {
+    // Check if verifyCommand was configured even without explicit acceptance criteria
+    const verifyCommand: string | null = (card as any)?.verify_command || null;
+    if (verifyCommand && run?.workingDir) {
+      const vr = await runVerification(run.workingDir, [verifyCommand]);
+      if (!vr.passed) {
+        const failOutcome: AcceptanceResult = {
+          passed: false,
+          failedCriteria: [`客观验证命令 \`${verifyCommand}\` 退出码 ${vr.exitCode}（执行失败）`],
+          results: [{ criterion: `客观验证: ${verifyCommand}`, passed: false, reason: vr.output.slice(0, 150) }],
+          summary: `构建/测试验证失败 (exit ${vr.exitCode})`,
+        };
+        try {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId,
+            sender: 'verification',
+            message: `❌ 验收未通过 (未达标): ${failOutcome.summary}\n${failOutcome.failedCriteria[0]}`,
+            isSafe: true,
+            requiresApproval: false,
+            isApproved: true,
+            timestamp: new Date().toISOString(),
+          });
+        } catch {}
+        return failOutcome;
+      }
+    }
+
     // No criteria — carry the run's own final output as the summary.
     const logs = run ? getLogs(runId) : [];
     const finalResult = [...logs].reverse().find(l => l.sender === 'result');
-    return {
+    const outcome: AcceptanceResult = {
       passed: true,
       failedCriteria: [],
       results: [],
       summary: (finalResult?.message || '执行完成（未配置验收标准）').slice(0, 200),
     };
+    try {
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'verification',
+        message: `✅ 验收通过: ${outcome.summary}`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString(),
+      });
+    } catch {}
+    return outcome;
   }
 
   const logs = getLogs(runId);
@@ -165,9 +216,15 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
   // Objective evidence first: actually run the card's verify command in the
   // run's working directory when one is configured.
   let objectiveBlock = '';
+  let objectivePassed: boolean | null = null;
+  let objectiveFailureReason = '';
   const verifyCommand: string | null = (card as any).verify_command || null;
   if (verifyCommand && run.workingDir) {
     const vr = await runVerification(run.workingDir, [verifyCommand]);
+    objectivePassed = vr.passed;
+    if (!vr.passed) {
+      objectiveFailureReason = `客观验证命令 \`${verifyCommand}\` 退出码 ${vr.exitCode}（失败）: ${vr.output.slice(0, 200).trim() || '无输出'}`;
+    }
     objectiveBlock = [
       `客观验证命令：\`${verifyCommand}\`（在工作目录 ${run.workingDir} 执行）`,
       `退出码：${vr.exitCode}（${vr.passed ? '通过' : '失败'}）`,
@@ -216,14 +273,46 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
   const failedCriteria = results
     .filter(r => !r.passed)
     .map(r => `${r.criterion}${r.reason ? `（${r.reason.slice(0, 80)}）` : ''}`);
-  const summary = typeof parsed.summary === 'string' ? parsed.summary : '';
+  let summary = typeof parsed.summary === 'string' ? parsed.summary : '';
+
+  // Mechanical override: If objective verification command was run and failed,
+  // it is an indisputable ground truth failure regardless of LLM verdict.
+  if (objectivePassed === false) {
+    failedCriteria.unshift(objectiveFailureReason || `客观验证命令 \`${verifyCommand}\` 执行失败`);
+    results.unshift({
+      criterion: `客观验证: ${verifyCommand}`,
+      passed: false,
+      reason: objectiveFailureReason,
+    });
+    summary = summary ? `[客观验证未通过] ${summary}` : `客观验证命令 \`${verifyCommand}\` 执行失败`;
+  }
 
   // Judge failure to produce usable output → fail closed with a clear message
   // so a human reviews the card.
+  let outcome: AcceptanceResult;
   if (results.length === 0) {
-    return { passed: false, failedCriteria: ['验收员未返回有效判定，请人工复核'], results: [], summary };
+    outcome = { passed: false, failedCriteria: ['验收员未返回有效判定，请人工复核'], results: [], summary };
+  } else {
+    outcome = { passed: failedCriteria.length === 0, failedCriteria, results, summary };
   }
-  return { passed: failedCriteria.length === 0, failedCriteria, results, summary };
+
+  // Write acceptance outcome to run logs for full auditability
+  try {
+    createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId,
+      sender: 'verification',
+      message: outcome.passed
+        ? `✅ 验收通过：所有验收标准全部达成。\n总结: ${outcome.summary}`
+        : `❌ 验收未通过：\n${outcome.failedCriteria.map((f, i) => `  ${i + 1}. ${f}`).join('\n')}\n总结: ${outcome.summary}`,
+      isSafe: true,
+      requiresApproval: false,
+      isApproved: true,
+      timestamp: new Date().toISOString(),
+    });
+  } catch {}
+
+  return outcome;
 }
 
 /**
@@ -317,6 +406,20 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
     // next dispatch can inject the unmet criteria.
     updateCard(cardId, { acceptance_results: verdict.results });
     const delivery = await generateDeliveryReport(cardId, runId);
+
+    const targetStatus = verdict.passed ? 'done' : 'review';
+    try {
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId,
+        sender: 'system',
+        message: `🏁 卡片【${card.title}】结算完成：状态流转为 "${targetStatus}" (验收${verdict.passed ? '全部达成' : '存在未达成标准'})。`,
+        isSafe: true,
+        requiresApproval: false,
+        isApproved: true,
+        timestamp: new Date().toISOString(),
+      });
+    } catch {}
 
     if (verdict.passed) {
       updateCardAgent(cardId, {

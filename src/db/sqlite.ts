@@ -304,15 +304,34 @@ export function initDb() {
   `);
 
   // ─── Knowledge Base Initialization ──────────────────────────────────────
-  // Create FTS5 virtual table for hybrid search
+  // Create FTS5 virtual table for hybrid search with automatic sync triggers
   try {
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(
         content,
         content='doc_chunks',
         content_rowid='rowid'
-      )
+      );
+      CREATE TRIGGER IF NOT EXISTS doc_chunks_ai AFTER INSERT ON doc_chunks BEGIN
+        INSERT INTO doc_chunks_fts(rowid, content) VALUES (new.rowid, new.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS doc_chunks_ad AFTER DELETE ON doc_chunks BEGIN
+        INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS doc_chunks_au AFTER UPDATE ON doc_chunks BEGIN
+        INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+        INSERT INTO doc_chunks_fts(rowid, content) VALUES (new.rowid, new.content);
+      END;
     `);
+
+    // Sync any existing unindexed chunks
+    try {
+      db.exec(`
+        INSERT INTO doc_chunks_fts(rowid, content)
+          SELECT rowid, content FROM doc_chunks
+          WHERE rowid NOT IN (SELECT rowid FROM doc_chunks_fts);
+      `);
+    } catch { /* ignore if already synced */ }
   } catch (e) {
     console.warn('[initDb] FTS5 not available:', e);
   }
@@ -428,26 +447,29 @@ export function initDb() {
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='sub_tasks'"
     ).get() as { sql: string } | undefined)?.sql || '';
     if (subTasksSql && !/ON DELETE CASCADE/i.test(subTasksSql)) {
-      db.exec(`
-        CREATE TABLE sub_tasks_new (
-          id TEXT PRIMARY KEY,
-          runId TEXT NOT NULL,
-          title TEXT NOT NULL,
-          description TEXT NOT NULL DEFAULT '',
-          status TEXT NOT NULL DEFAULT 'pending',
-          dependsOn TEXT,
-          files TEXT,
-          output TEXT,
-          orderIndex INTEGER NOT NULL DEFAULT 0,
-          createdAt TEXT NOT NULL,
-          updatedAt TEXT NOT NULL,
-          FOREIGN KEY (runId) REFERENCES runs(id) ON DELETE CASCADE
-        );
-        INSERT INTO sub_tasks_new (id, runId, title, description, status, dependsOn, output, orderIndex, createdAt, updatedAt)
-          SELECT id, runId, title, description, status, dependsOn, output, orderIndex, createdAt, updatedAt FROM sub_tasks;
-        DROP TABLE sub_tasks;
-        ALTER TABLE sub_tasks_new RENAME TO sub_tasks;
-      `);
+      const tx = db.transaction(() => {
+        db.exec(`
+          CREATE TABLE sub_tasks_new (
+            id TEXT PRIMARY KEY,
+            runId TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            dependsOn TEXT,
+            files TEXT,
+            output TEXT,
+            orderIndex INTEGER NOT NULL DEFAULT 0,
+            createdAt TEXT NOT NULL,
+            updatedAt TEXT NOT NULL,
+            FOREIGN KEY (runId) REFERENCES runs(id) ON DELETE CASCADE
+          );
+          INSERT INTO sub_tasks_new (id, runId, title, description, status, dependsOn, files, output, orderIndex, createdAt, updatedAt)
+            SELECT id, runId, title, description, status, dependsOn, files, output, orderIndex, createdAt, updatedAt FROM sub_tasks;
+          DROP TABLE sub_tasks;
+          ALTER TABLE sub_tasks_new RENAME TO sub_tasks;
+        `);
+      });
+      tx();
     }
   } catch (error) {
     console.warn('[sqlite] sub_tasks FK migration failed (continuing):', error);
@@ -1126,13 +1148,15 @@ export function updateKnowledgeDoc(id: string, patch: Partial<{
 
 export function deleteKnowledgeDoc(id: string): void {
   const localDb = initDb();
-  // Delete chunks first (cascade should handle this, but be explicit)
-  localDb.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(id);
-  // Vector tables (vec_chunks virtual table / vec_embeddings JSON fallback) —
-  // best effort: removing orphan vectors keeps deleted docs unsearchable.
-  try { localDb.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(id); } catch { /* table may not exist */ }
-  try { localDb.prepare('DELETE FROM vec_chunks WHERE doc_id = ?').run(id); } catch { /* extension may not be loaded */ }
-  localDb.prepare('DELETE FROM knowledge_docs WHERE id = ?').run(id);
+  const tx = localDb.transaction(() => {
+    // Delete chunks (triggers doc_chunks_ad to sync FTS5 index)
+    localDb.prepare('DELETE FROM doc_chunks WHERE docId = ?').run(id);
+    // Vector tables (vec_chunks virtual table / vec_embeddings JSON fallback)
+    try { localDb.prepare('DELETE FROM vec_embeddings WHERE doc_id = ?').run(id); } catch { /* table may not exist */ }
+    try { localDb.prepare('DELETE FROM vec_chunks WHERE doc_id = ?').run(id); } catch { /* extension may not be loaded */ }
+    localDb.prepare('DELETE FROM knowledge_docs WHERE id = ?').run(id);
+  });
+  tx();
 }
 
 export function getDocChunks(docId: string): any[] {
@@ -1481,9 +1505,65 @@ export function updateSprint(id: string, patch: { title?: string; start_date?: s
 
 export function deleteSprint(id: string): void {
   const localDb = initDb();
-  // Null out cards.sprint_id first (since FK is SET NULL by spec, but we don't have it declared)
-  localDb.prepare('UPDATE cards SET sprint_id = NULL, updated_at = ? WHERE sprint_id = ?').run(new Date().toISOString(), id);
-  localDb.prepare('DELETE FROM sprints WHERE id = ?').run(id);
+  const tx = localDb.transaction(() => {
+    // Null out cards.sprint_id first (since FK is SET NULL by spec, but we don't have it declared)
+    localDb.prepare('UPDATE cards SET sprint_id = NULL, updated_at = ? WHERE sprint_id = ?').run(new Date().toISOString(), id);
+    localDb.prepare('DELETE FROM sprints WHERE id = ?').run(id);
+  });
+  tx();
+}
+
+/**
+ * Atomically replaces a card's checklist items and updates its plan/acceptance/status metadata.
+ * Wrapped in a single database transaction to prevent lost checklists during crash/restart.
+ */
+export function replaceChecklistAndDecompose(input: {
+  cardId: string;
+  todos: string[];
+  acceptance?: string[];
+  verifyCommand?: string | null;
+  newStatus?: string;
+  description?: string;
+}): void {
+  const localDb = initDb();
+  const tx = localDb.transaction(() => {
+    // 1. Delete existing checklist items for this card
+    localDb.prepare('DELETE FROM card_checklist WHERE card_id = ?').run(input.cardId);
+
+    // 2. Insert new checklist items
+    const now = new Date().toISOString();
+    const insertStmt = localDb.prepare(`
+      INSERT INTO card_checklist (id, card_id, title, done, sort_index, created_at, updated_at)
+      VALUES (?, ?, ?, 0, ?, ?, ?)
+    `);
+    for (let i = 0; i < input.todos.length; i++) {
+      const id = makeId('chk');
+      insertStmt.run(id, input.cardId, input.todos[i], i, now, now);
+    }
+
+    // 3. Update card metadata
+    const fields: string[] = ['updated_at = ?'];
+    const values: any[] = [now];
+    if (input.acceptance) {
+      fields.push('acceptance = ?');
+      values.push(JSON.stringify(input.acceptance));
+    }
+    if (input.verifyCommand !== undefined) {
+      fields.push('verify_command = ?');
+      values.push(input.verifyCommand);
+    }
+    if (input.newStatus) {
+      fields.push('status = ?');
+      values.push(input.newStatus);
+    }
+    if (input.description !== undefined) {
+      fields.push('description = ?');
+      values.push(input.description);
+    }
+    values.push(input.cardId);
+    localDb.prepare(`UPDATE cards SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+  });
+  tx();
 }
 
 export function activateSprint(id: string): void {

@@ -28,11 +28,19 @@ export function useBoards(): UseBoardsReturn {
     try {
       const res = await fetch('/api/boards');
       const data = await safeJson(res);
-      setBoards(data.boards || []);
+      const list: Board[] = data.boards || [];
+      setBoards(list);
       setActiveBoardIdRaw(prev => {
-        // If current active is gone, fall back to first
-        if (prev && (data.boards || []).some((b: Board) => b.id === prev)) return prev;
-        return (data.boards?.[0]?.id) || null;
+        // First priority: check location.hash for a specific board ID
+        const hashMatch = window.location.hash.match(/^#board-([a-zA-Z0-9_-]+)$/);
+        const hashBoardId = hashMatch ? hashMatch[1] : null;
+        if (hashBoardId && list.some(b => b.id === hashBoardId)) {
+          return hashBoardId;
+        }
+        // Second priority: keep current active if still valid
+        if (prev && list.some(b => b.id === prev)) return prev;
+        // Fallback: first available board
+        return list[0]?.id || null;
       });
     } finally {
       setLoading(false);
@@ -41,9 +49,25 @@ export function useBoards(): UseBoardsReturn {
 
   useEffect(() => { refresh(); }, [refresh]);
 
+  // Synchronize active board when user navigates via browser history or hash
+  useEffect(() => {
+    const handleHash = () => {
+      const match = window.location.hash.match(/^#board-([a-zA-Z0-9_-]+)$/);
+      if (match && boards.some(b => b.id === match[1])) {
+        setActiveBoardIdRaw(match[1]);
+      }
+    };
+    window.addEventListener('hashchange', handleHash);
+    return () => window.removeEventListener('hashchange', handleHash);
+  }, [boards]);
+
   const setActiveBoardId = useCallback((id: string | null) => {
     setActiveBoardIdRaw(id);
-    if (id) window.location.hash = `board-${id}`;
+    if (id) {
+      window.history.replaceState(null, '', `#board-${id}`);
+    } else {
+      window.history.replaceState(null, '', '#board');
+    }
   }, []);
 
   const createBoard: UseBoardsReturn['createBoard'] = async (input) => {
