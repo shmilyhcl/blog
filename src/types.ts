@@ -54,6 +54,8 @@ export interface CronSchedule {
   maxItems: number; // limit e.g. terminat after 5 news items
   quotaSince?: string | null; // ISO timestamp: count items collected since this moment toward maxItems quota
   workingDir?: string | null; // output directory for generated reports
+  board_id?: string | null;
+  card_id?: string | null;
 }
 
 export interface McpTool {
@@ -251,7 +253,7 @@ export interface Card {
   grid_w: number;
   grid_h: number;
   agent_run_id: string | null;
-  agent_status: 'idle' | 'running' | 'completed' | 'failed';
+  agent_status: 'idle' | 'running' | 'completed' | 'failed' | 'queued';
   agent_summary: string | null;
   source?: string | null;          // 'local' or a task-source id (external import)
   external_ref?: string | null;    // stable id in the external source
@@ -260,6 +262,8 @@ export interface Card {
   acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string; overridden?: boolean }> | null;
   due_date?: string | null;        // ISO 8601 string or date string (e.g. from Feishu task due_time)
   order_index: number;
+  archived_at?: string | null;
+  deleted_at?: string | null;
   created_at: string;
   updated_at: string;
 }

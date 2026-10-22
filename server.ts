@@ -728,7 +728,7 @@ app.get('/api/cron/schedules', (req, res) => {
 });
 
 app.post('/api/cron/schedules', (req, res) => {
-  const { scheduleName, cronExpr, targetTask, maxItems, workingDir } = req.body;
+  const { scheduleName, cronExpr, targetTask, maxItems, workingDir, board_id, card_id } = req.body;
 
   const newSchedule = {
     id: Math.random().toString(36).substring(2, 9),
@@ -738,7 +738,9 @@ app.post('/api/cron/schedules', (req, res) => {
     lastRun: null,
     isActive: false,
     maxItems: Number(maxItems) || 5,
-    workingDir: workingDir || null
+    workingDir: workingDir || null,
+    board_id: board_id || null,
+    card_id: card_id || null,
   };
 
   addCronSchedule(newSchedule);
@@ -1420,7 +1422,7 @@ app.get('/api/projects', async (req, res) => {
 // -------------------------------------------------------------
 // Core CRON loop polling implementation (runs every 30s)
 // -------------------------------------------------------------
-const cronTimer = setInterval(() => {
+const cronTimer = setInterval(async () => {
   const schedules = getCronSchedules();
   const activeSchedules = schedules.filter(s => s.isActive);
 
@@ -1432,6 +1434,25 @@ const cronTimer = setInterval(() => {
       console.log(`[Cron Quota] Schedule "${schedule.scheduleName}" reached its ${schedule.maxItems}-item quota (${gathered} collected). Auto-deactivating.`);
       schedule.isActive = false;
       schedule.quotaSince = null;
+      updateCronSchedule(schedule);
+      continue;
+    }
+
+    // If this schedule is bound to a specific Board Card, dispatch the card directly!
+    if (schedule.card_id && schedule.board_id) {
+      try {
+        const { boardDispatchQueue } = await import('./src/services/boardDispatchQueue');
+        console.log(`[Cron Trigger] Auto-initiating board card schedule: "${schedule.scheduleName}" for card ${schedule.card_id}`);
+        await boardDispatchQueue.enqueueOrDispatch({
+          boardId: schedule.board_id,
+          cardId: schedule.card_id,
+          executor: 'claude',
+          workingDir: schedule.workingDir || undefined,
+        });
+      } catch (err: any) {
+        console.warn(`[Cron Card Dispatch Error]: ${err.message}`);
+      }
+      schedule.lastRun = new Date().toISOString();
       updateCronSchedule(schedule);
       continue;
     }

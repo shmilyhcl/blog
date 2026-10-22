@@ -13,7 +13,7 @@
 import { Type } from '@google/genai';
 import {
   getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
-  createChecklistItem, replaceChecklistAndDecompose, getLogs, createLog, getRun, listProjects,
+  createChecklistItem, replaceChecklistAndDecompose, recordAcceptanceHistory, getLogs, createLog, getRun, listProjects,
 } from '../db/sqlite';
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
@@ -421,6 +421,16 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
     // Persist per-criterion verdicts so the board can show "3/5 达标" and the
     // next dispatch can inject the unmet criteria.
     updateCard(cardId, { acceptance_results: verdict.results });
+    try {
+      recordAcceptanceHistory({
+        cardId,
+        runId,
+        passed: verdict.passed,
+        summary: verdict.summary,
+        failedCriteria: verdict.failedCriteria,
+        results: verdict.results,
+      });
+    } catch { /* best effort */ }
     const delivery = await generateDeliveryReport(cardId, runId);
 
     const targetStatus = verdict.passed ? 'done' : 'review';

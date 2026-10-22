@@ -4,12 +4,16 @@ import fs from 'fs';
 import {
   createBoard, listBoards, updateBoard, deleteBoard, reorderBoards,
   createCard, listCards, getCard, updateCard, deleteCard, bulkUpdateCardsLayout,
+  archiveCard, unarchiveCard, trashCard, restoreCard, emptyTrash,
+  exportBoardData, importBoardData,
   createSprint, listSprints, getSprint, updateSprint, deleteSprint,
   activateSprint, completeSprint, getBoardStats,
   createChecklistItem, listChecklistItems, updateChecklistItem, deleteChecklistItem,
+  addCronSchedule, getCronSchedules, deleteCronSchedule, listAcceptanceHistory,
   getRun, getLogs, updateCardAgent,
 } from '../db/sqlite';
 import { buildTargetGoal, extractErrorMessage } from '../services/boardDispatch';
+import { boardDispatchQueue, QueuedDispatchItem } from '../services/boardDispatchQueue';
 import { settleDispatchedCard, generateDeliveryReport } from '../integrations/pipeline';
 import { pushChecklistToSource, syncAllBoardSources, pushCardUpdateToSource } from '../integrations/taskSources';
 import {
@@ -46,6 +50,7 @@ const watchers = new Map<string, NodeJS.Timeout>();
 
 function finishDispatch(runId: string, cardId: string, status: 'completed' | 'failed', summary: string) {
   updateCardAgent(cardId, { agent_status: status, agent_summary: summary });
+  void boardDispatchQueue.notifyDispatchFinished(cardId);
 }
 
 function startDispatchWatcher(runId: string, cardId: string) {
@@ -59,6 +64,7 @@ function startDispatchWatcher(runId: string, cardId: string) {
       clearInterval(timer);
       watchers.delete(runId);
       updateCardAgent(cardId, { agent_status: 'failed', agent_summary: '关联的 Agent run 已被删除' });
+      void boardDispatchQueue.notifyDispatchFinished(cardId);
       return;
     }
     if (run.status === 'completed' || run.status === 'failed') {
@@ -66,7 +72,9 @@ function startDispatchWatcher(runId: string, cardId: string) {
       watchers.delete(runId);
       // Acceptance gate + card settlement + external-source push-back.
       // The watcher stays light: settle runs async and never throws.
-      void settleDispatchedCard(cardId, runId);
+      void settleDispatchedCard(cardId, runId).finally(() => {
+        void boardDispatchQueue.notifyDispatchFinished(cardId);
+      });
     } else if (run.status === 'interrupted') {
       clearInterval(timer);
       watchers.delete(runId);
@@ -165,10 +173,36 @@ router.delete('/:id', (req, res) => {
   res.status(204).end();
 });
 
+// ─── Board Export & Import ─────────────────────────────────────────────────
+
+router.get('/:id/export', (req, res) => {
+  const data = exportBoardData(req.params.id);
+  if (!data) return res.status(404).json({ error: 'board not found' });
+  const filename = `board-${encodeURIComponent(data.board.title || req.params.id)}-${new Date().toISOString().slice(0, 10)}.json`;
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.json(data);
+});
+
+router.post('/import', (req, res) => {
+  const { data, title } = req.body || {};
+  if (!data || !data.board) {
+    return res.status(400).json({ error: 'Invalid import payload: missing data.board' });
+  }
+  try {
+    const result = importBoardData(data, title);
+    res.status(201).json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Board import failed' });
+  }
+});
+
 // ─── Cards ─────────────────────────────────────────────────────────────────
 
 router.get('/:boardId/cards', (req, res) => {
-  const cards = listCards(req.params.boardId);
+  const isArchived = req.query.archived === 'true';
+  const isTrash = req.query.trash === 'true';
+  const cards = listCards(req.params.boardId, { archived: isArchived, trash: isTrash });
   res.json({ cards });
 });
 
@@ -178,6 +212,61 @@ router.get('/:boardId/cards/:id', (req, res) => {
     return res.status(404).json({ error: 'card not found' });
   }
   res.json({ card });
+});
+
+router.post('/:boardId/cards/:id/archive', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  archiveCard(req.params.id);
+  res.json({ ok: true });
+});
+
+router.post('/:boardId/cards/:id/unarchive', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  unarchiveCard(req.params.id);
+  res.json({ ok: true });
+});
+
+router.post('/:boardId/cards/:id/trash', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  trashCard(req.params.id);
+  res.json({ ok: true });
+});
+
+router.post('/:boardId/cards/:id/restore', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  restoreCard(req.params.id);
+  res.json({ ok: true });
+});
+
+router.post('/:boardId/trash/empty', (req, res) => {
+  emptyTrash(req.params.boardId);
+  res.json({ ok: true });
+});
+
+router.delete('/:boardId/cards/:id', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  const permanent = req.query.permanent === 'true' || !!card.deleted_at;
+  if (permanent) {
+    deleteCard(req.params.id);
+  } else {
+    trashCard(req.params.id);
+  }
+  res.status(204).end();
 });
 
 router.post('/:boardId/cards', (req, res) => {
@@ -330,7 +419,75 @@ router.delete('/:boardId/cards/:cardId/checklist/:itemId', (req, res) => {
   res.status(204).end();
 });
 
-// ─── Card → Agent Dispatch ───────────────────────────────────────────────
+// ─── Card → Agent Dispatch & Concurrency Queue ─────────────────────────────
+
+async function executeCardDispatch(item: QueuedDispatchItem): Promise<{ runId: string; executor: string }> {
+  const boards = listBoards();
+  const board = boards.find(b => b.id === item.boardId);
+  if (!board) throw new Error('board not found');
+  const card = getCard(item.cardId);
+  if (!card) throw new Error('card not found');
+
+  const checklist = listChecklistItems(card.id);
+  const targetGoal = buildTargetGoal({ ...card, checklist });
+  const executor = ['claude', 'codex', 'pi'].includes(item.executor) ? item.executor : 'claude';
+
+  const assetsRoot = process.env.ASSETS_DIR
+    ? path.resolve(process.env.ASSETS_DIR)
+    : path.resolve(process.cwd(), 'agent-projects');
+  const workingDir = item.workingDir || board.working_dir || assetsRoot;
+
+  const port = Number(process.env.PORT) || 3000;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (process.env.AUTH_TOKEN) {
+    headers['Authorization'] = `Bearer ${process.env.AUTH_TOKEN}`;
+  }
+
+  const r = await fetch(`http://127.0.0.1:${port}/api/agent/runs`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      agentType: board.agent_type,
+      targetGoal,
+      executor,
+      workingDir,
+    }),
+  });
+  if (!r.ok) {
+    const text = await r.text();
+    throw new Error(`agent run start failed: ${text}`);
+  }
+  const data = await r.json();
+  const runId = data?.id ?? data?.run?.id;
+  if (!runId) {
+    throw new Error('agent run start failed: upstream response missing run id');
+  }
+
+  updateCardAgent(card.id, { agent_run_id: runId, agent_status: 'running', agent_summary: null });
+  updateCard(card.id, { status: 'in_progress' });
+  startDispatchWatcher(runId, card.id);
+
+  return { runId, executor };
+}
+
+boardDispatchQueue.setExecutor(executeCardDispatch);
+
+router.get('/dispatch-queue', (req, res) => {
+  res.json({
+    activeCount: boardDispatchQueue.getActiveCount(),
+    maxConcurrency: boardDispatchQueue.getMaxConcurrency(),
+    dailyBudgetUsd: boardDispatchQueue.getDailyBudgetUsd(),
+    queue: boardDispatchQueue.getQueue(),
+  });
+});
+
+router.post('/:boardId/cards/:id/cancel-queue', (req, res) => {
+  const success = boardDispatchQueue.cancelQueue(req.params.id);
+  if (!success) {
+    return res.status(400).json({ error: 'Card is not in the dispatch queue' });
+  }
+  res.json({ ok: true });
+});
 
 router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
   const boards = listBoards();
@@ -340,12 +497,6 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
   if (!card || card.board_id !== req.params.boardId) {
     return res.status(404).json({ error: 'card not found' });
   }
-
-  // Target goal carries the decomposed todos + acceptance criteria (and any
-  // unmet criteria from the previous acceptance round) so the agent works and
-  // self-checks against exactly what acceptance will judge.
-  const checklist = listChecklistItems(card.id);
-  const targetGoal = buildTargetGoal({ ...card, checklist });
 
   // Executor: optional body param; defaults to 'claude' (deep pipeline).
   const executor = ['claude', 'codex', 'pi'].includes(req.body?.executor) ? req.body.executor : 'claude';
@@ -358,47 +509,44 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
     : path.resolve(process.cwd(), 'agent-projects');
   const workingDir = req.body?.workingDir || board.working_dir || assetsRoot;
 
-  const port = Number(process.env.PORT) || 3000;
-
   try {
-    // The loopback call must satisfy this server's own AUTH_TOKEN middleware,
-    // otherwise dispatch breaks with 401 whenever a token is configured.
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (process.env.AUTH_TOKEN) {
-      headers['Authorization'] = `Bearer ${process.env.AUTH_TOKEN}`;
-    }
-    const r = await fetch(`http://127.0.0.1:${port}/api/agent/runs`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        agentType: board.agent_type,
-        targetGoal,
-        executor,
-        workingDir,
-      }),
+    const outcome = await boardDispatchQueue.enqueueOrDispatch({
+      boardId: req.params.boardId,
+      cardId: req.params.id,
+      executor,
+      workingDir,
     });
-    if (!r.ok) {
-      const text = await r.text();
-      return res.status(502).json({ error: `agent run start failed: ${text}` });
-    }
-    const data = await r.json();
-    // POST /api/agent/runs responds with the bare run object (Agent panels
-    // consume data.id directly); older expectations wrapped it as {run:{id}}.
-    const runId = data?.id ?? data?.run?.id;
-    if (!runId) {
-      return res.status(502).json({ error: 'agent run start failed: upstream response missing run id' });
-    }
-
-    updateCardAgent(card.id, { agent_run_id: runId, agent_status: 'running', agent_summary: null });
-    // Moving the card forward gives the pipeline a visual state machine:
-    // backlog/todo → in_progress (running) → review (needs acceptance) → done.
-    updateCard(card.id, { status: 'in_progress' });
-    startDispatchWatcher(runId, card.id);
-
-    res.json({ runId, executor });
+    res.json(outcome);
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
+});
+
+router.post('/:boardId/cards/:id/schedule', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  const { scheduleName, cronExpr } = req.body || {};
+  const schedule = {
+    id: Math.random().toString(36).substring(2, 9),
+    scheduleName: scheduleName || `定时派发: ${card.title}`,
+    cronExpr: cronExpr || '0 0 * * *',
+    targetTask: `定时自动派发卡片【${card.title}】`,
+    lastRun: null,
+    isActive: true,
+    maxItems: 9999,
+    workingDir: null,
+    board_id: req.params.boardId,
+    card_id: req.params.id,
+  };
+  addCronSchedule(schedule);
+  res.status(201).json({ schedule });
+});
+
+router.get('/:boardId/cards/:id/schedules', (req, res) => {
+  const schedules = getCronSchedules().filter(s => s.card_id === req.params.id);
+  res.json({ schedules });
 });
 
 // ─── Card decompose (todo checklist + acceptance criteria via LLM) ───────
@@ -443,6 +591,15 @@ router.get('/:boardId/cards/:id/delivery-report', async (req, res) => {
   } catch (e: any) {
     res.status(500).json({ error: e?.message || '获取交付报告失败' });
   }
+});
+
+router.get('/:boardId/cards/:id/acceptance-history', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  const history = listAcceptanceHistory(req.params.id);
+  res.json({ history });
 });
 
 router.post('/:boardId/cards/:id/writeback-report', async (req, res) => {

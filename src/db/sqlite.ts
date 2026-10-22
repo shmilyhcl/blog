@@ -57,7 +57,9 @@ export function initDb() {
       targetTask TEXT NOT NULL,
       lastRun TEXT,
       isActive INTEGER NOT NULL DEFAULT 0,
-      maxItems INTEGER NOT NULL DEFAULT 5
+      maxItems INTEGER NOT NULL DEFAULT 5,
+      board_id TEXT,
+      card_id TEXT
     );
 
     CREATE TABLE IF NOT EXISTS collected_items (
@@ -228,6 +230,8 @@ export function initDb() {
       verify_command TEXT,
       due_date TEXT,
       order_index INTEGER DEFAULT 0,
+      archived_at TEXT,
+      deleted_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (board_id) REFERENCES boards(id) ON DELETE CASCADE
@@ -286,6 +290,20 @@ export function initDb() {
       FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS card_acceptance_history (
+      id TEXT PRIMARY KEY,
+      card_id TEXT NOT NULL,
+      run_id TEXT,
+      round INTEGER NOT NULL DEFAULT 1,
+      passed INTEGER NOT NULL,
+      summary TEXT,
+      failed_criteria TEXT,
+      results TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_acceptance_history_card_id ON card_acceptance_history(card_id);
     CREATE INDEX IF NOT EXISTS idx_card_comments_card_id ON card_comments(card_id);
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_docId ON doc_chunks(docId);
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_hasEmbedding ON doc_chunks(hasEmbedding);
@@ -433,10 +451,22 @@ export function initDb() {
     db.exec('ALTER TABLE cards ADD COLUMN acceptance_results TEXT');
   } catch (error) { /* already exists */ }
   try {
+    db.exec('ALTER TABLE cards ADD COLUMN archived_at TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN deleted_at TEXT');
+  } catch (error) { /* already exists */ }
+  try {
     db.exec('ALTER TABLE cards ADD COLUMN verify_command TEXT');
   } catch (error) { /* already exists */ }
   try {
     db.exec('ALTER TABLE cards ADD COLUMN due_date TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cron_schedules ADD COLUMN board_id TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cron_schedules ADD COLUMN card_id TEXT');
   } catch (error) { /* already exists */ }
 
   // One-time rebuild: sub_tasks created before ON DELETE CASCADE existed made
@@ -641,7 +671,9 @@ export function getCronSchedules(): CronSchedule[] {
   const rows = localDb.prepare('SELECT * FROM cron_schedules').all() as any[];
   return rows.map(r => ({
     ...r,
-    isActive: !!r.isActive
+    isActive: !!r.isActive,
+    board_id: r.board_id || null,
+    card_id: r.card_id || null,
   }));
 }
 
@@ -649,7 +681,7 @@ export function updateCronSchedule(schedule: CronSchedule) {
   const localDb = initDb();
   const stmt = localDb.prepare(`
     UPDATE cron_schedules
-    SET scheduleName = ?, cronExpr = ?, targetTask = ?, lastRun = ?, isActive = ?, maxItems = ?, quotaSince = ?, workingDir = ?
+    SET scheduleName = ?, cronExpr = ?, targetTask = ?, lastRun = ?, isActive = ?, maxItems = ?, quotaSince = ?, workingDir = ?, board_id = ?, card_id = ?
     WHERE id = ?
   `);
   stmt.run(
@@ -661,6 +693,8 @@ export function updateCronSchedule(schedule: CronSchedule) {
     schedule.maxItems ?? 5,
     schedule.quotaSince ?? null,
     schedule.workingDir ?? null,
+    schedule.board_id ?? null,
+    schedule.card_id ?? null,
     schedule.id
   );
 }
@@ -679,8 +713,8 @@ export function countCollectedSince(since: string | null | undefined): number {
 export function addCronSchedule(schedule: CronSchedule) {
   const localDb = initDb();
   const stmt = localDb.prepare(`
-    INSERT INTO cron_schedules (id, scheduleName, cronExpr, targetTask, lastRun, isActive, maxItems, workingDir)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO cron_schedules (id, scheduleName, cronExpr, targetTask, lastRun, isActive, maxItems, workingDir, board_id, card_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     schedule.id,
@@ -690,7 +724,9 @@ export function addCronSchedule(schedule: CronSchedule) {
     schedule.lastRun ?? null,
     schedule.isActive ? 1 : 0,
     schedule.maxItems ?? 5,
-    schedule.workingDir ?? null
+    schedule.workingDir ?? null,
+    schedule.board_id ?? null,
+    schedule.card_id ?? null
   );
 }
 
@@ -1387,9 +1423,22 @@ export function getCard(id: string): any | undefined {
   };
 }
 
-export function listCards(boardId: string): any[] {
+export function listCards(boardId: string, filter?: { archived?: boolean; trash?: boolean }): any[] {
   const localDb = initDb();
-  const rows = localDb.prepare('SELECT * FROM cards WHERE board_id = ? ORDER BY order_index ASC, created_at ASC').all(boardId) as any[];
+  let sql = 'SELECT * FROM cards WHERE board_id = ?';
+  if (filter?.trash) {
+    sql += ' AND deleted_at IS NOT NULL';
+  } else {
+    sql += ' AND deleted_at IS NULL';
+    if (filter?.archived) {
+      sql += ' AND archived_at IS NOT NULL';
+    } else {
+      sql += ' AND archived_at IS NULL';
+    }
+  }
+  sql += ' ORDER BY order_index ASC, created_at ASC';
+
+  const rows = localDb.prepare(sql).all(boardId) as any[];
   return rows.map(r => ({
     ...r,
     tags: parseTags(r.tags),
@@ -1397,7 +1446,48 @@ export function listCards(boardId: string): any[] {
     acceptance_results: r.acceptance_results ? (() => { try { return JSON.parse(r.acceptance_results); } catch { return null; } })() : null,
     verify_command: r.verify_command || null,
     due_date: r.due_date || null,
+    archived_at: r.archived_at || null,
+    deleted_at: r.deleted_at || null,
   }));
+}
+
+export function archiveCard(id: string): void {
+  const localDb = initDb();
+  const now = new Date().toISOString();
+  localDb.prepare('UPDATE cards SET archived_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
+}
+
+export function unarchiveCard(id: string): void {
+  const localDb = initDb();
+  const now = new Date().toISOString();
+  localDb.prepare('UPDATE cards SET archived_at = NULL, updated_at = ? WHERE id = ?').run(now, id);
+}
+
+export function trashCard(id: string): void {
+  const localDb = initDb();
+  const now = new Date().toISOString();
+  localDb.prepare('UPDATE cards SET deleted_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
+}
+
+export function restoreCard(id: string): void {
+  const localDb = initDb();
+  const now = new Date().toISOString();
+  localDb.prepare('UPDATE cards SET deleted_at = NULL, updated_at = ? WHERE id = ?').run(now, id);
+}
+
+export function emptyTrash(boardId: string): void {
+  const localDb = initDb();
+  const tx = localDb.transaction(() => {
+    // Delete checklist items for cards in trash
+    localDb.prepare(`
+      DELETE FROM card_checklist WHERE card_id IN (
+        SELECT id FROM cards WHERE board_id = ? AND deleted_at IS NOT NULL
+      )
+    `).run(boardId);
+    // Delete the cards themselves
+    localDb.prepare('DELETE FROM cards WHERE board_id = ? AND deleted_at IS NOT NULL').run(boardId);
+  });
+  tx();
 }
 
 export function updateCard(id: string, patch: {
@@ -1766,5 +1856,251 @@ export function listCardComments(cardId: string): CardComment[] {
 export function deleteCardComment(id: string): void {
   const localDb = initDb();
   localDb.prepare('DELETE FROM card_comments WHERE id = ?').run(id);
+}
+
+// ─── Board Export & Import ──────────────────────────────────────────────────
+
+export interface BoardExportData {
+  version: number;
+  exportedAt: string;
+  board: any;
+  sprints: any[];
+  cards: any[];
+  checklists: any[];
+}
+
+export function exportBoardData(boardId: string): BoardExportData | null {
+  const localDb = initDb();
+  const board = localDb.prepare('SELECT * FROM boards WHERE id = ?').get(boardId) as any;
+  if (!board) return null;
+
+  const sprints = localDb.prepare('SELECT * FROM sprints WHERE board_id = ? ORDER BY sort_index ASC, created_at ASC').all(boardId) as any[];
+  const cards = localDb.prepare('SELECT * FROM cards WHERE board_id = ? ORDER BY order_index ASC, created_at ASC').all(boardId) as any[];
+  const cardIds = cards.map(c => c.id);
+
+  let checklists: any[] = [];
+  if (cardIds.length > 0) {
+    const placeholders = cardIds.map(() => '?').join(',');
+    checklists = localDb.prepare(`SELECT * FROM card_checklist WHERE card_id IN (${placeholders}) ORDER BY sort_index ASC`).all(...cardIds) as any[];
+  }
+
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    board,
+    sprints,
+    cards,
+    checklists,
+  };
+}
+
+export function importBoardData(
+  payload: Partial<BoardExportData>,
+  overrideTitle?: string
+): { boardId: string; cardsCount: number; sprintsCount: number } {
+  if (!payload || !payload.board) {
+    throw new Error('Invalid board export payload: missing board definition');
+  }
+
+  const localDb = initDb();
+  const newBoardId = makeId('board');
+  let cardsCount = 0;
+  let sprintsCount = 0;
+
+  const tx = localDb.transaction(() => {
+    const now = new Date().toISOString();
+    const boardTitle = overrideTitle || payload.board.title || 'Imported Board';
+
+    const maxIdx = localDb.prepare('SELECT COALESCE(MAX(sort_index), -1) as m FROM boards').get() as { m: number };
+
+    // 1. Insert new board
+    localDb.prepare(`
+      INSERT INTO boards (id, title, description, agent_type, working_dir, layout_mode, sort_index, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      newBoardId,
+      boardTitle,
+      payload.board.description || null,
+      payload.board.agent_type || 'claude-developer',
+      payload.board.working_dir || null,
+      payload.board.layout_mode || 'free',
+      maxIdx.m + 1,
+      now,
+      now
+    );
+
+    // 2. Map old sprints to new sprints
+    const sprintIdMap = new Map<string, string>();
+    const sprints = Array.isArray(payload.sprints) ? payload.sprints : [];
+    const insertSprintStmt = localDb.prepare(`
+      INSERT INTO sprints (id, board_id, title, start_date, end_date, goal, status, sort_index, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const sp of sprints) {
+      const newSpId = makeId('sp');
+      sprintIdMap.set(sp.id, newSpId);
+      insertSprintStmt.run(
+        newSpId,
+        newBoardId,
+        sp.title,
+        sp.start_date || null,
+        sp.end_date || null,
+        sp.goal || null,
+        sp.status || 'planned',
+        sp.sort_index ?? 0,
+        now,
+        now
+      );
+      sprintsCount++;
+    }
+
+    // 3. Map old cards to new cards
+    const cardIdMap = new Map<string, string>();
+    const cards = Array.isArray(payload.cards) ? payload.cards : [];
+    const insertCardStmt = localDb.prepare(`
+      INSERT INTO cards (
+        id, board_id, sprint_id, title, description, status, priority, tags,
+        grid_x, grid_y, grid_w, grid_h, agent_run_id, agent_status, agent_summary,
+        source, external_ref, external_url, acceptance, acceptance_results, verify_command,
+        due_date, order_index, archived_at, deleted_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const c of cards) {
+      const newCardId = makeId('card');
+      cardIdMap.set(c.id, newCardId);
+      const newSprintId = c.sprint_id ? (sprintIdMap.get(c.sprint_id) || null) : null;
+      insertCardStmt.run(
+        newCardId,
+        newBoardId,
+        newSprintId,
+        c.title,
+        c.description || null,
+        c.status || 'backlog',
+        c.priority ?? 0,
+        typeof c.tags === 'string' ? c.tags : JSON.stringify(c.tags || []),
+        c.grid_x ?? 0,
+        c.grid_y ?? 0,
+        c.grid_w ?? 4,
+        c.grid_h ?? 2,
+        c.source || 'local',
+        c.external_ref || null,
+        c.external_url || null,
+        typeof c.acceptance === 'string' ? c.acceptance : (Array.isArray(c.acceptance) ? JSON.stringify(c.acceptance) : null),
+        typeof c.acceptance_results === 'string' ? c.acceptance_results : (Array.isArray(c.acceptance_results) ? JSON.stringify(c.acceptance_results) : null),
+        c.verify_command || null,
+        c.due_date || null,
+        c.order_index ?? 0,
+        c.archived_at || null,
+        c.deleted_at || null,
+        now,
+        now
+      );
+      cardsCount++;
+    }
+
+    // 4. Insert checklists
+    const checklists = Array.isArray(payload.checklists) ? payload.checklists : [];
+    const insertChkStmt = localDb.prepare(`
+      INSERT INTO card_checklist (id, card_id, title, done, sort_index, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const chk of checklists) {
+      const newCardId = cardIdMap.get(chk.card_id);
+      if (newCardId) {
+        insertChkStmt.run(
+          makeId('chk'),
+          newCardId,
+          chk.title,
+          chk.done ? 1 : 0,
+          chk.sort_index ?? 0,
+          now,
+          now
+        );
+      }
+    }
+  });
+
+  tx();
+  return { boardId: newBoardId, cardsCount, sprintsCount };
+}
+
+// ─── Card Acceptance History ────────────────────────────────────────────────
+
+export interface AcceptanceHistoryRecord {
+  id: string;
+  card_id: string;
+  run_id?: string | null;
+  round: number;
+  passed: boolean;
+  summary: string;
+  failed_criteria: string[];
+  results: any[];
+  created_at: string;
+}
+
+export function recordAcceptanceHistory(input: {
+  cardId: string;
+  runId?: string | null;
+  passed: boolean;
+  summary: string;
+  failedCriteria?: string[];
+  results?: any[];
+}): AcceptanceHistoryRecord {
+  const localDb = initDb();
+  const id = makeId('acc');
+  const now = new Date().toISOString();
+
+  // Determine next round index for this card
+  const row = localDb.prepare('SELECT COALESCE(MAX(round), 0) as m FROM card_acceptance_history WHERE card_id = ?').get(input.cardId) as { m: number };
+  const round = row.m + 1;
+
+  localDb.prepare(`
+    INSERT INTO card_acceptance_history (id, card_id, run_id, round, passed, summary, failed_criteria, results, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    input.cardId,
+    input.runId || null,
+    round,
+    input.passed ? 1 : 0,
+    input.summary || '',
+    JSON.stringify(input.failedCriteria || []),
+    JSON.stringify(input.results || []),
+    now
+  );
+
+  return {
+    id,
+    card_id: input.cardId,
+    run_id: input.runId || null,
+    round,
+    passed: input.passed,
+    summary: input.summary,
+    failed_criteria: input.failedCriteria || [],
+    results: input.results || [],
+    created_at: now,
+  };
+}
+
+export function listAcceptanceHistory(cardId: string): AcceptanceHistoryRecord[] {
+  const localDb = initDb();
+  const rows = localDb.prepare(`
+    SELECT * FROM card_acceptance_history WHERE card_id = ? ORDER BY round ASC, created_at ASC
+  `).all(cardId) as any[];
+
+  return rows.map(r => ({
+    id: r.id,
+    card_id: r.card_id,
+    run_id: r.run_id,
+    round: r.round,
+    passed: !!r.passed,
+    summary: r.summary,
+    failed_criteria: (() => { try { return JSON.parse(r.failed_criteria); } catch { return []; } })(),
+    results: (() => { try { return JSON.parse(r.results); } catch { return []; } })(),
+    created_at: r.created_at,
+  }));
 }
 

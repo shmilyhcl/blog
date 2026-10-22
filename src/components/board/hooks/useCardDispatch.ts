@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import type { Card } from '../../../types';
 
 export function useCardDispatch(boardId: string | null, card: Card | null) {
-  const [agentStatus, setAgentStatus] = useState<'idle' | 'running' | 'completed' | 'failed'>('idle');
+  const [agentStatus, setAgentStatus] = useState<'idle' | 'running' | 'completed' | 'failed' | 'queued'>('idle');
   const [agentSummary, setAgentSummary] = useState<string | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -14,9 +14,9 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     setRunId(card?.agent_run_id ?? null);
   }, [card?.agent_status, card?.agent_summary, card?.agent_run_id, card?.id]);
 
-  // While running, periodically re-fetch the card to pick up server-side updates
+  // While running or queued, periodically re-fetch the card to pick up server-side updates
   useEffect(() => {
-    if (agentStatus !== 'running' || !card || !boardId) return;
+    if ((agentStatus !== 'running' && agentStatus !== 'queued') || !card || !boardId) return;
     refreshTimerRef.current = setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       try {
@@ -34,7 +34,7 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
             fresh = (listData.cards as Card[]).find(c => c.id === card.id);
           }
         }
-        if (fresh && fresh.agent_status !== 'running') {
+        if (fresh && (fresh.agent_status !== 'running' && fresh.agent_status !== 'queued')) {
           setAgentStatus(fresh.agent_status);
           setAgentSummary(fresh.agent_summary);
           setRunId(fresh.agent_run_id);
@@ -42,6 +42,10 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
             clearInterval(refreshTimerRef.current);
             refreshTimerRef.current = null;
           }
+        } else if (fresh && fresh.agent_status !== agentStatus) {
+          setAgentStatus(fresh.agent_status);
+          setAgentSummary(fresh.agent_summary);
+          setRunId(fresh.agent_run_id);
         }
       } catch {}
     }, 2000);
@@ -61,11 +65,30 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     });
     if (!r.ok) {
       setAgentStatus('failed');
-      setAgentSummary('Dispatch failed');
+      const errData = await r.json().catch(() => null);
+      setAgentSummary(errData?.error || 'Dispatch failed');
       return;
     }
     const data = await r.json();
+    if (data.queued) {
+      setAgentStatus('queued');
+      setAgentSummary(`排队中（第 ${data.position ?? 1} 位）`);
+      return;
+    }
     setRunId(data.runId);
+  }, [boardId, card]);
+
+  const cancelQueue = useCallback(async () => {
+    if (!card || !boardId) return;
+    try {
+      const r = await fetch(`/api/boards/${boardId}/cards/${card.id}/cancel-queue`, {
+        method: 'POST',
+      });
+      if (r.ok) {
+        setAgentStatus('idle');
+        setAgentSummary(null);
+      }
+    } catch {}
   }, [boardId, card]);
 
   const fetchLogs = useCallback(async (): Promise<Array<{ sender?: string; message?: string; timestamp?: string }> | null> => {
@@ -80,5 +103,5 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     }
   }, [runId]);
 
-  return { dispatch, agentStatus, agentSummary, runId, fetchLogs };
+  return { dispatch, cancelQueue, agentStatus, agentSummary, runId, fetchLogs };
 }
