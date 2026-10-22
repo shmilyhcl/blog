@@ -151,7 +151,8 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
             setLogs(prev => {
               const existingIds = new Set(prev.map(l => l.id));
               const newLogs = data.logs.filter((l: any) => !existingIds.has(l.id));
-              return [...prev, ...newLogs];
+              const next = [...prev, ...newLogs];
+              return next.length > 500 ? next.slice(-500) : next;
             });
           }
           if (data.type === 'status' && data.run) {

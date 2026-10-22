@@ -1420,7 +1420,7 @@ app.get('/api/projects', async (req, res) => {
 // -------------------------------------------------------------
 // Core CRON loop polling implementation (runs every 30s)
 // -------------------------------------------------------------
-setInterval(() => {
+const cronTimer = setInterval(() => {
   const schedules = getCronSchedules();
   const activeSchedules = schedules.filter(s => s.isActive);
 
@@ -1493,6 +1493,7 @@ setInterval(() => {
     updateCronSchedule(schedule);
   }
 }, 30000); // 30 seconds check intervals to avoid spamming the Gemini key
+cronTimer.unref?.();
 
 // ─── Story / Novel Writing Agent API (mounted from dedicated router) ───
 app.use(storyRoutes);
@@ -1525,6 +1526,19 @@ async function bootstrap() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Global Error Handling Middleware: Prevents raw HTML stack trace leaks
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const status = typeof err.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    console.error(`[API Error] ${req.method} ${req.path} (${status}):`, err.message || err);
+    if (res.headersSent) {
+      return next(err);
+    }
+    res.status(status).json({
+      error: err.message || 'Internal Server Error',
+      code: err.code || undefined,
+    });
+  });
 
   // Cleanup stale agent temp directories from previous crashed runs
   // Only clean directories matching our specific naming pattern to avoid
@@ -1592,5 +1606,20 @@ async function bootstrap() {
     console.log(`Server launched successfully at http://${HOST}:${PORT}`);
   });
 }
+
+// Graceful shutdown: Clean up child processes (e.g. dev servers) on exit signals
+const gracefulShutdown = async (signal: string) => {
+  console.log(`\n[Server] Received ${signal}, cleaning up background processes...`);
+  try {
+    const { stopAllDevServers } = await import('./src/services/devServerService');
+    await stopAllDevServers();
+  } catch (err: any) {
+    console.warn('[Server] Error while stopping dev servers:', err.message);
+  }
+  process.exit(0);
+};
+
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
 
 bootstrap().catch(console.error);

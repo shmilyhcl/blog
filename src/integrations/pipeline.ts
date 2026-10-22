@@ -62,11 +62,27 @@ export async function decomposeCard(boardId: string, cardId: string): Promise<De
     knowledgeBlock = formatKnowledgeBlock(kb, 1500);
   } catch { /* knowledge is optional */ }
 
+  // Optional local knowledge RAG enrichment (bridge built-in knowledge base with board)
+  let localKnowledgeBlock = '';
+  try {
+    const { searchRag } = await import('../rag/retriever');
+    const ragRes = await searchRag({
+      query: `${card.title} ${card.description || ''}`.trim(),
+      topK: 3,
+      strategy: 'hybrid',
+    });
+    if (ragRes?.chunks && ragRes.chunks.length > 0) {
+      localKnowledgeBlock = `\n【本地知识库参考】：\n` + ragRes.chunks
+        .map((c, i) => `[参考 ${i + 1}: ${c.docTitle}]\n${c.chunk.content.slice(0, 500)}`)
+        .join('\n---\n');
+    }
+  } catch { /* local knowledge RAG is optional */ }
+
   const prompt = `请把以下开发任务卡片拆解为可执行的待办清单和验收标准。
 
 卡片标题：${card.title}
 卡片描述：${card.description || '（无）'}
-${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${buildMemoryContext()}
+${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${localKnowledgeBlock ? `\n${localKnowledgeBlock}` : ''}${buildMemoryContext()}
 
 要求：
 1. todos：3-8 个有序的实现步骤，每条一句话，可独立勾选完成

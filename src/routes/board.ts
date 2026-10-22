@@ -172,6 +172,14 @@ router.get('/:boardId/cards', (req, res) => {
   res.json({ cards });
 });
 
+router.get('/:boardId/cards/:id', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  res.json({ card });
+});
+
 router.post('/:boardId/cards', (req, res) => {
   const { title, description, sprint_id, status, due_date, priority, tags } = req.body || {};
   if (!title || typeof title !== 'string') {
@@ -190,8 +198,21 @@ router.post('/:boardId/cards/bulk-update-layout', (req, res) => {
   res.json({ ok: true });
 });
 
+const CARD_ALLOWED_PATCH_KEYS = new Set([
+  'title', 'description', 'sprint_id', 'status', 'priority', 'tags',
+  'due_date', 'acceptance', 'verify_command', 'agent_status', 'agent_summary',
+  'order_index', 'grid_x', 'grid_y', 'grid_w', 'grid_h', 'external_url'
+]);
+
 router.patch('/:boardId/cards/:id', (req, res) => {
-  updateCard(req.params.id, req.body || {});
+  const rawBody = req.body || {};
+  const safePatch: Record<string, any> = {};
+  for (const [k, v] of Object.entries(rawBody)) {
+    if (CARD_ALLOWED_PATCH_KEYS.has(k)) {
+      safePatch[k] = v;
+    }
+  }
+  updateCard(req.params.id, safePatch);
   const cards = listCards(req.params.boardId);
   const card = cards.find(c => c.id === req.params.id);
   if (!card) return res.status(404).json({ error: 'Not found' });

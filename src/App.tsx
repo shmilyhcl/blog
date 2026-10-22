@@ -34,10 +34,20 @@ function PanelFallback() {
   );
 }
 
+function HeaderClock() {
+  const [time, setTime] = useState(() => new Date());
+  useEffect(() => {
+    const clockInterval = setInterval(() => {
+      if (!document.hidden) setTime(new Date());
+    }, 1000);
+    return () => clearInterval(clockInterval);
+  }, []);
+  return <span className="text-slate-500">{time.toLocaleTimeString('zh-CN')}</span>;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>(() => tabFromHash() ?? 'developer');
   const [visitedTabs, setVisitedTabs] = useState<Set<TabKey>>(() => new Set([tabFromHash() ?? 'developer']));
-  const [time, setTime] = useState(new Date());
 
   const [isImmersive, setIsImmersive] = useState<boolean>(() => {
     try {
@@ -92,6 +102,7 @@ export default function App() {
   });
 
   const fetchStatus = async () => {
+    if (typeof document !== 'undefined' && document.hidden) return;
     try {
       const res = await fetch('/api/status');
       if (res.ok) {
@@ -110,12 +121,9 @@ export default function App() {
     fetchStatus();
     // Refresh status periodically
     const statusInterval = setInterval(fetchStatus, 5000);
-    // Clock tick
-    const clockInterval = setInterval(() => setTime(new Date()), 1000);
 
     return () => {
       clearInterval(statusInterval);
-      clearInterval(clockInterval);
     };
   }, []);
 
@@ -275,7 +283,7 @@ export default function App() {
             </div>
 
             <div className="hidden xl:flex items-center gap-1.5 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg">
-              <span className="text-slate-500">{time.toLocaleTimeString('zh-CN')}</span>
+              <HeaderClock />
             </div>
 
             <button

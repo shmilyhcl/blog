@@ -3246,6 +3246,12 @@ AGENT 也会在每轮结束后独立跑一次 npx tsc 验证。如果验证失�
         const u = evt.usage || {};
         usageTokens = (u.input_tokens || 0) + (u.output_tokens || 0);
         costUsd = typeof evt.total_cost_usd === 'number' ? evt.total_cost_usd : 0;
+        if (costUsd > 0) {
+          trackCost(costUsd);
+        }
+        if (usageTokens > 0) {
+          trackTokens(usageTokens);
+        }
         // Context usage monitor — input_tokens approximates how full the 200k window is.
         const ctxRatio = (u.input_tokens || 0) / 200_000;
         if (ctxRatio > contextRatio) contextRatio = ctxRatio;

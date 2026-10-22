@@ -18,15 +18,30 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
   useEffect(() => {
     if (agentStatus !== 'running' || !card || !boardId) return;
     refreshTimerRef.current = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
-        const r = await fetch(`/api/boards/${boardId}/cards`);
-        if (!r.ok) return;
-        const data = await r.json();
-        const fresh = (data.cards as Card[]).find(c => c.id === card.id);
+        // Targeted single-card endpoint first to reduce payload by >95%
+        const r = await fetch(`/api/boards/${boardId}/cards/${card.id}`);
+        let fresh: Card | undefined;
+        if (r.ok) {
+          const data = await r.json();
+          fresh = data.card;
+        } else if (r.status === 404) {
+          // Fallback to list in case single card route is unavailable
+          const listRes = await fetch(`/api/boards/${boardId}/cards`);
+          if (listRes.ok) {
+            const listData = await listRes.json();
+            fresh = (listData.cards as Card[]).find(c => c.id === card.id);
+          }
+        }
         if (fresh && fresh.agent_status !== 'running') {
           setAgentStatus(fresh.agent_status);
           setAgentSummary(fresh.agent_summary);
           setRunId(fresh.agent_run_id);
+          if (refreshTimerRef.current) {
+            clearInterval(refreshTimerRef.current);
+            refreshTimerRef.current = null;
+          }
         }
       } catch {}
     }, 2000);

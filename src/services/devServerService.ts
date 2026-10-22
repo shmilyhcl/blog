@@ -506,3 +506,11 @@ export function subscribeDevServerLogs(
     instance.listeners.delete(listener);
   };
 }
+
+/**
+ * Stop all running dev servers across all boards (for graceful server shutdown).
+ */
+export async function stopAllDevServers(): Promise<void> {
+  const ids = Array.from(instances.keys());
+  await Promise.all(ids.map(id => stopDevServer(id).catch(() => {})));
+}

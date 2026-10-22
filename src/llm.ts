@@ -230,13 +230,16 @@ export async function callUnifiedLlm(options: {
         // A hung provider must not block the agent loop forever.
         signal: AbortSignal.timeout(120_000),
       });
-      if (res.status === 500 || res.status === 503) {
-        // Only server-side provider errors are retried — everything else
-        // (4xx, malformed JSON, aborts) fails immediately.
+      if (res.status === 429 || res.status === 500 || res.status === 503) {
+        // Retryable server errors and rate limits (429) with exponential backoff + jitter
         const errorBody = await res.text();
         lastError = new Error(`HTTP Error from ${provider} (${res.status}): ${errorBody}`);
         if (attempt < maxRetries) {
-          await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+          const retryAfterSec = Number(res.headers.get('retry-after'));
+          const delayMs = !isNaN(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(retryAfterSec * 1000, 15000)
+            : 1000 * Math.pow(2, attempt) + Math.random() * 500;
+          await new Promise(r => setTimeout(r, delayMs));
           continue;
         }
         throw lastError;
