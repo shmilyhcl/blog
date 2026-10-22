@@ -26,6 +26,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: ['p'], desc: '网页实时预览 (Webview)' },
       { keys: ['r'], desc: '发版审批与飞书流程' },
       { keys: ['e'], desc: '数据源 / 外部连接器' },
+      { keys: ['h'], desc: '全网 TOP 热点与灵感发现' },
     ],
   },
   {

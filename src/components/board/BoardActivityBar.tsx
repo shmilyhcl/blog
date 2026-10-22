@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import {
   Plus, Columns3, LayoutGrid, FolderGit, Terminal, Globe,
   Rocket, Link2, Layers, Clock, Maximize2, Minimize2,
-  HelpCircle, ChevronLeft, ChevronRight
+  HelpCircle, ChevronLeft, ChevronRight, Flame
 } from 'lucide-react';
 import type { Board } from '../../types';
 import type { DevServerStatus } from './DevServerModal';
@@ -18,6 +18,7 @@ interface Props {
   onOpenWebview: () => void;
   onOpenReleaseApproval: () => void;
   onOpenSources: () => void;
+  onOpenTrending: () => void;
   showSidebar: boolean;
   onToggleSidebar: () => void;
   showTimeline: boolean;
@@ -38,6 +39,7 @@ export default function BoardActivityBar({
   onOpenWebview,
   onOpenReleaseApproval,
   onOpenSources,
+  onOpenTrending,
   showSidebar,
   onToggleSidebar,
   showTimeline,
@@ -271,6 +273,32 @@ export default function BoardActivityBar({
             <span className="absolute left-14 hidden group-hover:flex items-center gap-1.5 bg-slate-900 text-white text-xs px-2 py-1 rounded shadow-lg whitespace-nowrap z-50 pointer-events-none">
               <span>数据源 / 飞书</span>
               <kbd className="text-[10px] bg-slate-800 text-slate-300 px-1 py-0.2 rounded font-mono">E</kbd>
+            </span>
+          )}
+        </button>
+
+        {/* Trending TOP Hub */}
+        <button
+          type="button"
+          onClick={onOpenTrending}
+          className={`w-full flex items-center gap-2 rounded-lg py-2 transition-colors cursor-pointer group relative ${
+            isExpanded ? 'px-2.5 text-amber-800 hover:bg-amber-50' : 'justify-center text-amber-600 hover:bg-amber-50'
+          }`}
+          title="全网 TOP 热点与灵感发现 (快捷键 H)"
+        >
+          <div className="relative flex items-center justify-center">
+            <Flame className="w-4 h-4 text-amber-500" />
+          </div>
+          {isExpanded && (
+            <div className="flex items-center justify-between flex-1 min-w-0">
+              <span className="text-xs font-medium truncate">全网热点</span>
+              <kbd className="text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.2 rounded font-mono border border-amber-200">H</kbd>
+            </div>
+          )}
+          {!isExpanded && (
+            <span className="absolute left-14 hidden group-hover:flex items-center gap-1.5 bg-slate-900 text-white text-xs px-2 py-1 rounded shadow-lg whitespace-nowrap z-50 pointer-events-none">
+              <span>全网热点 (TOP)</span>
+              <kbd className="text-[10px] bg-slate-800 text-slate-300 px-1 py-0.2 rounded font-mono">H</kbd>
             </span>
           )}
         </button>

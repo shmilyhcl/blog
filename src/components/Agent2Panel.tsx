@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Play, FileText, CheckCircle, HelpCircle, Loader2, RefreshCw, XCircle, Terminal, Globe, Database, BookOpen, ChevronDown } from 'lucide-react';
+import { Play, FileText, CheckCircle, HelpCircle, Loader2, RefreshCw, XCircle, Terminal, Globe, Database, BookOpen, ChevronDown, Flame, X } from 'lucide-react';
 import { AgentRun, AgentLog, CollectedItem } from '../types';
 import WorkingDirInput from './WorkingDirInput';
 import { confirmDialog, showToast } from './feedback';
@@ -35,6 +35,27 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
   const [logFilter, setLogFilter] = useState<string>('');
   const [logSearch, setLogSearch] = useState<string>('');
   const [designPreview, setDesignPreview] = useState<string | null>(null);
+  const [showTrendingPicker, setShowTrendingPicker] = useState(false);
+  const [quickTrendingItems, setQuickTrendingItems] = useState<any[]>([]);
+  const [quickTrendingLoading, setQuickTrendingLoading] = useState(false);
+
+  const openTrendingPicker = async () => {
+    setShowTrendingPicker(true);
+    if (quickTrendingItems.length === 0) {
+      setQuickTrendingLoading(true);
+      try {
+        const res = await fetch('/api/trending/items?category=tech');
+        const data = await res.json();
+        if (data.ok && Array.isArray(data.items)) {
+          setQuickTrendingItems(data.items);
+        }
+      } catch (e) {
+        console.error(e);
+      } finally {
+        setQuickTrendingLoading(false);
+      }
+    }
+  };
 
   const safeJson = async (res: Response) => {
     if (!res.ok) return null;
@@ -459,7 +480,16 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
             <WorkingDirInput value={workingDir} onChange={setWorkingDir} accent="amber" />
 
             {(!activeRun || activeRun.status !== 'running') && (
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openTrendingPicker}
+                  className="text-[11px] font-semibold px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 flex items-center gap-1 transition-all cursor-pointer shadow-xs hover-lift"
+                  title="从全网 TOP 热榜中直接挑选调研主题"
+                >
+                  <Flame className="w-3.5 h-3.5 text-amber-600 animate-pulse" />
+                  🔥 从全网热点挑选
+                </button>
                 {TASK_TEMPLATES.map((tmpl) => (
                   <button
                     key={tmpl.label}
@@ -695,6 +725,88 @@ export default function Agent2Panel({ onRefreshStatus }: Agent2PanelProps) {
                 </div>
                 <div className="flex-1 overflow-y-auto p-4 bg-slate-50">
                   <pre className="text-xs font-mono whitespace-pre-wrap leading-relaxed text-slate-700">{designPreview}</pre>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Quick Trending Topics Picker Modal */}
+          {showTrendingPicker && (
+            <div
+              className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in"
+              onClick={() => setShowTrendingPicker(false)}
+            >
+              <div
+                className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[80vh] flex flex-col border border-slate-200 overflow-hidden"
+                onClick={e => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 bg-slate-50/70">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shadow-xs">
+                      <Flame className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">从全网 TOP 热点选取调研主题</h3>
+                      <p className="text-[11px] text-slate-500">点击任意条目即可快速填入 Agent2 自动化调研 Prompt</p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setShowTrendingPicker(false)}
+                    className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 divide-y divide-slate-100">
+                  {quickTrendingLoading ? (
+                    <div className="py-12 flex flex-col items-center justify-center text-slate-400 gap-2">
+                      <RefreshCw className="w-6 h-6 animate-spin text-amber-500" />
+                      <span className="text-xs">加载全网热门趋势中…</span>
+                    </div>
+                  ) : quickTrendingItems.length === 0 ? (
+                    <div className="py-12 text-center text-slate-400 text-xs">
+                      暂无热点数据，请稍后重试
+                    </div>
+                  ) : (
+                    quickTrendingItems.slice(0, 30).map((item, idx) => (
+                      <div
+                        key={item.id || idx}
+                        onClick={() => {
+                          setGoal(
+                            `针对全网热点【${item.title}】(${item.platformName}) 进行深度调研分析。\n目标链接：${item.url}\n要求：\n1. 抓取并解析文章/项目核心内容与背景；\n2. 提取核心观点、技术要点与市场影响；\n3. 输出结构化 Markdown 调研分析报告并保存至 ${workingDir || 'assets'} 目录。`
+                          );
+                          setShowTrendingPicker(false);
+                          showToast('已填入热点调研目标', 'success');
+                        }}
+                        className="py-2.5 px-3 rounded-xl hover:bg-amber-50/60 cursor-pointer transition-colors group flex items-start gap-3"
+                      >
+                        <span className="w-5 h-5 rounded-md bg-slate-100 text-slate-600 font-semibold text-[11px] flex items-center justify-center flex-shrink-0 mt-0.5 group-hover:bg-amber-200 group-hover:text-amber-900 transition-colors">
+                          {idx + 1}
+                        </span>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 mb-0.5">
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-100 text-slate-700">
+                              {item.platformName}
+                            </span>
+                            {item.hotScore && (
+                              <span className="text-[10px] text-amber-700 font-medium">
+                                {item.hotScore}
+                              </span>
+                            )}
+                          </div>
+                          <h4 className="text-xs font-bold text-slate-800 group-hover:text-amber-800 line-clamp-1">
+                            {item.title}
+                          </h4>
+                          {item.desc && (
+                            <p className="text-[11px] text-slate-400 line-clamp-1 mt-0.5">
+                              {item.desc}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
             </div>

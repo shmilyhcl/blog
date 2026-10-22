@@ -57,6 +57,7 @@ import storyRoutes from './src/routes/story';
 import knowledgeRoutes from './src/routes/knowledge';
 import boardRoutes from './src/routes/board';
 import integrationRoutes from './src/routes/integrations';
+import trendingRoutes from './src/routes/trending';
 
 
 // Pre-initialize DB migrations
@@ -1459,6 +1460,9 @@ app.use('/api', integrationRoutes);
 
 // ─── Board Workspace API (mounted at /api/boards) ───
 app.use('/api/boards', boardRoutes);
+
+// ─── Aggregated Trending TOP Data API (mounted at /api/trending) ───
+app.use('/api/trending', trendingRoutes);
 
 // -------------------------------------------------------------
 // Vite client-SPA integration handling

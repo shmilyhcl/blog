@@ -17,6 +17,7 @@ import ProjectRepoModal from './ProjectRepoModal';
 import DevServerModal, { type DevServerStatus } from './DevServerModal';
 import WebviewPreviewModal from './WebviewPreviewModal';
 import ReleaseApprovalModal from './ReleaseApprovalModal';
+import TrendingHubModal from './TrendingHubModal';
 import BoardActivityBar from './BoardActivityBar';
 import ErrorBoundary from '../ErrorBoundary';
 import { showToast } from '../feedback';
@@ -50,6 +51,7 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
   const [showDevServerModal, setShowDevServerModal] = useState(false);
   const [showWebviewModal, setShowWebviewModal] = useState(false);
   const [showReleaseModal, setShowReleaseModal] = useState(false);
+  const [showTrendingModal, setShowTrendingModal] = useState(false);
   const [devServerStatus, setDevServerStatus] = useState<DevServerStatus | null>(null);
   const newCardInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -356,13 +358,14 @@ function generateRandomCardTitle(count: number): string {
           setEditingCard(null);
           return;
         }
-        if (showRepoModal || showDevServerModal || showWebviewModal || showReleaseModal || showSources) {
+        if (showRepoModal || showDevServerModal || showWebviewModal || showReleaseModal || showSources || showTrendingModal) {
           e.preventDefault();
           setShowRepoModal(false);
           setShowDevServerModal(false);
           setShowWebviewModal(false);
           setShowReleaseModal(false);
           setShowSources(false);
+          setShowTrendingModal(false);
           return;
         }
       }
@@ -401,6 +404,9 @@ function generateRandomCardTitle(count: number): string {
       } else if (key === 'e') {
         e.preventDefault();
         setShowSources(v => !v);
+      } else if (key === 'h') {
+        e.preventDefault();
+        setShowTrendingModal(v => !v);
       } else if (key === 'z') {
         e.preventDefault();
         onToggleImmersive?.();
@@ -416,7 +422,7 @@ function generateRandomCardTitle(count: number): string {
     return () => window.removeEventListener('keydown', handler);
   }, [
     editingCard, showHelp, focusNewCard, showRepoModal, showDevServerModal,
-    showWebviewModal, showReleaseModal, showSources, activeBoard,
+    showWebviewModal, showReleaseModal, showSources, showTrendingModal, activeBoard,
     handleToggleLayoutMode, onToggleImmersive
   ]);
 
@@ -485,6 +491,7 @@ function generateRandomCardTitle(count: number): string {
           onOpenWebview={() => setShowWebviewModal(v => !v)}
           onOpenReleaseApproval={() => setShowReleaseModal(v => !v)}
           onOpenSources={() => setShowSources(v => !v)}
+          onOpenTrending={() => setShowTrendingModal(v => !v)}
           showSidebar={showSidebar}
           onToggleSidebar={() => setShowSidebar(v => !v)}
           showTimeline={showTimeline}
@@ -603,6 +610,16 @@ function generateRandomCardTitle(count: number): string {
           cards={cards}
           onClose={() => setShowReleaseModal(false)}
         />
+      )}
+      {showTrendingModal && activeBoard && (
+        <ErrorBoundary fallbackTitle="全网热点发现弹窗渲染遇到异常" onReset={() => setShowTrendingModal(false)}>
+          <TrendingHubModal
+            boardId={activeBoard.id}
+            boardTitle={activeBoard.title}
+            onClose={() => setShowTrendingModal(false)}
+            onCardCreated={() => refresh()}
+          />
+        </ErrorBoundary>
       )}
       <BoardChatDrawer boardId={activeBoard?.id ?? null} />
     </div>
