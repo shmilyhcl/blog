@@ -34,6 +34,7 @@ import { generatePullRequestDetails } from '../services/pullRequestService';
 import { sendLarkCardBroadcast } from '../services/larkBroadcastService';
 import { getCardComments, addCommentToCard, removeCardComment } from '../services/larkCommentService';
 import { createReleaseApproval, listReleaseApprovals } from '../services/larkApprovalService';
+import { notifyFeishu } from '../integrations/notify';
 
 const router = express.Router();
 
@@ -393,10 +394,55 @@ router.post('/:boardId/sprints/:id/complete', (req, res) => {
   if (!existing) return res.status(404).json({ error: 'Not found' });
   completeSprint(req.params.id);
   const sprint = getSprint(req.params.id);
+
+  // Send sprint completed notification
+  try {
+    const stats = getBoardStats(req.params.boardId);
+    const sprintStat = stats.sprints?.find((s: any) => s.id === req.params.id);
+    const total = sprintStat?.total ?? 0;
+    const done = sprintStat?.done ?? 0;
+    void notifyFeishu(`迭代已收官完成：${sprint.title || 'Sprint'}`, [
+      `**迭代目标:** ${sprint.goal || '无'}`,
+      `**交付完成度:** ${total > 0 ? Math.round((done / total) * 100) : 100}% (${done}/${total} 张卡片完成)`,
+      '所有成果已在看板沉淀，可开始复盘。',
+    ], { success: true });
+  } catch {}
+
   res.json({ sprint });
 });
 
-// ─── Stats ───────────────────────────────────────────────────────────────
+// ─── Daily Digest & Stats ───────────────────────────────────────────────
+
+router.post('/:boardId/daily-digest', async (req, res) => {
+  const boards = listBoards();
+  const board = boards.find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+  const cards = listCards(board.id);
+  const today = new Date().toISOString().slice(0, 10);
+  const completedToday = cards.filter(c => c.status === 'done' && (c.updated_at || '').startsWith(today));
+  const inProgress = cards.filter(c => c.status === 'in_progress');
+  const blocked = cards.filter(c => c.status !== 'done' && checkCardDependencies(c.id).blocked);
+
+  const lines = [
+    `**今日已交付:** ${completedToday.length} 张卡片`,
+    `**当前进行中:** ${inProgress.length} 张卡片`,
+    `**前置受阻卡片:** ${blocked.length} 张卡片`,
+  ];
+  if (blocked.length > 0) {
+    lines.push(`**受阻明细:** ${blocked.map(b => b.title).slice(0, 5).join('、')}`);
+  }
+
+  const sent = await notifyFeishu(`看板每日晨报摘要：${board.title}`, lines, { success: true });
+  res.json({
+    ok: true,
+    sent,
+    stats: {
+      completedToday: completedToday.length,
+      inProgress: inProgress.length,
+      blocked: blocked.length,
+    },
+  });
+});
 
 router.get('/:boardId/stats', (req, res) => {
   const stats = getBoardStats(req.params.boardId);

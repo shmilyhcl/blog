@@ -462,6 +462,12 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         acceptanceSummary: delivery.acceptanceSummary,
         report: delivery.report,
       });
+      void notifyFeishu(`卡片验收通过并交付：${card.title}`, [
+        `**卡片:** ${card.title}`,
+        `**交付总结:** ${verdict.summary || '所有验收标准均已达成并通过验证'}`,
+        `**代码变动:** ${delivery.commitSha ? `Commit \`${delivery.commitSha.slice(0, 8)}\`` : '已生成本地修改'}`,
+        '已在看板标记为 done。',
+      ], { success: true });
     } else {
       const passCount = verdict.results.filter(r => r.passed).length;
       const failSummary = `⚠️ 验收 ${passCount}/${verdict.results.length} 条达标：${verdict.failedCriteria.join('；').slice(0, 300)}`;
