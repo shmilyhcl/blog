@@ -262,6 +262,7 @@ export interface Card {
   acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string; overridden?: boolean }> | null;
   due_date?: string | null;        // ISO 8601 string or date string (e.g. from Feishu task due_time)
   order_index: number;
+  depends_on?: string[] | null;
   archived_at?: string | null;
   deleted_at?: string | null;
   created_at: string;

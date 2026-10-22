@@ -230,6 +230,7 @@ export function initDb() {
       verify_command TEXT,
       due_date TEXT,
       order_index INTEGER DEFAULT 0,
+      depends_on TEXT,
       archived_at TEXT,
       deleted_at TEXT,
       created_at TEXT NOT NULL,
@@ -461,6 +462,9 @@ export function initDb() {
   } catch (error) { /* already exists */ }
   try {
     db.exec('ALTER TABLE cards ADD COLUMN due_date TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN depends_on TEXT');
   } catch (error) { /* already exists */ }
   try {
     db.exec('ALTER TABLE cron_schedules ADD COLUMN board_id TEXT');
@@ -1420,6 +1424,7 @@ export function getCard(id: string): any | undefined {
     acceptance_results: (() => { try { return r.acceptance_results ? JSON.parse(r.acceptance_results) : null; } catch { return null; } })(),
     verify_command: r.verify_command || null,
     due_date: r.due_date || null,
+    depends_on: (() => { try { return JSON.parse(r.depends_on || '[]'); } catch { return []; } })(),
   };
 }
 
@@ -1446,6 +1451,7 @@ export function listCards(boardId: string, filter?: { archived?: boolean; trash?
     acceptance_results: r.acceptance_results ? (() => { try { return JSON.parse(r.acceptance_results); } catch { return null; } })() : null,
     verify_command: r.verify_command || null,
     due_date: r.due_date || null,
+    depends_on: (() => { try { return JSON.parse(r.depends_on || '[]'); } catch { return []; } })(),
     archived_at: r.archived_at || null,
     deleted_at: r.deleted_at || null,
   }));
@@ -1524,6 +1530,11 @@ export function updateCard(id: string, patch: {
     fields.push('acceptance_results = ?');
     values.push(Array.isArray(ar) && ar.length ? JSON.stringify(ar) : null);
   }
+  if ((patch as any).depends_on !== undefined) {
+    const deps = (patch as any).depends_on;
+    fields.push('depends_on = ?');
+    values.push(Array.isArray(deps) ? JSON.stringify(deps) : (deps || '[]'));
+  }
   if (fields.length === 0) return;
   fields.push('updated_at = ?');
   values.push(new Date().toISOString());
@@ -1547,6 +1558,79 @@ export function bulkUpdateCardsLayout(items: Array<{ id: string; grid_x: number;
     }
   });
   tx(items);
+}
+
+export function checkCardDependencies(cardId: string): {
+  blocked: boolean;
+  blockingCards: Array<{ id: string; title: string; status: string }>;
+} {
+  const card = getCard(cardId);
+  if (!card) return { blocked: false, blockingCards: [] };
+  const depIds: string[] = Array.isArray(card.depends_on) ? card.depends_on : [];
+  if (depIds.length === 0) return { blocked: false, blockingCards: [] };
+
+  const localDb = initDb();
+  const placeholders = depIds.map(() => '?').join(',');
+  const depCards = localDb.prepare(`SELECT id, title, status FROM cards WHERE id IN (${placeholders})`).all(...depIds) as Array<{ id: string; title: string; status: string }>;
+
+  const blockingCards = depCards.filter(c => c.status !== 'done');
+  return {
+    blocked: blockingCards.length > 0,
+    blockingCards,
+  };
+}
+
+export function bulkUpdateCardsAction(
+  boardId: string,
+  input: {
+    cardIds: string[];
+    action: 'move_status' | 'move_sprint' | 'archive' | 'unarchive' | 'trash' | 'delete';
+    status?: string;
+    sprintId?: string | null;
+  }
+): { affected: number } {
+  if (!input.cardIds || input.cardIds.length === 0) return { affected: 0 };
+  const localDb = initDb();
+  let affected = 0;
+
+  const tx = localDb.transaction(() => {
+    const now = new Date().toISOString();
+    const placeholders = input.cardIds.map(() => '?').join(',');
+
+    switch (input.action) {
+      case 'move_status':
+        if (!input.status) throw new Error('status is required for move_status action');
+        localDb.prepare(`UPDATE cards SET status = ?, updated_at = ? WHERE board_id = ? AND id IN (${placeholders})`)
+          .run(input.status, now, boardId, ...input.cardIds);
+        break;
+      case 'move_sprint':
+        localDb.prepare(`UPDATE cards SET sprint_id = ?, updated_at = ? WHERE board_id = ? AND id IN (${placeholders})`)
+          .run(input.sprintId || null, now, boardId, ...input.cardIds);
+        break;
+      case 'archive':
+        localDb.prepare(`UPDATE cards SET archived_at = ?, updated_at = ? WHERE board_id = ? AND id IN (${placeholders})`)
+          .run(now, now, boardId, ...input.cardIds);
+        break;
+      case 'unarchive':
+        localDb.prepare(`UPDATE cards SET archived_at = NULL, updated_at = ? WHERE board_id = ? AND id IN (${placeholders})`)
+          .run(now, boardId, ...input.cardIds);
+        break;
+      case 'trash':
+        localDb.prepare(`UPDATE cards SET deleted_at = ?, updated_at = ? WHERE board_id = ? AND id IN (${placeholders})`)
+          .run(now, now, boardId, ...input.cardIds);
+        break;
+      case 'delete':
+        localDb.prepare(`DELETE FROM card_checklist WHERE card_id IN (${placeholders})`).run(...input.cardIds);
+        localDb.prepare(`DELETE FROM cards WHERE board_id = ? AND id IN (${placeholders})`).run(boardId, ...input.cardIds);
+        break;
+      default:
+        throw new Error(`Unsupported bulk action: ${input.action}`);
+    }
+    affected = input.cardIds.length;
+  });
+
+  tx();
+  return { affected };
 }
 
 // ─── Sprints ─────────────────────────────────────────────────────────────
@@ -1677,19 +1761,70 @@ export function completeSprint(id: string): void {
 export function getBoardStats(board_id: string): any {
   const localDb = initDb();
   const statusRows = localDb.prepare(
-    'SELECT status, COUNT(*) as count FROM cards WHERE board_id = ? GROUP BY status'
+    'SELECT status, COUNT(*) as count FROM cards WHERE board_id = ? AND deleted_at IS NULL GROUP BY status'
   ).all(board_id) as any[];
   const byStatus: Record<string, number> = { backlog: 0, todo: 0, in_progress: 0, review: 0, done: 0 };
   for (const r of statusRows) byStatus[r.status] = r.count;
+
+  // Calculate Average Cycle Time (from created_at to updated_at when status='done')
+  const doneCards = localDb.prepare(`
+    SELECT created_at, updated_at FROM cards
+    WHERE board_id = ? AND status = 'done' AND deleted_at IS NULL
+  `).all(board_id) as Array<{ created_at: string; updated_at: string }>;
+
+  let totalCycleHours = 0;
+  for (const c of doneCards) {
+    const diff = Math.max(0, new Date(c.updated_at).getTime() - new Date(c.created_at).getTime());
+    totalCycleHours += diff / 3600000;
+  }
+  const avgCycleTimeHours = doneCards.length > 0 ? Math.round((totalCycleHours / doneCards.length) * 10) / 10 : 0;
+
+  // 7-day throughput (done cards updated within last 7 days)
+  const sevenDaysAgo = new Date(Date.now() - 7 * 86400000).toISOString();
+  const throughputRow = localDb.prepare(`
+    SELECT COUNT(*) as c FROM cards
+    WHERE board_id = ? AND status = 'done' AND updated_at >= ? AND deleted_at IS NULL
+  `).get(board_id, sevenDaysAgo) as { c: number };
+  const throughputPast7Days = throughputRow?.c || 0;
+
+  // Blocked cards count
+  const nonDoneCards = listCards(board_id);
+  let blockedCardsCount = 0;
+  for (const c of nonDoneCards) {
+    if (c.status !== 'done' && checkCardDependencies(c.id).blocked) {
+      blockedCardsCount++;
+    }
+  }
+
+  // Acceptance pass rate
+  const accHistory = localDb.prepare(`
+    SELECT passed FROM card_acceptance_history WHERE card_id IN (
+      SELECT id FROM cards WHERE board_id = ?
+    )
+  `).all(board_id) as Array<{ passed: number }>;
+  const passedCount = accHistory.filter(h => !!h.passed).length;
+  const acceptancePassRate = accHistory.length > 0 ? Math.round((passedCount / accHistory.length) * 100) : 100;
+
   const sprints = listSprints(board_id);
   const sprintStats = sprints.map((s: any) => {
-    const total = (localDb.prepare('SELECT COUNT(*) as c FROM cards WHERE sprint_id = ?').get(s.id) as any).c;
-    const done = (localDb.prepare('SELECT COUNT(*) as c FROM cards WHERE sprint_id = ? AND status = ?').get(s.id, 'done') as any).c;
+    const total = (localDb.prepare('SELECT COUNT(*) as c FROM cards WHERE sprint_id = ? AND deleted_at IS NULL').get(s.id) as any).c;
+    const done = (localDb.prepare('SELECT COUNT(*) as c FROM cards WHERE sprint_id = ? AND status = ? AND deleted_at IS NULL').get(s.id, 'done') as any).c;
     const progress = total === 0 ? 0 : done / total;
     const remaining_days = s.end_date ? Math.max(0, Math.ceil((new Date(s.end_date).getTime() - Date.now()) / 86400000)) : null;
     return { ...s, total, done, progress, remaining_days };
   });
-  return { byStatus, sprints: sprintStats };
+
+  return {
+    byStatus,
+    sprints: sprintStats,
+    metrics: {
+      avgCycleTimeHours,
+      throughputPast7Days,
+      blockedCardsCount,
+      acceptancePassRate,
+      totalCompleted: doneCards.length,
+    },
+  };
 }
 
 // ─── Card Checklist ─────────────────────────────────────────────────────

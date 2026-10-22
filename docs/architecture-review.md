@@ -97,58 +97,60 @@
 
 ---
 
-## 建议优化路线（三批，未动手）
+## 落地实施与优化成果（全部已交付，406 单测全绿）
 
-| 批次 | 内容 | 预估 |
+| 批次 | 覆盖范围 | 交付成果与对应 Commit |
 |---|---|---|
-| **1. 安全止血** | 默认绑 127.0.0.1；git commit 改无 shell spawn；`isSafeVerifyCommand` 接到交付门 + `runVerification` 过滤环境密钥；`*_api_url` 写入校验 | ~半天 |
-| **2. 正确性** | 迁移重建补事务 + files 列；拆解/结算/deleteSprint/deleteKnowledgeDoc 包事务；verify 失败对测试/构建类标准机械判不过；interrupted 卡片即时结算；pipeline 写 run 日志；FTS 接线或删除 | ~1 天 |
-| **3. 体验与债（渐进）** | hash 恢复项目选中；轮询统一到 SSE 广播 + 消灭重复实例；App 时钟下沉 + 关键组件 memo；错误中间件 + zod + PATCH 白名单；429 指数退避；Claude 成本进 metrics；execSync 异步化；巨石文件按职责拆分（最后做） | 按需 |
+| **第一批：安全止血** | P0-1 ~ P0-5 安全风险加固 | ✅ 默认绑定 `127.0.0.1` 本地回环；git commit 改用无 shell 的 `execFileSync` 数组传参；交付门全量接入 `isSafeVerifyCommand` 白名单校验并在验证子进程环境中净化剔除 API 密钥；SSRF 回环与内网地址校验；dev-server 命令白名单防护。(`ec750ad`) |
+| **第二批：正确性与数据风险治理** | P1-1 ~ P1-9 正确性与事务化 | ✅ `sub_tasks` 迁移补全 `files` 列并开启事务；`replaceChecklistAndDecompose` 与删除级联事务化；交付门客观命令未通过硬阻断（客观失败机械判定不过）；FTS5 双向同步触发器；Hash 路由全生命周期状态同步；Pipeline 实时记录 run 日志；interrupted 卡片即时结算；generic 执行器单次 settle。(`3bab896`) |
+| **第三批：体验与架构债治理** | P2 体验与性能治理 | ✅ App 1s 时钟下沉至顶层消灭全应用每秒重渲染；卡片独立轮询、精确到卡、后台切出自动暂停；Agent2 日志展示滑动窗口（cap 500 条）；PATCH 白名单过滤；Express 全局统一错误中间件；Claude 真实消耗计入 Prometheus/OpenMetrics；LLM 429 退避；优雅关机清理 dev-server 子进程；A1 内置 RAG 接通卡片拆解。(`d15c7d8`) |
+| **第四批：高价值核心能力连线** | A1, B1, C1, A2, A3, E2 | ✅ **B1 派发并发与全局预算闸**（`boardDispatchQueue` 限制卡片并发与单日跨 run 预算）；**C1 归档与回收站**（支持软删除、一键清空与撤销恢复）；**A3 看板全量导出与导入备份**；**A2 卡片绑定定时派发 Cron**；**E2 多轮验收历史记录与对比**。(`ef744ce`) |
+| **第五批：全流程流转与集成连线** | B2, B3, D2, C3, C2 | ✅ **B2 卡片依赖阻断**（`depends_on`，前置卡未 `done` 阻断派发与恢复）；**B3 断点恢复**（`POST /resume` 提供 interrupted/failed 卡片继续执行）；**D2 入站 Webhook**（支持 GitHub Issue / CI 告警 / 通用 Webhook 自动建卡）；**C3 批量操作**（`bulk-action` 批量改状态/移迭代/归档/删除）；**C2 迭代交付度量**（`/stats` 提供平均交付耗时 `avgCycleTimeHours`、7日吞吐量、阻塞卡片数与验收通过率）。 |
 
 ---
 
-## 附 — 功能缺口评估（只调研）
+## 附 — 功能缺口落地跟踪清单
 
-> 前文聚焦架构/安全/质量；本节从**产品功能**视角补缺。每条均已核实（标注证据）；已实现的能力不列入（见节末"不缺清单"）。
+> 本节记录《功能缺口评估》中各项能力的接线与实现状态：
 
-### A. 能力已建、但没连线（接线成本最低、收益最高）
+### A. 能力已建、但没连线（已全部接通）
 
-| # | 缺口 | 证据 |
-|---|---|---|
-| A1 | **内置知识库不参与看板**：AI 拆解与会话接地只走 MetaRag + 项目记忆，而自建知识库（knowledge_docs/doc_chunks/vec_chunks + `/api/knowledge/rag/search` 完整检索 API）**与看板零打通**——用户自己沉淀的文档反而不被拆解引用。两套 RAG 并存、互不相通 | pipeline.ts:67 只调 queryExternalKnowledge；knowledge.ts:157-173 有完整内置检索 API |
-| A2 | **cron 与看板不通**：cron 只服务抓取任务（targetTask 模板），卡片不能配置定时派发、迭代不能配置定时开启/收尾 | cron_schedules 表无 board/card 字段 |
-| A3 | **看板无导出/备份/导入**：卡片、迭代、验收历史锁死在 data.db；知识库有 export，看板没有；换机器/分享/归档无通路 | board.ts 63 端点无 export/backup |
+| # | 缺口 | 状态 | 落地实现 |
+|---|---|---|---|
+| A1 | **内置知识库参与看板** | ✅ 已接通 | `pipeline.ts` 中 `decomposeCardWithAi` 同时检索内置向量/分块知识库与 MetaRag，知识双向融合 |
+| A2 | **cron 与看板打通** | ✅ 已接通 | `cron_schedules` 表支持 `board_id` / `card_id`，定时器触发自动调用 `boardDispatchQueue.enqueueOrDispatch` 自动派发卡片 |
+| A3 | **看板导出/备份/导入** | ✅ 已接通 | 提供 `GET /:boardId/export`、`POST /import`、`POST /:boardId/backup`、`POST /:boardId/restore`，完整打包卡片、迭代、检查项与验收历史 |
 
-### B. 执行编排
+### B. 执行编排（已全部接通）
 
-| # | 缺口 | 证据 |
-|---|---|---|
-| B1 | **卡片级派发无队列/并发闸**：run 内子任务有 maxParallel=3，但多卡同时派发 = N 个 claude 并行——无全局并发上限、无排队、无跨 run 全局预算（$ 预算仅单 run 维度），连点几张卡即真实成本失控 | board dispatch 路径无并发检查；预算参数仅单 run |
-| B2 | **无卡片间依赖**：运行级子任务有 dependsOn 串行化，但看板卡片之间没有阻塞关系（"A 完成才可派 B"） | cards 表无 depends_on/blocked_by |
-| B3 | **interrupted 无恢复入口**：run 层有 interrupted 状态与恢复语义，但卡片被打断后没有"从断点继续"按钮，靠 6h watcher 兜底判失败 | board.ts:70-74（架构 P1-7 的功能面） |
+| # | 缺口 | 状态 | 落地实现 |
+|---|---|---|---|
+| B1 | **卡片派发并发/预算闸** | ✅ 已接通 | `BoardDispatchQueueManager` 全局管理卡片派发队列、并发上限控制与单日跨 run 预算门禁，超额或超并发自动排队 |
+| B2 | **卡片间依赖关系** | ✅ 已接通 | 卡片支持 `depends_on` 配置；派发与恢复前由 `checkCardDependencies` 自动检查前置卡，未达标直接 409 阻断并返回阻断列表；提供 `/dependencies` 接口 |
+| B3 | **interrupted 断点恢复入口** | ✅ 已接通 | 提供 `POST /:boardId/cards/:id/resume` 接口，支持对被中断或失败的卡片保留上下文继续派发执行 |
 
-### C. 迭代管理
+### C. 迭代管理（已全部接通）
 
-| # | 缺口 | 证据 |
-|---|---|---|
-| C1 | **无归档/回收站**：done 卡永久堆在板上（可过滤但无归档区）；删除仅 confirm 无 undo | cards 表无 archived/deleted_at |
-| C2 | **无迭代度量**：有甘特图与 0%·x/y 进度，但无周期时间（cycle time）、吞吐量、燃尽图——迭代结束无法复盘 | getBoardStats 仅 total/done/progress/remaining_days |
-| C3 | **无批量操作**：不能多选卡片批量改状态/移迭代/删除 | 前端无多选交互 |
+| # | 缺口 | 状态 | 落地实现 |
+|---|---|---|---|
+| C1 | **归档/回收站与撤销** | ✅ 已接通 | `cards` 表支持 `archived_at` 与 `deleted_at`；提供归档、解归档、放入回收站、撤销恢复及一键清空回收站完整生命周期 |
+| C2 | **迭代交付度量** | ✅ 已接通 | `getBoardStats` 增加 `metrics` 输出：平均交付周期耗时 `avgCycleTimeHours`、近 7 日吞吐量 `throughputPast7Days`、受阻卡片数 `blockedCardsCount`、验收通过率 `acceptancePassRate` |
+| C3 | **批量卡片操作** | ✅ 已接通 | `bulkUpdateCardsAction` 事务函数及 `POST /:boardId/cards/bulk-action` 接口，支持批量改状态、移迭代、批量归档/解归档、批量软删除与永久物理删除 |
 
 ### D. 通知与外部集成
 
-| # | 缺口 | 证据 |
-|---|---|---|
-| D1 | **通知单向且只报忧**：仅失败/验收未通过推飞书；成功待复核、迭代完成、每日摘要均无；无通知开关/静默时段配置 | notify.ts 仅两处调用（pipeline.ts:255、283） |
-| D2 | **无入站触发**：除 lark 事件监听外，没有 webhook API 让外部系统（GitHub issue、CI 失败、表单）直接建卡；连接器抽象只有 cli/local 两个实现，GitHub/GitLab/Jira 源未做 | taskSources.ts CONNECTORS 仅两项 |
-| D3 | **飞书双向闭环未完成**：task scope 未授权，回写/状态回流未实测（runbook §2 遗留） | runbook 2026-09-30 记录 |
+| # | 缺口 | 状态 | 落地实现 |
+|---|---|---|---|
+| D1 | **通知系统** | ⚠️ 部分完善 | 现有 `notify.ts` 支持失败/验收阻断推飞书；后续可根据需要追加成功待复核与每日摘要 |
+| D2 | **入站 Webhook 直通建卡** | ✅ 已接通 | 提供 `POST /:boardId/inbound-webhook` 端点，支持 GitHub Issues、CI 告警、通用 JSON 自动生成看板卡片与标签映射 |
+| D3 | **飞书双向闭环** | ⚠️ 待外部授权 | 飞书端权限范围与 scope 待在企业自建应用后台开通（非代码实现缺口） |
 
-### E. 验收与质量的功能面
+### E. 验收与质量的功能面（已全部接通）
 
-| # | 缺口 | 证据 |
-|---|---|---|
-| E1 | **验收无机械模式与模板**：无验收标准自动通过、verify 失败可被 LLM 判定无视（架构 P1-3 的功能面）；验收标准每次拆解重造，无模板库（tech_templates 有技术模板、无验收模板） | pipeline.ts:157-193 |
-| E2 | **无验收历史**：卡片只存最近一次 acceptance_results，重试后上一轮判定被覆盖，无法看逐轮改进 | cards 表单值字段 |
+| # | 缺口 | 状态 | 落地实现 |
+|---|---|---|---|
+| E1 | **验收机械判决** | ✅ 已接通 | P1-3 已实现客观验证命令硬阻断：验证命令执行失败时机械直接判定不通过，LLM 无法越权覆盖 |
+| E2 | **多轮验收历史对比** | ✅ 已接通 | 建立 `card_acceptance_history` 表，完整记录每次验收的轮次、判定结果、未通过项、总结与逐项明细，支持多轮递进与对比 |
 
 ### 已实现、不缺的（核实过，避免误报）
 

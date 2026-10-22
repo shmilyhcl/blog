@@ -5,7 +5,7 @@ import {
   createBoard, listBoards, updateBoard, deleteBoard, reorderBoards,
   createCard, listCards, getCard, updateCard, deleteCard, bulkUpdateCardsLayout,
   archiveCard, unarchiveCard, trashCard, restoreCard, emptyTrash,
-  exportBoardData, importBoardData,
+  exportBoardData, importBoardData, checkCardDependencies, bulkUpdateCardsAction,
   createSprint, listSprints, getSprint, updateSprint, deleteSprint,
   activateSprint, completeSprint, getBoardStats,
   createChecklistItem, listChecklistItems, updateChecklistItem, deleteChecklistItem,
@@ -287,10 +287,26 @@ router.post('/:boardId/cards/bulk-update-layout', (req, res) => {
   res.json({ ok: true });
 });
 
+router.post('/:boardId/cards/bulk-action', (req, res) => {
+  const { cardIds, action, status, sprintId } = req.body || {};
+  if (!Array.isArray(cardIds) || cardIds.length === 0) {
+    return res.status(400).json({ error: 'cardIds array is required' });
+  }
+  if (!action || typeof action !== 'string') {
+    return res.status(400).json({ error: 'action is required' });
+  }
+  try {
+    const result = bulkUpdateCardsAction(req.params.boardId, { cardIds, action: action as any, status, sprintId });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 const CARD_ALLOWED_PATCH_KEYS = new Set([
   'title', 'description', 'sprint_id', 'status', 'priority', 'tags',
   'due_date', 'acceptance', 'verify_command', 'agent_status', 'agent_summary',
-  'order_index', 'grid_x', 'grid_y', 'grid_w', 'grid_h', 'external_url'
+  'order_index', 'grid_x', 'grid_y', 'grid_w', 'grid_h', 'external_url', 'depends_on'
 ]);
 
 router.patch('/:boardId/cards/:id', (req, res) => {
@@ -489,6 +505,15 @@ router.post('/:boardId/cards/:id/cancel-queue', (req, res) => {
   res.json({ ok: true });
 });
 
+router.get('/:boardId/cards/:id/dependencies', (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  const status = checkCardDependencies(req.params.id);
+  res.json(status);
+});
+
 router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
   const boards = listBoards();
   const board = boards.find(b => b.id === req.params.boardId);
@@ -496,6 +521,16 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
   const card = getCard(req.params.id);
   if (!card || card.board_id !== req.params.boardId) {
     return res.status(404).json({ error: 'card not found' });
+  }
+
+  // B2: Check card dependencies before dispatching
+  const depCheck = checkCardDependencies(card.id);
+  if (depCheck.blocked) {
+    const blockers = depCheck.blockingCards.map(b => `【${b.title}】(${b.status})`).join('、');
+    return res.status(409).json({
+      error: `卡片依赖未达成，无法派发。未完成的前置卡片: ${blockers}`,
+      blockingCards: depCheck.blockingCards,
+    });
   }
 
   // Executor: optional body param; defaults to 'claude' (deep pipeline).
@@ -520,6 +555,109 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
+});
+
+// B3: Resume an interrupted or failed card execution
+router.post('/:boardId/cards/:id/resume', async (req, res) => {
+  const boards = listBoards();
+  const board = boards.find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+
+  // Must not be currently active
+  if (card.agent_status === 'running') {
+    return res.status(400).json({ error: 'Card is already running' });
+  }
+
+  // B2: Check card dependencies before resuming
+  const depCheck = checkCardDependencies(card.id);
+  if (depCheck.blocked) {
+    const blockers = depCheck.blockingCards.map(b => `【${b.title}】(${b.status})`).join('、');
+    return res.status(409).json({
+      error: `卡片依赖未达成，无法恢复派发。未完成的前置卡片: ${blockers}`,
+      blockingCards: depCheck.blockingCards,
+    });
+  }
+
+  const executor = ['claude', 'codex', 'pi'].includes(req.body?.executor) ? req.body.executor : 'claude';
+  const assetsRoot = process.env.ASSETS_DIR
+    ? path.resolve(process.env.ASSETS_DIR)
+    : path.resolve(process.cwd(), 'agent-projects');
+  const workingDir = req.body?.workingDir || board.working_dir || assetsRoot;
+
+  try {
+    // Re-dispatch with existing context preserved
+    const outcome = await boardDispatchQueue.enqueueOrDispatch({
+      boardId: req.params.boardId,
+      cardId: req.params.id,
+      executor,
+      workingDir,
+    });
+    res.json({ ...outcome, resumed: true });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// D2: Inbound Webhook for automated card creation (GitHub / CI alerts / Generic)
+router.post('/:boardId/inbound-webhook', (req, res) => {
+  const boards = listBoards();
+  const board = boards.find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+
+  let title = '';
+  let description = '';
+  let source = 'webhook';
+  let externalRef: string | null = null;
+  let externalUrl: string | null = null;
+  let tags: string[] = ['webhook'];
+
+  // 1. Detect GitHub Issues Webhook
+  if (req.headers['x-github-event'] === 'issues' && req.body?.issue) {
+    const issue = req.body.issue;
+    title = issue.title;
+    description = issue.body || '';
+    source = 'github';
+    externalRef = String(issue.number);
+    externalUrl = issue.html_url;
+    tags = ['github', ...(issue.labels || []).map((l: any) => l.name)];
+  } else if (req.body?.alert) {
+    // 2. Monitoring / CI Alert Webhook
+    title = req.body.alert;
+    description = req.body.message || '';
+    source = 'ci-alert';
+    externalUrl = req.body.url || null;
+    tags = ['alert', 'ci'];
+  } else {
+    // 3. Generic JSON Payload
+    title = req.body?.title;
+    description = req.body?.description || '';
+    source = req.body?.source || 'webhook';
+    externalRef = req.body?.external_ref || null;
+    externalUrl = req.body?.external_url || null;
+    tags = Array.isArray(req.body?.tags) ? req.body.tags : ['webhook'];
+  }
+
+  if (!title || typeof title !== 'string') {
+    return res.status(400).json({ error: 'Missing required card title in webhook payload' });
+  }
+
+  const cardId = createCard({
+    board_id: req.params.boardId,
+    title,
+    description,
+    status: 'backlog',
+    tags,
+    source,
+    external_ref: externalRef,
+    external_url: externalUrl,
+  });
+
+  const card = getCard(cardId);
+  res.status(201).json({ message: 'Card successfully created via inbound webhook', card });
 });
 
 router.post('/:boardId/cards/:id/schedule', (req, res) => {
