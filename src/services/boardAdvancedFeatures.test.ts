@@ -19,13 +19,13 @@ describe('Board Advanced Features: B2, B3, D2, C3, C2', () => {
     sqlite = await import('../db/sqlite');
     sqlite.initDb();
 
+    const boardRoutesMod = await import('../routes/board');
     const { boardDispatchQueue } = await import('./boardDispatchQueue');
     boardDispatchQueue._resetForTest();
     boardDispatchQueue.setExecutor(async (item) => {
       return { runId: `run-${item.cardId}`, executor: item.executor };
     });
 
-    const boardRoutesMod = await import('../routes/board');
     const app = express();
     app.use(express.json());
     app.use('/api/boards', boardRoutesMod.default);
