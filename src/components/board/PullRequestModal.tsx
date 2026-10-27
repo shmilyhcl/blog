@@ -17,6 +17,8 @@ interface PRData {
   compareUrl?: string;
   remoteUrl?: string;
   filesChanged: string[];
+  /** Present when the request asked for real `gh pr create` creation */
+  creation?: { attempted: boolean; created: boolean; prUrl?: string; error?: string };
 }
 
 export default function PullRequestModal({ board, card, onClose }: Props) {
@@ -27,20 +29,33 @@ export default function PullRequestModal({ board, card, onClose }: Props) {
   const [editableBody, setEditableBody] = useState('');
   const [copiedAll, setCopiedAll] = useState(false);
   const [copiedBody, setCopiedBody] = useState(false);
+  const [creating, setCreating] = useState(false);
 
-  const fetchPR = async (base = baseBranch) => {
-    setLoading(true);
+  const fetchPR = async (base = baseBranch, opts?: { create?: boolean }) => {
+    if (opts?.create) setCreating(true); else setLoading(true);
     try {
       const res = await fetch(`/api/boards/${board.id}/cards/${card.id}/generate-pr`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ baseBranch: base }),
+        body: JSON.stringify(opts?.create
+          ? { baseBranch: base, create: true, title: editableTitle, body: editableBody }
+          : { baseBranch: base }),
       });
       const data = await res.json();
       if (res.ok && data.ok) {
-        setPrData(data);
-        setEditableTitle(data.prTitle);
-        setEditableBody(data.prBody);
+        if (opts?.create) {
+          // Keep the user-edited title/body — only merge the creation outcome.
+          setPrData(prev => (prev ? { ...prev, creation: data.creation } : data));
+          if (data.creation?.created) {
+            showToast(data.creation.prUrl ? `PR 已创建：${data.creation.prUrl}` : 'PR 已创建', 'success');
+          } else {
+            showToast(data.creation?.error || 'gh 创建 PR 失败，可改用网页链接发起', 'error');
+          }
+        } else {
+          setPrData(data);
+          setEditableTitle(data.prTitle);
+          setEditableBody(data.prBody);
+        }
       } else {
         showToast(data.error || '生成 PR 内容失败', 'error');
       }
@@ -48,6 +63,7 @@ export default function PullRequestModal({ board, card, onClose }: Props) {
       showToast(`网络异常: ${e?.message || e}`, 'error');
     } finally {
       setLoading(false);
+      setCreating(false);
     }
   };
 
@@ -190,11 +206,18 @@ export default function PullRequestModal({ board, card, onClose }: Props) {
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between">
-          <div className="text-[11px] text-slate-500">
-            {prData?.remoteUrl ? `远端: ${prData.remoteUrl}` : '本地 Git 仓库'}
+        <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+          <div className="text-[11px] text-slate-500 min-w-0">
+            {prData?.creation && !prData.creation.created ? (
+              <span className="text-red-600 block truncate" title={prData.creation.error}>
+                gh 创建失败：{prData.creation.error}
+              </span>
+            ) : null}
+            <span className="block truncate">
+              {prData?.remoteUrl ? `远端: ${prData.remoteUrl}` : '本地 Git 仓库'}
+            </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={handleCopyAll}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-xs font-medium transition-colors"
@@ -203,23 +226,41 @@ export default function PullRequestModal({ board, card, onClose }: Props) {
               <span>{copiedAll ? '已复制完整 PR' : '复制完整 PR'}</span>
             </button>
 
-            {prData?.compareUrl ? (
+            {prData?.creation?.created && prData.creation.prUrl ? (
               <a
-                href={prData.compareUrl}
+                href={prData.creation.prUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-medium transition-colors shadow-xs"
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-xs font-medium transition-colors shadow-xs"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
-                <span>一键在远端发起 PR</span>
+                <span>查看已创建的 PR</span>
               </a>
             ) : (
-              <button
-                onClick={onClose}
-                className="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-medium transition-colors"
-              >
-                完成
-              </button>
+              <>
+                <button
+                  onClick={() => fetchPR(baseBranch, { create: true })}
+                  disabled={creating || loading || !prData}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium transition-colors"
+                  title="在卡片工作目录用 gh pr create 直接创建（需已安装并登录 gh，分支已推送）"
+                >
+                  {creating
+                    ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    : <GitPullRequest className="w-3.5 h-3.5" />}
+                  <span>{creating ? '创建中…' : 'gh 直接创建 PR'}</span>
+                </button>
+                {prData?.compareUrl ? (
+                  <a
+                    href={prData.compareUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-medium transition-colors shadow-xs"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>一键在远端发起 PR</span>
+                  </a>
+                ) : null}
+              </>
             )}
           </div>
         </div>

@@ -1,0 +1,28 @@
+# Never bake secrets or local state into the image
+.env
+.env.*
+*.local
+
+# Local runtime state (mounted as volumes in compose)
+node_modules
+dist
+data
+data.db
+data.db-*
+data-*.db*
+uploads
+agent-projects
+
+# Repo meta / docs / tests — not needed at runtime
+.git
+.github
+docs
+test
+*.test.ts
+*.test.tsx
+vitest.*.config.ts
+coverage
+
+# OS / editor noise
+.DS_Store
+*.log

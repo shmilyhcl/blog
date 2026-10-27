@@ -1,4 +1,5 @@
 import path from 'path';
+import { spawn } from 'child_process';
 import { Card } from '../types';
 import { getCurrentBranch, getProjectRepoInfo, getCardGitDiff } from '../projectTooling';
 import { listChecklistItems } from '../db/sqlite';
@@ -112,4 +113,99 @@ export async function generatePullRequestDetails(
     remoteUrl: repoInfo.remoteUrl,
     filesChanged: gitDiff.filesChanged,
   };
+}
+
+// ─── Optional real PR creation via the GitHub CLI (`gh`) ───────────────────
+
+export interface GhPrCreation {
+  /** false → gh is not installed / not usable on this machine */
+  attempted: boolean;
+  created: boolean;
+  prUrl?: string;
+  error?: string;
+}
+
+interface GhRunResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  spawnError?: string;
+}
+
+function runGh(args: string[], cwd: string, timeoutSec = 90): Promise<GhRunResult> {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('gh', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e: any) {
+      resolve({ code: null, stdout: '', stderr: '', spawnError: e?.message || String(e) });
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch { /* already dead */ }
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* already dead */ } }, 5000).unref?.();
+    }, timeoutSec * 1000);
+    timer.unref?.();
+    const settle = (r: GhRunResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    child.stdout?.on('data', (c: Buffer) => { stdout += c.toString(); });
+    child.stderr?.on('data', (c: Buffer) => { stderr += c.toString(); });
+    child.on('error', (err: Error) => settle({ code: null, stdout, stderr, spawnError: err.message }));
+    child.on('exit', (code) => settle({ code, stdout, stderr }));
+  });
+}
+
+function parseGhPrUrl(stdout: string): string | undefined {
+  try {
+    const parsed = JSON.parse(stdout);
+    return typeof parsed?.url === 'string' ? parsed.url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Create the PR for real with `gh pr create`, run inside the card's
+ * workingDir (gh infers repo + auth from the git checkout / gh login).
+ * When the PR already exists, resolves to its URL instead of failing.
+ * Requires the head branch to be pushed to the remote.
+ */
+export async function createPullRequestViaGh(
+  opts: { title: string; body: string; baseBranch: string; headBranch: string },
+  workingDir: string
+): Promise<GhPrCreation> {
+  const r = await runGh([
+    'pr', 'create',
+    '--title', opts.title,
+    '--body', opts.body,
+    '--base', opts.baseBranch,
+    '--head', opts.headBranch,
+  ], workingDir);
+
+  if (r.spawnError) {
+    return { attempted: false, created: false, error: `gh CLI 不可用（${r.spawnError}）— 请安装并登录 gh，或使用下方网页链接发起` };
+  }
+  if (r.code === 0) {
+    const url = r.stdout.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean).pop();
+    return { attempted: true, created: true, prUrl: url };
+  }
+
+  const combined = `${r.stderr}\n${r.stdout}`;
+  if (/already exists/i.test(combined)) {
+    const view = await runGh(['pr', 'view', opts.headBranch, '--json', 'url'], workingDir);
+    const url = view.code === 0 ? parseGhPrUrl(view.stdout) : undefined;
+    if (url) return { attempted: true, created: true, prUrl: url, error: '该分支已有 PR，已定位到既有 PR' };
+    return { attempted: true, created: false, error: 'PR 已存在，但获取既有 PR 链接失败（gh pr view 无输出）' };
+  }
+
+  const needsPush = /no commits|not pushed|diverged|doesn't exist|does not exist|find.*remote|source branch/i.test(combined);
+  const hint = needsPush ? '（提示：gh 只能对已推送的分支建 PR —— 先在工作目录执行 git push -u origin HEAD 后重试）' : '';
+  return { attempted: true, created: false, error: `${combined.trim().slice(0, 400)}${hint}` };
 }

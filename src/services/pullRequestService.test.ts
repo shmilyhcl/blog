@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { generatePullRequestDetails } from './pullRequestService';
+import { EventEmitter } from 'events';
+import { generatePullRequestDetails, createPullRequestViaGh } from './pullRequestService';
 import * as projectTooling from '../projectTooling';
 import * as sqlite from '../db/sqlite';
 import { Card } from '../types';
@@ -12,6 +13,34 @@ vi.mock('../projectTooling', () => ({
 
 vi.mock('../db/sqlite', () => ({
   listChecklistItems: vi.fn(),
+}));
+
+const ghState = vi.hoisted(() => ({
+  calls: [] as { args: string[]; cwd?: string }[],
+  /** Per-invocation plan keyed by the gh subcommand ("create" | "view"). */
+  plan: {} as Record<string, { code?: number; stdout?: string; stderr?: string; spawnError?: string }>,
+}));
+
+vi.mock('child_process', () => ({
+  spawn: vi.fn((_cmd: string, args: string[], opts?: { cwd?: string }) => {
+    ghState.calls.push({ args, cwd: opts?.cwd });
+    const sub = args[1]; // "create" | "view"
+    const plan = ghState.plan[sub] ?? { code: 0, stdout: '', stderr: '' };
+    const child = new EventEmitter() as any;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = vi.fn();
+    setTimeout(() => {
+      if (plan.stdout) child.stdout.emit('data', Buffer.from(plan.stdout));
+      if (plan.stderr) child.stderr.emit('data', Buffer.from(plan.stderr));
+      if (plan.spawnError) {
+        child.emit('error', new Error(plan.spawnError));
+      } else {
+        child.emit('exit', plan.code ?? 0);
+      }
+    }, 0);
+    return child;
+  }),
 }));
 
 describe('pullRequestService', () => {
@@ -115,5 +144,56 @@ describe('pullRequestService', () => {
     expect(res.compareUrl).toContain('https://gitlab.com/team/project/-/merge_requests/new');
     expect(res.compareUrl).toContain('merge_request%5Bsource_branch%5D=feat%2Flogin-optimization');
     expect(res.compareUrl).toContain('merge_request%5Btarget_branch%5D=master');
+  });
+});
+
+describe('createPullRequestViaGh', () => {
+  const OPTS = { title: 'feat: x', body: 'body', baseBranch: 'main', headBranch: 'feat/x' };
+
+  beforeEach(() => {
+    ghState.calls = [];
+    ghState.plan = {};
+  });
+
+  it('creates the PR and returns the URL from gh stdout', async () => {
+    ghState.plan.create = { code: 0, stdout: 'https://github.com/o/r/pull/7\n' };
+    const r = await createPullRequestViaGh(OPTS, '/tmp/wt');
+    expect(r).toEqual({ attempted: true, created: true, prUrl: 'https://github.com/o/r/pull/7' });
+    expect(ghState.calls[0].args).toEqual([
+      'pr', 'create', '--title', 'feat: x', '--body', 'body', '--base', 'main', '--head', 'feat/x',
+    ]);
+    expect(ghState.calls[0].cwd).toBe('/tmp/wt');
+  });
+
+  it('reports gh as unavailable on spawn ENOENT without attempting', async () => {
+    ghState.plan.create = { spawnError: 'spawn gh ENOENT' };
+    const r = await createPullRequestViaGh(OPTS, '/tmp/wt');
+    expect(r.attempted).toBe(false);
+    expect(r.created).toBe(false);
+    expect(r.error).toContain('gh CLI 不可用');
+  });
+
+  it('resolves to the existing PR when gh says it already exists', async () => {
+    ghState.plan.create = { code: 1, stderr: 'GraphQL: A pull request for branch "feat/x" already exists' };
+    ghState.plan.view = { code: 0, stdout: '{"url":"https://github.com/o/r/pull/3"}' };
+    const r = await createPullRequestViaGh(OPTS, '/tmp/wt');
+    expect(r.created).toBe(true);
+    expect(r.prUrl).toBe('https://github.com/o/r/pull/3');
+    expect(r.error).toContain('已有 PR');
+    expect(ghState.calls[1].args).toContain('view');
+  });
+
+  it('surfaces the failure with a push hint when the head branch is not pushed', async () => {
+    ghState.plan.create = { code: 1, stderr: 'gh: Could not find any remote refs to HEAD' };
+    const r = await createPullRequestViaGh(OPTS, '/tmp/wt');
+    expect(r.created).toBe(false);
+    expect(r.error).toContain('git push');
+  });
+
+  it('passes through other gh failures verbatim', async () => {
+    ghState.plan.create = { code: 1, stderr: 'gh: To get started with GitHub CLI, run: gh auth login' };
+    const r = await createPullRequestViaGh(OPTS, '/tmp/wt');
+    expect(r.created).toBe(false);
+    expect(r.error).toContain('gh auth login');
   });
 });

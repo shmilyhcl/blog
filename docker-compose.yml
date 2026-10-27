@@ -1,0 +1,41 @@
+# Dual Agent Orchestrator — Docker deployment
+#
+#   cp .env.example .env    # fill in LLM keys + AUTH_TOKEN
+#   docker compose up -d
+#   open http://127.0.0.1:3000  (first request asks for the AUTH_TOKEN)
+#
+# Notes:
+# - The host port binds to loopback only ("127.0.0.1:3000:3000"). Remove the
+#   127.0.0.1: prefix to expose it on the LAN — AUTH_TOKEN is still enforced
+#   by the server (it refuses to start without one in Docker mode).
+# - Coding agents (claude / codex) and CLI task-source commands execute
+#   INSIDE this container, not on your host. The CLIs are preinstalled via
+#   INSTALL_AGENT_CLIS; other binaries need a custom image or a bind-mounted
+#   PATH setup. lark-cli based Feishu connectors must be installed separately.
+# - Data (SQLite DB, uploads, generated projects) lives in named volumes.
+
+services:
+  orchestrator:
+    build:
+      context: .
+      args:
+        INSTALL_AGENT_CLIS: "1"
+    # image: ghcr.io/<you>/dual-agent-orchestrator:latest   # prebuilt alternative
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      AUTH_TOKEN: ${AUTH_TOKEN:?AUTH_TOKEN is required — set it in .env}
+    env_file:
+      - .env
+    volumes:
+      - app-data:/app/data
+      - app-uploads:/app/uploads
+      - agent-projects:/app/agent-projects
+      # Mount your host git config so commits made by agents carry an identity:
+      # - ~/.gitconfig:/home/node/.gitconfig:ro
+
+volumes:
+  app-data:
+  app-uploads:
+  agent-projects:

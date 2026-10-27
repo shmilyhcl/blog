@@ -9,6 +9,19 @@
  *    capture stdout, exit code decides the outcome. Used for codex/pi/…
  *    Command templates are overridable per agent via the setting
  *    `agentExecArgs_<id>` (space-separated flags; prompt goes to stdin).
+ *
+ * Additional agents can be registered without touching code: set the
+ * `custom_agent_executors` setting to a JSON array of
+ *   [{ "id": "gemini", "name": "Gemini CLI", "command": "gemini -p", "args": "", "description": "…" }]
+ * (id must match ^[a-z0-9][a-z0-9_-]{0,31}$ and not collide with built-ins;
+ * `command` is split on whitespace — first token is the binary, the rest are
+ * leading flags). Custom executors always run through the generic adapter.
+ *
+ * Generic dispatch can optionally run inside a Docker container by setting
+ * `dispatch_docker_image` (or env DISPATCH_DOCKER_IMAGE). The run's working
+ * directory is mounted at /workspace; extra docker flags go in
+ * `dispatch_docker_extra_args` (e.g. "-e OPENAI_API_KEY --network=none").
+ * The claude-supervised pipeline always runs on the host.
  */
 import { execSync, spawn } from 'child_process';
 import path from 'path';
@@ -18,33 +31,92 @@ import { trackRunOutcome } from '../agent/metrics';
 import { findDangerousMarkers } from '../safetyRules';
 
 export type KnownExecutorId = 'claude' | 'codex' | 'pi';
+export type ExecutorId = string;
 
 interface ExecutorSpec {
-  id: KnownExecutorId;
+  id: ExecutorId;
   name: string;
   binary: string;
   /** Default CLI flags before the prompt (prompt is piped to stdin). */
   defaultArgs: string;
   description: string;
+  /** true → registered via the `custom_agent_executors` setting */
+  custom?: boolean;
 }
 
-const EXECUTOR_SPECS: ExecutorSpec[] = [
+const BUILTIN_SPECS: ExecutorSpec[] = [
   { id: 'claude', name: 'Claude Code', binary: 'claude', defaultArgs: '--print', description: '深度监督流水线（流式安全评审 + 轮次评估 + 交付门）' },
   { id: 'codex', name: 'OpenAI Codex CLI', binary: 'codex', defaultArgs: 'exec -', description: '通用执行器：stdin 提示词，stdout 结果' },
   { id: 'pi', name: 'PI Agent', binary: 'pi', defaultArgs: '', description: '通用执行器：stdin 提示词，stdout 结果' },
 ];
 
+export interface CustomExecutorConfig {
+  id: string;
+  name?: string;
+  /** First token is the binary; remaining tokens become leading flags. */
+  command: string;
+  /** Extra flags appended after the command tokens (before stdin prompt). */
+  args?: string;
+  description?: string;
+}
+
+/**
+ * Parse and validate the `custom_agent_executors` setting. Invalid entries
+ * are skipped silently (never throw — a bad config must not kill dispatch).
+ */
+export function parseCustomExecutors(raw: string | undefined | null): ExecutorSpec[] {
+  if (!raw || !raw.trim()) return [];
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return []; }
+  if (!Array.isArray(parsed)) return [];
+
+  const seen = new Set<string>(BUILTIN_SPECS.map(s => s.id));
+  const out: ExecutorSpec[] = [];
+  for (const item of parsed.slice(0, 20)) {
+    const cfg = item as Partial<CustomExecutorConfig> | null;
+    const id = String(cfg?.id || '').trim().toLowerCase();
+    const command = String(cfg?.command || '').trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) continue;
+    if (seen.has(id) || !command) continue;
+    seen.add(id);
+    const [binary, ...commandFlags] = command.split(/\s+/);
+    const tail = String(cfg?.args || '').trim();
+    out.push({
+      id,
+      name: String(cfg?.name || id),
+      binary,
+      defaultArgs: [...commandFlags, tail].filter(Boolean).join(' '),
+      description: String(cfg?.description || '通用执行器：stdin 提示词，stdout 结果'),
+      custom: true,
+    });
+  }
+  return out;
+}
+
+/** Built-in specs plus registered custom executors (settings-driven). */
+function listExecutorSpecs(): ExecutorSpec[] {
+  let raw = '';
+  try { raw = getSetting('custom_agent_executors', ''); } catch { /* db unavailable in some contexts */ }
+  return [...BUILTIN_SPECS, ...parseCustomExecutors(raw)];
+}
+
+/** True when `id` is a built-in or a registered custom executor. */
+export function isRegisteredExecutor(id: string): boolean {
+  return listExecutorSpecs().some(s => s.id === id);
+}
+
 let scanCache: { at: number; result: AgentExecutorInfo[] } | null = null;
 const SCAN_TTL_MS = 30_000;
 
 export interface AgentExecutorInfo {
-  id: KnownExecutorId;
+  id: ExecutorId;
   name: string;
   binary: string;
   args: string;
   available: boolean;
   deep: boolean; // true → agentRunner supervised pipeline
   description: string;
+  custom?: boolean;
 }
 
 function detectBinary(binary: string): boolean {
@@ -61,7 +133,7 @@ export function listAgentExecutors(force = false): AgentExecutorInfo[] {
   if (!force && scanCache && Date.now() - scanCache.at < SCAN_TTL_MS) {
     return scanCache.result;
   }
-  const result = EXECUTOR_SPECS.map(spec => {
+  const result = listExecutorSpecs().map(spec => {
     const override = getSetting(`agentExecArgs_${spec.id}`, '').trim();
     return {
       id: spec.id,
@@ -71,10 +143,62 @@ export function listAgentExecutors(force = false): AgentExecutorInfo[] {
       available: detectBinary(spec.binary),
       deep: spec.id === 'claude',
       description: spec.description,
+      ...(spec.custom ? { custom: true } : {}),
     };
   });
   scanCache = { at: Date.now(), result };
   return result;
+}
+
+// ─── Optional Docker isolation for generic dispatch ───────────────────────
+
+export interface DockerIsolationConfig {
+  image: string;
+  extraArgs: string[];
+}
+
+/** Resolve the docker-isolation config: settings first, env as fallback. */
+export function resolveDockerIsolation(): DockerIsolationConfig {
+  let image = '';
+  let extraRaw = '';
+  try {
+    image = getSetting('dispatch_docker_image', '').trim();
+    extraRaw = getSetting('dispatch_docker_extra_args', '').trim();
+  } catch { /* db unavailable in some contexts */ }
+  if (!image && process.env.DISPATCH_DOCKER_IMAGE) image = process.env.DISPATCH_DOCKER_IMAGE.trim();
+  if (!extraRaw && process.env.DISPATCH_DOCKER_EXTRA_ARGS) extraRaw = process.env.DISPATCH_DOCKER_EXTRA_ARGS.trim();
+  return { image, extraArgs: extraRaw.split(/\s+/).filter(Boolean) };
+}
+
+export interface GenericAgentCommand {
+  command: string;
+  argv: string[];
+  isolated: boolean;
+}
+
+/**
+ * Build the final command line for a generic agent run. Without a docker
+ * image (or without a workingDir to mount) the CLI runs directly on the
+ * host; otherwise it is wrapped in `docker run --rm -i` with the working
+ * dir mounted at /workspace and the current uid:gid so container-written
+ * files stay owned by the host user.
+ */
+export function buildGenericAgentCommand(
+  binary: string,
+  args: string[],
+  opts: { workingDir?: string; docker: DockerIsolationConfig }
+): GenericAgentCommand {
+  if (!opts.docker.image || !opts.workingDir) {
+    return { command: binary, argv: args, isolated: false };
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const gid = typeof process.getgid === 'function' ? process.getgid() : undefined;
+  const argv = ['run', '--rm', '-i'];
+  if (uid !== undefined && gid !== undefined) argv.push('--user', `${uid}:${gid}`);
+  argv.push('-v', `${opts.workingDir}:/workspace`, '-w', '/workspace');
+  argv.push(...opts.docker.extraArgs);
+  argv.push(opts.docker.image, binary, ...args);
+  return { command: 'docker', argv, isolated: true };
 }
 
 export interface GenericRunResult {
@@ -88,27 +212,34 @@ export interface GenericRunResult {
  * The prompt is written to stdin; stdout is captured (tail-capped).
  */
 export function runGenericAgentCli(
-  executorId: KnownExecutorId,
+  executorId: ExecutorId,
   prompt: string,
   workingDir: string | undefined,
   timeoutSec: number
 ): Promise<GenericRunResult> {
-  const spec = EXECUTOR_SPECS.find(s => s.id === executorId) || EXECUTOR_SPECS[0];
+  const spec = listExecutorSpecs().find(s => s.id === executorId) || BUILTIN_SPECS[0];
   const override = getSetting(`agentExecArgs_${spec.id}`, '').trim();
   const args = (override || spec.defaultArgs).split(/\s+/).filter(Boolean);
+  const cmd = buildGenericAgentCommand(spec.binary, args, {
+    workingDir,
+    docker: resolveDockerIsolation(),
+  });
 
-  // Secrets never reach third-party agent CLIs.
+  // Secrets never reach third-party agent CLIs (for docker runs the container
+  // env is intentionally minimal — pass keys via dispatch_docker_extra_args).
   const env: NodeJS.ProcessEnv = { FORCE_COLOR: '0', CI: '1' };
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    if (/API_KEY|APIKEY|_TOKEN|_SECRET|_PASSWORD|PRIVATE_KEY/i.test(k)) continue;
-    env[k] = v;
+  if (!cmd.isolated) {
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined) continue;
+      if (/API_KEY|APIKEY|_TOKEN|_SECRET|_PASSWORD|PRIVATE_KEY/i.test(k)) continue;
+      env[k] = v;
+    }
   }
 
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(spec.binary, args, {
+      child = spawn(cmd.command, cmd.argv, {
         cwd: workingDir || process.cwd(),
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -145,7 +276,7 @@ export function runGenericAgentCli(
     // spawn() can fail asynchronously (ENOENT) — 'error' alone never fires exit.
     child.on('error', (err: Error) => {
       const msg = (!stdout && !stderr)
-        ? `无法启动 ${spec.binary}: ${err.message}`
+        ? `无法启动 ${cmd.command}: ${err.message}`
         : (stdout + (stderr ? `\n[stderr]\n${stderr}` : '')).trim();
       settle(-1, msg);
     });
@@ -165,8 +296,8 @@ export async function runGenericAgentStep(runId: string): Promise<void> {
   const run = getRun(runId);
   if (!run || run.status !== 'running') return;
 
-  const executorId = (run.executor || 'codex') as KnownExecutorId;
-  const spec = EXECUTOR_SPECS.find(s => s.id === executorId);
+  const executorId = (run.executor || 'codex') as ExecutorId;
+  const spec = listExecutorSpecs().find(s => s.id === executorId);
 
   const log = (sender: string, message: string, extra?: any) => createLog({
     id: Math.random().toString(36).substring(2, 9),
@@ -185,7 +316,11 @@ export async function runGenericAgentStep(runId: string): Promise<void> {
     try { fs.mkdirSync(run.workingDir, { recursive: true }); } catch { /* surface below */ }
   }
 
-  log('system', `🤖 通用执行器启动: ${spec.name} (${spec.binary} ${(getSetting(`agentExecArgs_${spec.id}`, '').trim() || spec.defaultArgs).trim()})`);
+  const isolation = resolveDockerIsolation();
+  const isolationNote = isolation.image && run.workingDir
+    ? `｜🐳 Docker 隔离: ${isolation.image}`
+    : '';
+  log('system', `🤖 通用执行器启动: ${spec.name} (${spec.binary} ${(getSetting(`agentExecArgs_${spec.id}`, '').trim() || spec.defaultArgs).trim()}${isolationNote})${spec.custom ? '［自定义执行器］' : ''}`);
   log('agent_to_claude', `📤 发送给 ${spec.name}:\n${run.targetGoal}`);
 
   updateRun({ id: runId, currentChats: 1 });
