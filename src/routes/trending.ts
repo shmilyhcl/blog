@@ -71,4 +71,16 @@ router.post('/save-to-knowledge', async (req: Request, res: Response) => {
   }
 });
 
+// POST /api/trending/digest/send — manually fire the trending morning digest
+// (ignores trending_digest_enabled; still respects Feishu quiet hours).
+router.post('/digest/send', async (_req: Request, res: Response) => {
+  try {
+    const { sendTrendingDigest } = await import('../services/dailyDigestService');
+    const result = await sendTrendingDigest(true);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ ok: false, reason: err.message || '晨报发送失败' });
+  }
+});
+
 export default router;

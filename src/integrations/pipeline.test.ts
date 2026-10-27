@@ -16,9 +16,28 @@ const verifyState = vi.hoisted(() => ({
   output: 'Tests 5 passed' as string,
 }));
 
+const prState = vi.hoisted(() => ({
+  pushSuccess: true as boolean,
+  details: {
+    prTitle: 'feat: 实现登录', prBody: 'body', headBranch: 'feat/task-1',
+    baseBranch: 'main', compareUrl: 'https://github.com/o/r/compare/main...feat/task-1',
+    remoteUrl: 'https://github.com/o/r.git', filesChanged: [] as string[],
+  },
+  creation: { attempted: true, created: true, prUrl: 'https://github.com/o/r/pull/9' } as any,
+  createCalls: [] as any[],
+}));
+
+const notifyState = vi.hoisted(() => ({
+  calls: [] as Array<{ title: string; lines: string[] }>,
+}));
+
 vi.mock('../projectTooling', () => ({
   ensureGitRepo: vi.fn(), commitRunChanges: vi.fn(),
   generateVerificationCommand: vi.fn(),
+  runProjectGitCommand: vi.fn(async () => ({
+    success: prState.pushSuccess, code: prState.pushSuccess ? 0 : 1,
+    stdout: '', stderr: prState.pushSuccess ? '' : 'push rejected', command: 'git push',
+  })),
   runVerification: vi.fn(async (dir: string, cmds: string[]) => {
     verifyState.lastDir = dir;
     verifyState.lastCmd = cmds.join(' && ');
@@ -27,6 +46,21 @@ vi.mock('../projectTooling', () => ({
       exitCode: verifyState.exitCode,
       output: verifyState.output,
     };
+  }),
+}));
+
+vi.mock('../services/pullRequestService', () => ({
+  generatePullRequestDetails: vi.fn(async () => prState.details),
+  createPullRequestViaGh: vi.fn(async (opts: any, dir: string) => {
+    prState.createCalls.push({ opts, dir });
+    return prState.creation;
+  }),
+}));
+
+vi.mock('./notify', () => ({
+  notifyFeishu: vi.fn(async (title: string, lines: string[]) => {
+    notifyState.calls.push({ title, lines });
+    return true;
   }),
 }));
 
@@ -68,7 +102,7 @@ afterAll(() => {
 });
 
 beforeEach(() => {
-  sqlite.db.exec('DELETE FROM cards; DELETE FROM boards; DELETE FROM runs; DELETE FROM logs;');
+  sqlite.db.exec('DELETE FROM cards; DELETE FROM boards; DELETE FROM runs; DELETE FROM logs; DELETE FROM system_settings;');
   llmState.respond = '{}';
   llmState.lastPrompt = '';
   verifyState.lastCmd = '';
@@ -76,6 +110,10 @@ beforeEach(() => {
   verifyState.passed = true;
   verifyState.exitCode = 0;
   verifyState.output = 'Tests 5 passed';
+  prState.createCalls = [];
+  prState.pushSuccess = true;
+  prState.creation = { attempted: true, created: true, prUrl: 'https://github.com/o/r/pull/9' };
+  notifyState.calls = [];
 });
 
 function seedDispatchedCard(acceptance: string[]): { cardId: string; runId: string } {
@@ -247,5 +285,65 @@ describe('settleDispatchedCard', () => {
     expect(card.acceptance_results).toHaveLength(2);
     expect(card.acceptance_results[0]).toMatchObject({ criterion: '支持登录', passed: true });
     expect(card.acceptance_results[1]).toMatchObject({ criterion: '支持登出', passed: false, reason: '缺失' });
+  });
+});
+
+describe('auto PR on acceptance (settleDispatchedCard)', () => {
+  it('does not create a PR by default (setting off)', async () => {
+    const { cardId, runId } = seedDispatchedCard(['支持登录']);
+    sqlite.updateRun({ id: runId, workingDir: '/tmp/proj-x' });
+    llmState.respond = JSON.stringify({
+      results: [{ criterion: '支持登录', passed: true }],
+      summary: '验收通过',
+    });
+    await pipeline.settleDispatchedCard(cardId, runId);
+    expect(prState.createCalls).toHaveLength(0);
+    expect(notifyState.calls[0].lines.join('\n')).not.toContain('PR:');
+    expect(sqlite.getCard(cardId).status).toBe('done');
+  });
+
+  it('pushes the head branch, creates the PR and adds its URL to the notify', async () => {
+    sqlite.setSetting('auto_pr_on_acceptance', '1');
+    sqlite.setSetting('auto_pr_base_branch', 'main');
+    const { cardId, runId } = seedDispatchedCard(['支持登录']);
+    sqlite.updateRun({ id: runId, workingDir: '/tmp/proj-x' });
+    llmState.respond = JSON.stringify({
+      results: [{ criterion: '支持登录', passed: true }],
+      summary: '验收通过',
+    });
+
+    await pipeline.settleDispatchedCard(cardId, runId);
+
+    expect(prState.createCalls).toHaveLength(1);
+    expect(prState.createCalls[0].dir).toBe('/tmp/proj-x');
+    expect(prState.createCalls[0].opts).toMatchObject({
+      headBranch: 'feat/task-1',
+      baseBranch: 'main',
+    });
+    const notify = notifyState.calls.find(c => c.title.includes('验收通过并交付'));
+    expect(notify).toBeDefined();
+    expect(notify!.lines.join('\n')).toContain('https://github.com/o/r/pull/9');
+    // run log records the auto-PR outcome for auditability
+    const logs = sqlite.getLogs(runId);
+    expect(logs.some(l => l.message.includes('自动 PR'))).toBe(true);
+    expect(sqlite.getCard(cardId).status).toBe('done');
+  });
+
+  it('settles to done even when the push or gh creation fails', async () => {
+    sqlite.setSetting('auto_pr_on_acceptance', '1');
+    prState.pushSuccess = false;
+    const { cardId, runId } = seedDispatchedCard(['支持登录']);
+    sqlite.updateRun({ id: runId, workingDir: '/tmp/proj-x' });
+    llmState.respond = JSON.stringify({
+      results: [{ criterion: '支持登录', passed: true }],
+      summary: '验收通过',
+    });
+
+    await pipeline.settleDispatchedCard(cardId, runId);
+
+    expect(prState.createCalls).toHaveLength(0); // push failed → never reached gh
+    expect(sqlite.getCard(cardId).status).toBe('done');
+    const notify = notifyState.calls.find(c => c.title.includes('验收通过并交付'));
+    expect(notify!.lines.join('\n')).toContain('自动创建失败');
   });
 });

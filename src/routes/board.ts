@@ -30,7 +30,8 @@ import {
 import {
   runAiCodeReview, getLatestCodeReviewReport, adoptReviewIssueToChecklist,
 } from '../services/codeReviewService';
-import { generatePullRequestDetails } from '../services/pullRequestService';
+import { generatePullRequestDetails, createPullRequestViaGh } from '../services/pullRequestService';
+import { isRegisteredExecutor } from '../integrations/agentExecutors';
 import { sendLarkCardBroadcast } from '../services/larkBroadcastService';
 import { getCardComments, addCommentToCard, removeCardComment } from '../services/larkCommentService';
 import { createReleaseApproval, listReleaseApprovals } from '../services/larkApprovalService';
@@ -414,34 +415,15 @@ router.post('/:boardId/sprints/:id/complete', (req, res) => {
 // ─── Daily Digest & Stats ───────────────────────────────────────────────
 
 router.post('/:boardId/daily-digest', async (req, res) => {
-  const boards = listBoards();
-  const board = boards.find(b => b.id === req.params.boardId);
-  if (!board) return res.status(404).json({ error: 'board not found' });
-  const cards = listCards(board.id);
-  const today = new Date().toISOString().slice(0, 10);
-  const completedToday = cards.filter(c => c.status === 'done' && (c.updated_at || '').startsWith(today));
-  const inProgress = cards.filter(c => c.status === 'in_progress');
-  const blocked = cards.filter(c => c.status !== 'done' && checkCardDependencies(c.id).blocked);
-
-  const lines = [
-    `**今日已交付:** ${completedToday.length} 张卡片`,
-    `**当前进行中:** ${inProgress.length} 张卡片`,
-    `**前置受阻卡片:** ${blocked.length} 张卡片`,
-  ];
-  if (blocked.length > 0) {
-    lines.push(`**受阻明细:** ${blocked.map(b => b.title).slice(0, 5).join('、')}`);
+  // Shared with the scheduled digest (dailyDigestService) so manual push and
+  // the morning tick produce identical lines.
+  const { sendBoardDailyDigest } = await import('../services/dailyDigestService');
+  const result = await sendBoardDailyDigest(req.params.boardId);
+  if (!result.ok && result.reason === 'board not found') {
+    return res.status(404).json({ error: 'board not found' });
   }
-
-  const sent = await notifyFeishu(`看板每日晨报摘要：${board.title}`, lines, { success: true });
-  res.json({
-    ok: true,
-    sent,
-    stats: {
-      completedToday: completedToday.length,
-      inProgress: inProgress.length,
-      blocked: blocked.length,
-    },
-  });
+  if (!result.ok) return res.status(500).json({ error: result.reason });
+  res.json({ ok: true, sent: result.sent, stats: result.stats });
 });
 
 router.get('/:boardId/stats', (req, res) => {
@@ -492,7 +474,7 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{ runId: s
 
   const checklist = listChecklistItems(card.id);
   const targetGoal = buildTargetGoal({ ...card, checklist });
-  const executor = ['claude', 'codex', 'pi'].includes(item.executor) ? item.executor : 'claude';
+  const executor = isRegisteredExecutor(item.executor) ? item.executor : 'claude';
 
   const assetsRoot = process.env.ASSETS_DIR
     ? path.resolve(process.env.ASSETS_DIR)
@@ -580,7 +562,7 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
   }
 
   // Executor: optional body param; defaults to 'claude' (deep pipeline).
-  const executor = ['claude', 'codex', 'pi'].includes(req.body?.executor) ? req.body.executor : 'claude';
+  const executor = isRegisteredExecutor(String(req.body?.executor || '')) ? req.body.executor : 'claude';
 
   // Working directory: explicit body override → board's project dir → the
   // agent-projects sandbox root. Never leave it undefined: without a dir the
@@ -628,7 +610,7 @@ router.post('/:boardId/cards/:id/resume', async (req, res) => {
     });
   }
 
-  const executor = ['claude', 'codex', 'pi'].includes(req.body?.executor) ? req.body.executor : 'claude';
+  const executor = isRegisteredExecutor(String(req.body?.executor || '')) ? req.body.executor : 'claude';
   const assetsRoot = process.env.ASSETS_DIR
     ? path.resolve(process.env.ASSETS_DIR)
     : path.resolve(process.cwd(), 'agent-projects');
@@ -1186,9 +1168,20 @@ router.post('/:boardId/cards/:id/generate-pr', async (req, res) => {
     const card = getCard(req.params.id);
     if (!card) return res.status(404).json({ error: '卡片不存在' });
     const workingDir = resolveCardWorkingDir(card, req.params.boardId);
-    const { baseBranch = 'main' } = req.body || {};
+    const { baseBranch = 'main', create, title, body } = req.body || {};
     const details = await generatePullRequestDetails(card, workingDir, baseBranch);
-    res.json({ ok: true, ...details });
+    // Optional real creation via `gh pr create` — falls back to the compare
+    // URL when gh is missing/failed (creation.error explains why).
+    let creation: Awaited<ReturnType<typeof createPullRequestViaGh>> | undefined;
+    if (create) {
+      creation = await createPullRequestViaGh({
+        title: typeof title === 'string' && title.trim() ? title.trim() : details.prTitle,
+        body: typeof body === 'string' && body.trim() ? body : details.prBody,
+        baseBranch: details.baseBranch,
+        headBranch: details.headBranch,
+      }, workingDir);
+    }
+    res.json({ ok: true, ...details, ...(creation ? { creation } : {}) });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '生成 PR 失败' });
   }

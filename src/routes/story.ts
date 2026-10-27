@@ -407,6 +407,11 @@ router.post('/api/story/save-chapter', async (req, res) => {
     const fullPath = resolveStoryOutputPath(workingDir || 'assets', safeName);
     if (!fullPath) return res.status(400).json({ error: 'path escapes the story output root' });
     fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    // Keep one generation of the previous draft — rewriting a chapter should
+    // never silently destroy the version it replaces.
+    try {
+      if (fs.existsSync(fullPath)) fs.copyFileSync(fullPath, `${fullPath}.bak`);
+    } catch { /* backup is best-effort */ }
     fs.writeFileSync(fullPath, content, 'utf8');
     res.json({ success: true, path: fullPath });
   } catch (e: any) {
@@ -634,6 +639,60 @@ interface NovelExportParams {
   outputPath: string;
 }
 
+// ─── Chapter continuity ledger (recaps + foreshadowing) ───────────────────
+// Whole-book generation injects the last 3 chapter recaps and the outstanding
+// foreshadowing list into every next chapter prompt; each chapter's recap is
+// produced by the same LLM call (no extra requests). The ledger lives in
+// continuity.json next to the chapters so interrupted exports resume with
+// continuity intact.
+
+interface NovelContinuityEntry {
+  number: number;
+  title: string;
+  /** 50-100 字本章事件概括（同一次生成中顺带产出） */
+  recap?: string;
+  /** 本章新增伏笔 */
+  foreshadowing?: string[];
+}
+
+const CONTINUITY_FILE = 'continuity.json';
+
+function loadContinuity(fullDir: string): Map<number, NovelContinuityEntry> {
+  try {
+    const raw = fs.readFileSync(path.join(fullDir, CONTINUITY_FILE), 'utf8');
+    const list = JSON.parse(raw) as NovelContinuityEntry[];
+    return new Map(list.filter(e => e && typeof e.number === 'number').map(e => [e.number, e]));
+  } catch {
+    return new Map();
+  }
+}
+
+function saveContinuity(fullDir: string, ledger: Map<number, NovelContinuityEntry>): void {
+  try {
+    fs.writeFileSync(
+      path.join(fullDir, CONTINUITY_FILE),
+      JSON.stringify([...ledger.values()].sort((a, b) => a.number - b.number), null, 2),
+      'utf8'
+    );
+  } catch { /* best effort */ }
+}
+
+/** Recaps + outstanding foreshadowing to inject into the prompt for chapter `upToNumber`. (exported for tests) */
+export function buildContinuityBlock(ledger: Map<number, NovelContinuityEntry>, upToNumber: number): string {
+  const earlier = [...ledger.values()].filter(e => e.number < upToNumber).sort((a, b) => b.number - a.number);
+  const recent = earlier.filter(e => e.recap).slice(0, 3).reverse();
+  const foreshadowing = earlier.flatMap(e => (Array.isArray(e.foreshadowing) ? e.foreshadowing : [])).slice(0, 10);
+  if (recent.length === 0 && foreshadowing.length === 0) return '';
+  const parts: string[] = [];
+  if (recent.length > 0) {
+    parts.push(`【前情摘要（保持情节与人设连续）】\n${recent.map(e => `第${e.number}章：${e.recap}`).join('\n')}`);
+  }
+  if (foreshadowing.length > 0) {
+    parts.push(`【未回收伏笔（保持一致，适时回收，不要重复埋设）】\n${foreshadowing.map(f => `- ${f}`).join('\n')}`);
+  }
+  return `\n\n${parts.join('\n\n')}`;
+}
+
 async function runNovelExport(job: NovelExportJob, params: NovelExportParams): Promise<void> {
   const { attrData, outline, chapterCount, wordsPerChapter, title, outputPath } = params;
 
@@ -687,6 +746,7 @@ async function runNovelExport(job: NovelExportJob, params: NovelExportParams): P
     // Generate chapters
     const chaptersDir = path.join(fullDir, 'chapters');
     fs.mkdirSync(chaptersDir, { recursive: true });
+    const continuity = loadContinuity(fullDir);
 
     let allContent = `# ${title || '未命名小说'}\n\n`;
 
@@ -699,12 +759,17 @@ async function runNovelExport(job: NovelExportJob, params: NovelExportParams): P
       if (fs.existsSync(chapterPath)) {
         const existingContent = fs.readFileSync(chapterPath, 'utf8');
         allContent += `\n\n${existingContent}\n\n---\n`;
+        // Chapters from an older (pre-continuity) run still get a ledger
+        // entry so resumed exports keep the bookkeeping complete.
+        if (!continuity.has(ch.number)) {
+          continuity.set(ch.number, { number: ch.number, title: ch.title });
+        }
         job.generatedChapters.push(ch.number);
         continue;
       }
 
       try {
-        const chapterPrompt = `${context}\n\n章节大纲：\n第${ch.number}章 ${ch.title}\n概要: ${ch.summary}\n人物: ${ch.characters || ''}\n情节要点: ${ch.plotPoints || ''}\n\n请根据以上设定和大纲，撰写第${ch.number}章的完整正文。要求：约${wordsPerChapter || 2000}字，有对话有描写，语言流畅有画面感。只输出章节内容，不要解释。`;
+        const chapterPrompt = `${context}${buildContinuityBlock(continuity, ch.number)}\n\n章节大纲：\n第${ch.number}章 ${ch.title}\n概要: ${ch.summary}\n人物: ${ch.characters || ''}\n情节要点: ${ch.plotPoints || ''}\n\n请根据以上设定和大纲，撰写第${ch.number}章的完整正文。要求：约${wordsPerChapter || 2000}字，有对话有描写，语言流畅有画面感。content 字段只放章节正文，不要解释。另请用 recap 字段以 50-100 字概括本章关键事件与结局状态，用 foreshadowing 数组列出本章新埋设的伏笔（没有则为空数组）。`;
 
         // One automatic retry — a transient LLM failure should not leave a
         // permanent hole in the novel (resume re-runs also recover, but this
@@ -716,7 +781,15 @@ async function runNovelExport(job: NovelExportJob, params: NovelExportParams): P
               systemInstruction: '你是专业的小说作家。请根据提供的大纲和设定，撰写高质量的章节正文。',
               prompt: chapterPrompt,
               model,
-              schema: { type: 'object', properties: { content: { type: 'string' } }, required: ['content'] }
+              schema: {
+                type: 'object',
+                properties: {
+                  content: { type: 'string' },
+                  recap: { type: 'string' },
+                  foreshadowing: { type: 'array', items: { type: 'string' } },
+                },
+                required: ['content'],
+              }
             });
           } catch (attemptErr: any) {
             if (attempt >= 2) throw attemptErr;
@@ -726,7 +799,18 @@ async function runNovelExport(job: NovelExportJob, params: NovelExportParams): P
         }
 
         let chapterContent = result!;
-        try { const j = JSON.parse(result!); chapterContent = j.content || result!; } catch {}
+        let parsed: any = null;
+        try { parsed = JSON.parse(result!); chapterContent = parsed.content || result!; } catch {}
+        // Persist this chapter's recap + new foreshadowing for later chapters.
+        const entry: NovelContinuityEntry = { number: ch.number, title: ch.title };
+        if (parsed && typeof parsed.recap === 'string' && parsed.recap.trim()) {
+          entry.recap = parsed.recap.trim().slice(0, 200);
+        }
+        if (parsed && Array.isArray(parsed.foreshadowing)) {
+          entry.foreshadowing = parsed.foreshadowing.map(String).filter(Boolean).slice(0, 5);
+        }
+        continuity.set(ch.number, entry);
+        saveContinuity(fullDir, continuity);
 
         fs.writeFileSync(chapterPath, `# 第${ch.number}章 ${ch.title}\n\n${chapterContent}`, 'utf8');
         allContent += `\n\n# 第${ch.number}章 ${ch.title}\n\n${chapterContent}\n\n---\n`;

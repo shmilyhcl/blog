@@ -574,5 +574,18 @@ export async function saveItemToKnowledge(item: TrendingItem): Promise<any> {
     tags: ['热点', item.platformName, item.category],
   });
 
-  return doc;
+  // Chunk + embed so the doc is actually retrievable — createKnowledgeDoc
+  // only inserts the row (hasEmbedding stays 0 without this step).
+  let chunks: number | undefined;
+  let ingestError: string | undefined;
+  try {
+    const { ingestDocument } = await import('../knowledge/collector');
+    const result = await ingestDocument(docId);
+    chunks = result?.chunks;
+    ingestError = result?.error;
+  } catch (e: any) {
+    ingestError = e?.message || String(e);
+  }
+
+  return { ...doc, chunks, ingestError };
 }

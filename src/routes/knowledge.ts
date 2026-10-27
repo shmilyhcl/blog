@@ -328,4 +328,33 @@ router.post('/upload/batch', upload.array('files', 10), async (req, res) => {
   res.json({ uploaded: results.length, results });
 });
 
+// POST /api/knowledge/from-collected — ingest a scraped-article item from the
+// data-collection panel (collected_items already holds full content; no fetch
+// needed) into the RAG knowledge base.
+router.post('/from-collected', async (req, res) => {
+  await ensureLoaded();
+  const { itemId } = req.body || {};
+  if (!itemId) return res.status(400).json({ error: 'itemId required' });
+
+  const items = (kb.getCollectedItems?.() || []) as Array<{ id: string; source: string; title: string; content: string; timestamp: string }>;
+  const item = items.find(i => i.id === itemId);
+  if (!item) return res.status(404).json({ error: '采集条目不存在' });
+
+  const docId = `doc_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  kb.createKnowledgeDoc({
+    id: docId,
+    title: item.title,
+    content: item.content,
+    path: `collected/${encodeURIComponent(item.title.slice(0, 30))}.md`,
+    source: 'collected',
+    sourceUrl: null,
+    category: '采集文章',
+    tags: ['采集', item.source],
+    status: 'active',
+  });
+
+  const ingestResult = await collector.ingestDocument(docId);
+  res.json({ docId, title: item.title, chunks: ingestResult.chunks, ingestError: ingestResult.error });
+});
+
 export default router;

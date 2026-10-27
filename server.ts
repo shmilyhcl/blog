@@ -36,6 +36,8 @@ import {
   getSubTaskProgress
 } from './src/db/sqlite';
 
+import { isRegisteredExecutor } from './src/integrations/agentExecutors';
+
 import {
   runDeveloperAgentStep,
   runTaskAgentStep,
@@ -348,8 +350,9 @@ app.post('/api/agent/runs', (req, res) => {
     : undefined;
 
   // Executor: which local agent CLI runs this task. 'claude' (default) uses
-  // the deep supervised pipeline; codex/pi go through the generic adapter.
-  const resolvedExecutor = ['claude', 'codex', 'pi'].includes(executor) ? executor : 'claude';
+  // the deep supervised pipeline; codex/pi (and custom executors registered
+  // via the `custom_agent_executors` setting) go through the generic adapter.
+  const resolvedExecutor = isRegisteredExecutor(String(executor || '')) ? executor : 'claude';
 
   const newRun: AgentRun = {
     id: Math.random().toString(36).substring(2, 9),
@@ -1088,6 +1091,12 @@ app.get('/api/settings/kv', (req, res) => {
     'selectedProvider', 'selectedModel', 'embeddingProvider', 'embeddingModel',
     'ragSystemPrompt', 'google_api_key', 'openai_api_key', 'deepseek_api_key',
     'openrouter_api_key', 'dashscope_api_key',
+    // Daily digest config (non-secret; read by the trending hub settings panel)
+    'trending_digest_enabled', 'trending_digest_time', 'trending_digest_keywords',
+    'trending_digest_platforms', 'trending_digest_per_platform',
+    'board_digest_enabled', 'board_digest_time',
+    // Auto PR after acceptance (non-secret)
+    'auto_pr_on_acceptance', 'auto_pr_base_branch',
   ];
   const settings: Record<string, string> = {};
   for (const key of keys) {
@@ -1422,6 +1431,10 @@ app.get('/api/projects', async (req, res) => {
 // -------------------------------------------------------------
 // Core CRON loop polling implementation (runs every 30s)
 // -------------------------------------------------------------
+// Daily digest tick (trending morning digest + board digest), once a minute.
+import { startDailyDigestScheduler } from './src/services/dailyDigestService';
+startDailyDigestScheduler();
+
 const cronTimer = setInterval(async () => {
   const schedules = getCronSchedules();
   const activeSchedules = schedules.filter(s => s.isActive);
@@ -1615,11 +1628,17 @@ async function bootstrap() {
   // No default webhook URL is set — users must configure their own.
 
 
-  if ((HOST === '0.0.0.0' || HOST === '::') && !AUTH_TOKEN) {
+  const isLoopbackHost = HOST === '127.0.0.1' || HOST === 'localhost' || HOST === '::1' || HOST === '::';
+  if (!isLoopbackHost && !AUTH_TOKEN) {
+    if (process.env.ALLOW_INSECURE_BIND !== '1') {
+      console.error('\n❌ Refusing to start: HOST=' + HOST + ' binds a network-reachable address while AUTH_TOKEN is not set.');
+      console.error('❌ This server exposes command-execution endpoints; running it unauthenticated on the network is not permitted.');
+      console.error('❌ Fix: set AUTH_TOKEN, or bind to 127.0.0.1 (default). To accept the risk explicitly, set ALLOW_INSECURE_BIND=1.');
+      process.exit(1);
+    }
     console.warn('\n⚠️  ==============================================================');
-    console.warn('⚠️  [SECURITY WARNING] Server is listening on 0.0.0.0 without AUTH_TOKEN!');
+    console.warn(`⚠️  [SECURITY WARNING] Server is listening on ${HOST} without AUTH_TOKEN (ALLOW_INSECURE_BIND=1).`);
     console.warn('⚠️  Remote devices on your local network could access command execution endpoints.');
-    console.warn('⚠️  Please configure AUTH_TOKEN in your .env or bind to 127.0.0.1 (default).');
     console.warn('⚠️  ==============================================================\n');
   }
 

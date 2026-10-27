@@ -14,6 +14,7 @@ import { Type } from '@google/genai';
 import {
   getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
   createChecklistItem, replaceChecklistAndDecompose, recordAcceptanceHistory, getLogs, createLog, getRun, listProjects,
+  getSetting,
 } from '../db/sqlite';
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
@@ -462,10 +463,54 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         acceptanceSummary: delivery.acceptanceSummary,
         report: delivery.report,
       });
+
+      // Optional auto-PR (setting `auto_pr_on_acceptance` = '1'): push the
+      // head branch and open the PR via gh so a passed card is review-ready
+      // without a manual step. Best-effort — failures never break settlement.
+      let autoPrLine = '';
+      if (getSetting('auto_pr_on_acceptance', '') === '1' && run.workingDir) {
+        try {
+          const { generatePullRequestDetails, createPullRequestViaGh } = await import('../services/pullRequestService');
+          const { runProjectGitCommand } = await import('../projectTooling');
+          const baseBranch = getSetting('auto_pr_base_branch', 'main');
+          const details = await generatePullRequestDetails(card, run.workingDir, baseBranch);
+          if (details.compareUrl) {
+            const push = await runProjectGitCommand(run.workingDir, `push -u origin ${details.headBranch}`);
+            if (!push.success) {
+              throw new Error(`分支推送失败: ${(push.stderr || push.stdout || '').trim().slice(0, 150)}`);
+            }
+            const creation = await createPullRequestViaGh({
+              title: details.prTitle,
+              body: details.prBody,
+              baseBranch: details.baseBranch,
+              headBranch: details.headBranch,
+            }, run.workingDir);
+            autoPrLine = creation.created
+              ? `**PR:** ${creation.prUrl || '已创建（gh 未返回链接）'}`
+              : `**PR 未创建:** ${creation.error || 'gh 返回失败'}`;
+          } else {
+            autoPrLine = '**PR:** 跳过（工作目录无远端仓库）';
+          }
+        } catch (e: any) {
+          autoPrLine = `**PR:** 自动创建失败（${String(e?.message || e).slice(0, 150)}）`;
+        }
+        try {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId,
+            sender: 'system',
+            message: `🎁 自动 PR：${autoPrLine.replace(/^\*\*PR[^:]*:\*\* ?/, '')}`,
+            isSafe: true, requiresApproval: false, isApproved: true,
+            timestamp: new Date().toISOString(),
+          });
+        } catch { /* best effort */ }
+      }
+
       void notifyFeishu(`卡片验收通过并交付：${card.title}`, [
         `**卡片:** ${card.title}`,
         `**交付总结:** ${verdict.summary || '所有验收标准均已达成并通过验证'}`,
         `**代码变动:** ${delivery.commitSha ? `Commit \`${delivery.commitSha.slice(0, 8)}\`` : '已生成本地修改'}`,
+        ...(autoPrLine ? [autoPrLine] : []),
         '已在看板标记为 done。',
       ], { success: true });
     } else {

@@ -17,7 +17,8 @@ import {
   Video,
   Layers,
   SlidersHorizontal,
-  ChevronRight
+  ChevronRight,
+  Bell
 } from 'lucide-react';
 import type { TrendingPlatform, TrendingItem, TrendingCategory } from '../../services/trendingService';
 
@@ -50,6 +51,71 @@ export default function TrendingHubModal({
   const [dispatchedIds, setDispatchedIds] = useState<Record<string, boolean>>({});
   const [savedDocIds, setSavedDocIds] = useState<Record<string, boolean>>({});
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({});
+
+  // ── Morning digest settings (trending_digest_* via /api/settings/kv) ──
+  const [digestOpen, setDigestOpen] = useState(false);
+  const [digestEnabled, setDigestEnabled] = useState(false);
+  const [digestTime, setDigestTime] = useState('09:00');
+  const [digestKeywords, setDigestKeywords] = useState('');
+  const [digestSaving, setDigestSaving] = useState(false);
+  const [digestSending, setDigestSending] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/settings/kv')
+      .then(r => r.json())
+      .then((d: any) => {
+        const s = d?.settings || {};
+        setDigestEnabled(s.trending_digest_enabled === '1');
+        if (s.trending_digest_time) setDigestTime(s.trending_digest_time);
+        if (s.trending_digest_keywords) setDigestKeywords(s.trending_digest_keywords);
+      })
+      .catch(() => { /* settings stay at defaults */ });
+  }, []);
+
+  const saveDigestSettings = async (enabled: boolean, time: string, keywords: string) => {
+    setDigestSaving(true);
+    try {
+      await fetch('/api/settings/kv', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'trending_digest_enabled', value: enabled ? '1' : '' }),
+      });
+      await fetch('/api/settings/kv', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'trending_digest_time', value: time }),
+      });
+      await fetch('/api/settings/kv', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'trending_digest_keywords', value: keywords }),
+      });
+      setDigestEnabled(enabled);
+      setDigestTime(time);
+      setDigestKeywords(keywords);
+    } catch (err: any) {
+      alert(`保存晨报设置失败: ${err.message}`);
+    } finally {
+      setDigestSaving(false);
+    }
+  };
+
+  const sendDigestNow = async () => {
+    setDigestSending(true);
+    try {
+      const res = await fetch('/api/trending/digest/send', { method: 'POST' });
+      const data = await res.json();
+      if (data.ok) {
+        alert(`晨报已发送（${data.itemCount} 条，是否真正推送取决于飞书 webhook 配置）`);
+      } else {
+        alert(`晨报未发送：${data.reason || '未知原因'}`);
+      }
+    } catch (err: any) {
+      alert(`晨报发送异常: ${err.message}`);
+    } finally {
+      setDigestSending(false);
+    }
+  };
 
   // 1. Fetch Platforms
   useEffect(() => {
@@ -312,6 +378,15 @@ export default function TrendingHubModal({
 
           <div className="flex items-center gap-2">
             <button
+              onClick={() => setDigestOpen(v => !v)}
+              className={`p-2 rounded-lg transition-colors cursor-pointer ${
+                digestEnabled ? 'text-amber-600 bg-amber-50 hover:bg-amber-100' : 'text-slate-500 hover:text-slate-800 hover:bg-slate-200'
+              }`}
+              title="信息源晨报设置（每日定时推送去重热点至飞书）"
+            >
+              <Bell className="w-4 h-4" />
+            </button>
+            <button
               onClick={() => loadItems(true)}
               disabled={refreshing || loading}
               className="p-2 text-slate-500 hover:text-slate-800 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
@@ -328,6 +403,55 @@ export default function TrendingHubModal({
             </button>
           </div>
         </div>
+
+        {/* ── Morning digest settings panel ─────────────────────── */}
+        {digestOpen && (
+          <div className="px-6 py-3 border-b border-amber-100 bg-amber-50/60 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+            <label className="flex items-center gap-1.5 font-medium text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={digestEnabled}
+                onChange={e => setDigestEnabled(e.target.checked)}
+                className="accent-amber-600"
+              />
+              每日晨报
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-600">
+              推送时间
+              <input
+                type="time"
+                value={digestTime}
+                onChange={e => setDigestTime(e.target.value)}
+                className="px-1.5 py-0.5 border border-slate-300 rounded bg-white font-mono"
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-600 flex-1 min-w-[220px]">
+              关键词过滤
+              <input
+                type="text"
+                value={digestKeywords}
+                onChange={e => setDigestKeywords(e.target.value)}
+                placeholder="逗号分隔，如：AI,Agent,前端；留空推全部"
+                className="flex-1 px-2 py-0.5 border border-slate-300 rounded bg-white"
+              />
+            </label>
+            <button
+              onClick={() => void saveDigestSettings(digestEnabled, digestTime, digestKeywords)}
+              disabled={digestSaving}
+              className="px-3 py-1 rounded-lg bg-amber-600 text-white font-medium hover:bg-amber-700 disabled:opacity-50 cursor-pointer transition-colors"
+            >
+              {digestSaving ? '保存中…' : '保存'}
+            </button>
+            <button
+              onClick={() => void sendDigestNow()}
+              disabled={digestSending}
+              className="px-3 py-1 rounded-lg border border-amber-300 bg-white text-amber-700 font-medium hover:bg-amber-100 disabled:opacity-50 cursor-pointer transition-colors"
+              title="立即抓取并发送一次（也用于测试 webhook 配置）"
+            >
+              {digestSending ? '发送中…' : '立即发送'}
+            </button>
+          </div>
+        )}
 
         {/* ── Subheader: Category & Search Bar ───────────────────── */}
         <div className="px-6 py-3 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3">
