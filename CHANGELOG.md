@@ -5,6 +5,50 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 按日期组织（个人项目，未采用语义化版本号）。
 
+## 2026-10-28 — 个人场景三连：信息源定时晨报 / 小说连续性账本 / 验收自动 PR
+
+按个人使用优先级（信息获取 → 写作 → 开发）补齐的三组能力：
+
+### ① 数据获取：定时晨报 + 收藏入库闭环
+- **信息源定时晨报**（新 `src/services/dailyDigestService.ts`）：每日到点自动抓取全部热点平台 → 跨源去重（标题 bigram Dice 相似度 > 0.6 判重）→ 关键词过滤（命中过少自动补充其他热点）→ 按平台分组推送飞书（复用静默时段逻辑）；每分钟 tick、每日最多一次、失败记当日防重试风暴。设置项 `trending_digest_enabled/time/keywords/platforms/per_platform`，热点中心弹窗新增 🔔 晨报设置面板（开关/时间/关键词/立即发送），`POST /api/trending/digest/send` 手动触发（冒烟实测 9 平台去重 24 条推送成功）
+- **看板晨报同时可调度**：`board_digest_enabled/board_digest_time` 到点对全部看板推送每日摘要（与手动 `POST /:boardId/daily-digest` 同一实现，路由改为复用 `sendBoardDailyDigest`）；顺带修复「今日已交付」按 UTC 日统计的语义错误（卡片存 UTC ISO、晨报按本地日，`localDayOfIso` 换算）
+- **trending 入库补上向量化**：`saveItemToKnowledge` 原来只插行（`hasEmbedding` 恒 0，检索不到！）——补调 `collector.ingestDocument` 完成分块+嵌入，返回 chunks/ingestError
+- **采集条目入库**：新 `POST /api/knowledge/from-collected`，数据抓取面板的 collected_items（正文已在库）直接建 RAG 文档并向量化
+
+### ② 写作：章节连续性账本
+- **前情摘要 + 伏笔账本**（story.ts）：整本生成的每章由同一次 LLM 调用顺带产出 `recap`（50-100 字本章事件）与 `foreshadowing`（新埋伏笔），写入 `continuity.json`；下一章 prompt 注入**最近 3 章摘要 + 未回收伏笔清单（上限 10 条）**，长篇人设漂移/伏笔丢失有了机械防线；断点恢复自动补账本（旧章节无 recap 也登记占位），纯降级不破坏既有流程
+- **save-chapter 改稿保护**：覆盖保存前自动留一份 `.bak`，重写不再丢旧稿
+
+### ③ 开发：验收通过自动建 PR
+- **`auto_pr_on_acceptance=1` 后**：卡片验收通过 → 结算链自动 `git push -u origin <head>`（走 runProjectGitCommand 元字符拦截 + argv spawn）→ `gh pr create`（已存在则定位既有 PR）→ PR 链接写进飞书通知与 run 日志；push/gh 失败不阻断结算（卡片照常 done，通知带失败原因）；基线分支可配 `auto_pr_base_branch`（默认 main）
+
+### 测试
+- 新增 14 个单测（dailyDigestService 7 / story.continuity 4 / pipeline 自动 PR 3），全量 **440/440** 通过、`tsc --noEmit` 与 `npm run build` 通过、启动冒烟 + 晨报端点实测成功（devServerService 一例并发时序抖动单独重跑通过，与本次改动无关）
+
+### 文档体系
+- 新建 `docs/` 五份常驻文档：**architecture.md**（架构设计：模块分层/子系统/数据层/安全模型/已知债）、**deployment.md**（部署：本地/Docker/环境变量全表/备份/安全自查/CI）、**usage.md**（三场景使用手册 + 设置项速查表）、**key-flows.md**（八条关键流程时序，标注源码入口与排障点）、**TODO.md**（待验证清单/P1-P3 路线图/明确不做项）；verification-runbook.md 增补 §7（2026-10-28 新功能验证项）；双语 README 增加文档索引；architecture-review.md 保留为历史审计快照不再更新
+
+## 2026-10-27 — 工程化交付（Docker/CI/双语 README）+ 执行器扩展与隔离 + PR API 化
+
+对标主流开源（vibe-kanban / OpenHands 等）评估后按优先级补齐的四个批次：
+
+### 批次1：工程化交付
+- **Docker 部署四件套**：多阶段 `Dockerfile`（构建期 vite+esbuild、运行期仅生产依赖 + git；`INSTALL_AGENT_CLIS=1` 默认预装 claude/codex CLI；非 root 用户、healthcheck）、`.dockerignore`（排除密钥与本地状态）、`docker-compose.yml`（端口默认只绑宿主机 127.0.0.1、`AUTH_TOKEN` 必填校验、data/uploads/agent-projects 命名卷）
+- **服务器启动加固**：绑定**任意非环回地址**（不再只识别 0.0.0.0/::）且未设 `AUTH_TOKEN` 时**拒绝启动**，需显式 `ALLOW_INSECURE_BIND=1` 才放行并告警
+- **GitHub Actions CI**：push/PR 触发 `tsc --noEmit` + 全量单测 + Docker 镜像构建验证
+- **双语 README**：新英文 `README.md`，原中文版迁至 `README.zh-CN.md`，均补充 Docker 部署与扩展性文档
+- `.env.example` 补齐 HOST / AUTH_TOKEN / ALLOW_INSECURE_BIND / DISPATCH_DOCKER_* / FEISHU_WEBHOOK
+
+### 批次2：执行器配置化 + PR 真实创建
+- **自定义执行器（零代码接入）**：`custom_agent_executors` 设置注册任意 CLI Agent（id 校验 `^[a-z0-9][a-z0-9_-]{0,31}$`、与内置冲突拒收、command 首词为二进制其余为前置参数）；派发链路 4 处硬编码 `['claude','codex','pi']` 校验全部改为 `isRegisteredExecutor`
+- **PR 经 gh 真实创建**：`createPullRequestViaGh` 在卡片工作目录 `gh pr create`（argv 传参不进 shell；已存在时经 `gh pr view --json url` 定位既有 PR；未推送分支给出 push 提示）；PR 弹窗新增「gh 直接创建 PR」按钮（保留用户编辑后的标题/正文），成功后显示绿色 PR 链接，失败回落网页 compare 链接
+
+### 批次3：派发可选 Docker 隔离
+- **`buildGenericAgentCommand` / `resolveDockerIsolation`**：设置 `dispatch_docker_image`（或 env `DISPATCH_DOCKER_IMAGE`）后，通用执行器派发包裹为 `docker run --rm -i --user <uid>:<gid> -v <workdir>:/workspace -w /workspace [extra] <image> <cli>`；容器环境刻意最小化（密钥经 `dispatch_docker_extra_args` 的 `-e` 显式注入）；Claude 深度监督流水线保持宿主机执行
+
+### 测试
+- 新增 `agentExecutors.test.ts`（8 例：自定义解析/注册判定/Docker 包裹/配置解析）与 `pullRequestService.test.ts` gh 创建 5 例；全量 426 单测通过、`tsc --noEmit` 与 `npm run build` 验证通过（Docker 镜像构建由 CI docker-build job 首推验证）
+
 ## 2026-09-20 ~ 09-28 — 看板连接层（外部任务源 / Agent 执行器 / 验收管道）+ 全库安全加固
 
 ## 2026-09-30（三）— 失败日志直达 + 执行中实时日志 + failover 死锁修复

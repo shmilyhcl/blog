@@ -120,3 +120,17 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 - codex/pi 无进程内监督，仅有输出危险标记扫描（启发式事后网）；
 - claude 派发消耗真实 token，依赖本机 `~/.claude` 凭据；
 - `feishu-cli` 未安装时向导显示"未安装"并禁用后续步骤——正确行为。
+
+## 7. 2026-10-28 新功能验证（晨报 / 自动 PR / 连续性 / 入库 embed）
+
+**覆盖逻辑**：见 [key-flows.md](key-flows.md) §3/§4/§6 与 CHANGELOG 2026-10-28。单测共 14 个已全绿，本节只记真环境待确认项。
+
+| 项 | 前置 | 步骤 | 预期 | 状态 |
+|---|---|---|---|---|
+| 晨报手动触发 | `feishu_webhook_url` 已配 | 热点中心 🔔 面板「立即发送」，或 `POST /api/trending/digest/send` | `{ok:true,sent:true,itemCount≈20+}`；群内收到按平台分组摘要（跨源重复已合并） | ✅ 2026-10-28 实测（9 平台 / 24 条 / 推送成功） |
+| 晨报定时触发 | 开 `trending_digest_enabled` + 时间 | 服务跑过到点时刻 | 到点仅推一次；`GET /api/settings/kv` 可见 `trending_digest_last_sent` 记当日 | ⏸️ 待跑一天确认 |
+| 自动 PR | `auto_pr_on_acceptance=1` + gh 已登录 + 卡片分支已推送 + worktree 有远端 | 跑一张能通过验收的卡 | run 日志出现「🎁 自动 PR」；飞书通知含 PR 链接；push/gh 失败时卡片仍 done 且通知带原因 | ⏸️ 单测绿，待真机 |
+| trending 入库向量化 | 任意热点条目 | 热点条目「入库」→ RAG 问答检索其标题关键词 | 能检索到（修复前 `hasEmbedding=0` 永远搜不到） | ⏸️ 待抽查 |
+| 采集条目入库 | 数据抓取面板有条目 | `POST /api/knowledge/from-collected`（body `{itemId}`，id 见 `GET /api/collected`） | 返回 docId/chunks；RAG 可检索 | ⏸️ 待抽查 |
+| 连续性账本 | 整本导出 ≥3 章 | 导出后看工程目录 | `continuity.json` 每章含 recap/foreshadowing；从日志/后续章 prompt 可见「前情摘要」块；中断续跑不丢账本 | ⏸️ 待下次导出 |
+| 改稿备份 | 画布保存同一章节两次 | 第二次保存后 | 同目录出现 `chapter_xxx.md.bak`（上一版） | ✅ 代码路径简单，随手可验 |
