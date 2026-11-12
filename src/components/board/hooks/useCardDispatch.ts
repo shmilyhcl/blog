@@ -54,14 +54,18 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     };
   }, [agentStatus, card?.id, boardId]);
 
-  const dispatch = useCallback(async (executor?: string, workingDir?: string | null) => {
+  const dispatch = useCallback(async (executor?: string, workingDir?: string | null, nodeId?: string | null) => {
     if (!card || !boardId) return;
     setAgentStatus('running');
     setAgentSummary(null);
     const r = await fetch(`/api/boards/${boardId}/cards/${card.id}/dispatch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ executor: executor || 'claude', workingDir: workingDir || undefined }),
+      body: JSON.stringify({
+        executor: executor || 'claude',
+        workingDir: workingDir || undefined,
+        nodeId: nodeId || undefined,
+      }),
     });
     if (!r.ok) {
       setAgentStatus('failed');
@@ -75,17 +79,24 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
       setAgentSummary(`排队中（第 ${data.position ?? 1} 位）`);
       return;
     }
+    if (data.routingReason) {
+      setAgentSummary(data.routingReason);
+    }
     setRunId(data.runId);
   }, [boardId, card]);
 
-  const resume = useCallback(async (executor?: string, workingDir?: string | null) => {
+  const resume = useCallback(async (executor?: string, workingDir?: string | null, nodeId?: string | null) => {
     if (!card || !boardId) return;
     setAgentStatus('running');
     setAgentSummary(null);
     const r = await fetch(`/api/boards/${boardId}/cards/${card.id}/resume`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ executor: executor || 'claude', workingDir: workingDir || undefined }),
+      body: JSON.stringify({
+        executor: executor || 'claude',
+        workingDir: workingDir || undefined,
+        nodeId: nodeId || undefined,
+      }),
     });
     if (!r.ok) {
       setAgentStatus(card.agent_status || 'failed');

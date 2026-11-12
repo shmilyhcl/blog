@@ -13,10 +13,11 @@ const ProjectsPanel = lazy(() => import('./components/ProjectsPanel'));
 const TechTemplatesPanel = lazy(() => import('./components/TechTemplatesPanel'));
 const KnowledgePanel = lazy(() => import('./components/KnowledgePanel'));
 const BoardWorkspace = lazy(() => import('./components/board/BoardWorkspace'));
+const AgentFleetPanel = lazy(() => import('./components/AgentFleetPanel'));
 
-type TabKey = 'developer' | 'tasker' | 'story' | 'board' | 'knowledge' | 'projects' | 'templates' | 'console';
+type TabKey = 'developer' | 'tasker' | 'story' | 'board' | 'fleet' | 'knowledge' | 'projects' | 'templates' | 'console';
 
-const TAB_KEYS: TabKey[] = ['developer', 'tasker', 'story', 'board', 'knowledge', 'projects', 'templates', 'console'];
+const TAB_KEYS: TabKey[] = ['developer', 'tasker', 'story', 'board', 'fleet', 'knowledge', 'projects', 'templates', 'console'];
 
 function tabFromHash(): TabKey | null {
   const hash = window.location.hash.replace(/^#/, '');
@@ -214,6 +215,21 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => openTab('fleet')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
+                activeTab === 'fleet'
+                  ? 'text-white bg-indigo-600 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+              title="全局统一注册、发行多机/多实例 Agent 与每日额度治理"
+            >
+              <div className="flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5" />
+                <span>Agent 发行中心</span>
+              </div>
+            </button>
+
+            <button
               onClick={() => openTab('knowledge')}
               className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'knowledge'
@@ -365,6 +381,15 @@ export default function App() {
                   <div className={isImmersive ? 'flex-1 flex flex-col min-h-[calc(100vh-20px)]' : 'flex-1 flex flex-col min-h-[calc(100vh-120px)]'}>
                     <BoardWorkspace isImmersive={isImmersive} onToggleImmersive={toggleImmersive} />
                   </div>
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.has('fleet') && (
+            <div className={activeTab === 'fleet' ? '' : 'hidden'}>
+              <ErrorBoundary fallbackTitle="全局 Agent 发行中心面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <AgentFleetPanel />
                 </Suspense>
               </ErrorBoundary>
             </div>

@@ -5,9 +5,10 @@ import {
   X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square,
   Sparkles, ExternalLink, Send, FileText, Maximize2, Minimize2, Copy, Check,
   GitCompare, GitBranch, RefreshCw, Code2, Calendar, Clock, AlertCircle, GitCommit, ShieldCheck,
-  GitPullRequest, BellRing, Box, GitFork, PauseCircle
+  GitPullRequest, BellRing, Box, GitFork, PauseCircle, Cpu, Layers
 } from 'lucide-react';
-import type { Board, Card, Sprint } from '../../types';
+import type { Board, Card, Sprint, AgentRole } from '../../types';
+import { ROLE_META, type AgentNodeWithQuota } from './fleetMeta';
 import { useCardDispatch } from './hooks/useCardDispatch';
 import { useCardChecklist } from './hooks/useCardChecklist';
 import CodeReviewPanel, { type CodeReviewReport } from './CodeReviewPanel';
@@ -66,9 +67,10 @@ interface Props {
   onSave: (patch: Partial<Card>) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onUpdateBoard?: (patch: { working_dir?: string | null }) => Promise<void>;
+  onRefreshBoard?: () => void;
 }
 
-export default function CardDetailModal({ card, board, sprints, allCards, autoOpenLogs, onClose, onSave, onDelete, onUpdateBoard }: Props) {
+export default function CardDetailModal({ card, board, sprints, allCards, autoOpenLogs, onClose, onSave, onDelete, onUpdateBoard, onRefreshBoard }: Props) {
   const [title, setTitle] = useState(card.title);
   const [description, setDescription] = useState(card.description || '');
   const [status, setStatus] = useState(card.status);
@@ -76,6 +78,17 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [tagsText, setTagsText] = useState(card.tags.join(', '));
   const [sprintId, setSprintId] = useState(card.sprint_id || '');
   const [dependsOn, setDependsOn] = useState<string[]>(Array.isArray(card.depends_on) ? card.depends_on : []);
+  const [agentRole, setAgentRole] = useState<string>(card.agent_role || '');
+  const [assignedNodeId, setAssignedNodeId] = useState<string>(card.assigned_node_id || 'auto');
+  const [gitBranch, setGitBranch] = useState<string>(card.git_branch || '');
+  const [deployCommand, setDeployCommand] = useState<string>(card.deploy_command || '');
+  const [deployTargets, setDeployTargets] = useState<Array<{ node_id: string; working_dir?: string | null; command?: string | null }>>(
+    Array.isArray(card.deploy_targets) ? card.deploy_targets : []
+  );
+  const [deployRunning, setDeployRunning] = useState(false);
+  const [clarifyLoading, setClarifyLoading] = useState(false);
+  const [agentNodes, setAgentNodes] = useState<AgentNodeWithQuota[]>([]);
+  const [multiDecomposing, setMultiDecomposing] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [newItem, setNewItem] = useState('');
   const [logs, setLogs] = useState<Array<{ sender?: string; message?: string; timestamp?: string }> | null>(null);
@@ -95,6 +108,54 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [showReportPreview, setShowReportPreview] = useState(false);
   const [deliveryReport, setDeliveryReport] = useState<string | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
+
+  // Deploy Matrix (部署矩阵): per-machine deploy steps, saved as deploy_targets
+  const saveDeployTargets = async (next: Array<{ node_id: string; working_dir?: string | null; command?: string | null }>) => {
+    setDeployTargets(next);
+    await onSave({ deploy_targets: next.length > 0 ? next : null });
+  };
+  const runDeployMatrix = async () => {
+    setDeployRunning(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/deploy`, { method: 'POST' });
+      const d = await r.json();
+      if (d.ok) {
+        showToast('部署矩阵执行完成：全部目标机器成功，结果已写入卡片评论', 'success');
+      } else if (Array.isArray(d.results)) {
+        const failed = d.results.filter((x: any) => !x.success).map((x: any) => x.node_name).join('、');
+        showToast(`部署矩阵部分失败（${failed || '未知节点'}），详情见卡片评论`, 'error');
+      } else {
+        showToast(d.error || '部署矩阵执行失败', 'error');
+      }
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`部署请求失败: ${e?.message || e}`, 'error');
+    } finally {
+      setDeployRunning(false);
+    }
+  };
+
+  // Readiness gate (就绪门): re-judge context sufficiency with comment feed
+  const recheckClarify = async () => {
+    setClarifyLoading(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/clarify`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '重新评估失败');
+      if (d.assessment?.ready) {
+        showToast('✅ 上下文已充分，解除等待；可在下次启动流水中自动拆分派发', 'success');
+      } else if (d.assessment) {
+        showToast(`🟡 仍需澄清（${(d.assessment.questions || []).length} 个问题已更新到卡片评论）`, 'info');
+      } else {
+        showToast('就绪评估暂时不可用（模型调用失败），状态未变', 'info');
+      }
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`重新评估失败: ${e?.message || e}`, 'error');
+    } finally {
+      setClarifyLoading(false);
+    }
+  };
 
   const handleWritebackChecklist = async () => {
     setWritingChecklist(true);
@@ -428,7 +489,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
 
 
 
-  // Scan available local agent CLIs once per modal open.
+  // Scan available local agent CLIs & distributed Agent Fleet nodes once per modal open.
   useEffect(() => {
     fetch('/api/agents').then(r => r.json()).then(d => {
       if (Array.isArray(d.agents) && d.agents.length > 0) {
@@ -437,6 +498,12 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
         if (firstAvailable) setExecutor(firstAvailable.id);
       }
     }).catch(() => { /* keep claude default */ });
+
+    fetch('/api/agent-nodes').then(r => r.json()).then(d => {
+      if (Array.isArray(d.nodes)) {
+        setAgentNodes(d.nodes);
+      }
+    }).catch(() => {});
   }, []);
 
   const handleDecompose = async () => {
@@ -454,6 +521,40 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
       showToast(`拆解失败：${e?.message || e}`, 'error', 8000);
     } finally {
       setDecomposing(false);
+    }
+  };
+
+  const handleMultiRoleDecompose = async (autoDispatchReady: boolean = false) => {
+    setMultiDecomposing(true);
+    setDecomposePlan('');
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/decompose-multi`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoDispatchReady, includeDeploy: true }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '多角色协同拆解失败');
+      const created: Card[] = Array.isArray(d.createdCards) ? d.createdCards : [];
+      const dispatchedCount = Array.isArray(d.autoDispatchedCardIds) ? d.autoDispatchedCardIds.length : 0;
+      const summaryLines = created.map((c, idx) =>
+        `${idx + 1}. ${c.title} -> 节点: ${c.assigned_node_id || 'auto'} | 分支: ${c.git_branch || 'main'}`
+      );
+      setDecomposePlan(
+        `✨ Super-Agent 多角色协同拆卡完成（共生成 ${created.length} 张子卡片${dispatchedCount > 0 ? `，已自动并发派发 ${dispatchedCount} 张无阻塞前置卡` : ''}）：\n` +
+        summaryLines.join('\n') +
+        (d.apiContract ? `\n\n🤝 共享接口契约：\n${d.apiContract}` : '')
+      );
+      if (d.parentCard?.description) {
+        setDescription(d.parentCard.description);
+      }
+      onRefreshBoard?.();
+      showToast(`已按角色拆分为 ${created.length} 张协同子卡片（前端/后端/联调/部署）！`, 'success', 6000);
+    } catch (e: any) {
+      setDecomposePlan(`❌ 多角色拆解失败：${e?.message || e}`);
+      showToast(`多角色拆解失败：${e?.message || e}`, 'error', 8000);
+    } finally {
+      setMultiDecomposing(false);
     }
   };
 
@@ -1465,14 +1566,16 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
           {/* Agent 区块 */}
           <section className="border-t border-slate-200 pt-3 mt-1">
             <div className="flex items-center justify-between mb-2">
-              <h4 className="text-xs font-semibold text-slate-700">
-                Agent · <span className="font-mono text-slate-500">{board.agent_type}</span>
+              <h4 className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Super-Agent 角色路由与执行节点</span>
+                <span className="font-mono text-slate-400">({board.agent_type})</span>
               </h4>
               <select
                 value={executor}
                 onChange={e => setExecutor(e.target.value)}
                 className="text-xs border border-slate-300 rounded px-1.5 py-0.5 bg-white"
-                title="选择本地 Agent CLI（扫描 PATH 检测可用性）"
+                title="选择默认 Agent CLI"
               >
                 {agents.map(a => (
                   <option key={a.id} value={a.id} disabled={!a.available}>
@@ -1482,17 +1585,221 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
               </select>
             </div>
 
-            {/* AI 拆解与验收标准模板库 */}
+            {/* 角色标签 + 目标机器 Agent 节点 + Git 分支 + 部署命令 */}
+            <div className="bg-indigo-50/40 border border-indigo-100 rounded-lg p-2.5 mb-3 space-y-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-0.5">任务角色 (Role)</label>
+                  <select
+                    value={agentRole}
+                    onChange={async (e) => {
+                      const next = e.target.value;
+                      setAgentRole(next);
+                      await onSave({ agent_role: (next || null) as any });
+                    }}
+                    className="w-full text-xs border border-slate-300 rounded px-2 py-1 bg-white"
+                  >
+                    <option value="">🤖 自动推断角色</option>
+                    {(Object.keys(ROLE_META) as AgentRole[]).map(r => (
+                      <option key={r} value={r}>
+                        {ROLE_META[r].label} — {ROLE_META[r].desc}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-0.5">
+                    分配执行节点（支持限额耗尽自动 Failover）
+                  </label>
+                  <select
+                    value={assignedNodeId}
+                    onChange={async (e) => {
+                      const next = e.target.value;
+                      setAssignedNodeId(next);
+                      await onSave({ assigned_node_id: next === 'auto' ? null : next });
+                    }}
+                    className="w-full text-xs border border-slate-300 rounded px-2 py-1 bg-white"
+                  >
+                    <option value="auto">⚡ Auto（按角色专长与今日剩余额度自动匹配）</option>
+                    {agentNodes.map(n => {
+                      const quotaNote = n.daily_max_runs > 0
+                        ? `今日 ${n.used_runs_today}/${n.daily_max_runs}次`
+                        : '不限次';
+                      const statusIcon = n.quota_allowed === false ? '🔴' : n.status === 'offline' ? '⚫' : '🟢';
+                      return (
+                        <option key={n.id} value={n.id}>
+                          {statusIcon} {n.name} [{n.roles.join('/')}] ({quotaNote})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-0.5">关联 Git 分支 (feat/int/main)</label>
+                  <input
+                    value={gitBranch}
+                    onChange={e => setGitBranch(e.target.value)}
+                    onBlur={() => onSave({ git_branch: gitBranch.trim() || null })}
+                    placeholder="如 feat/fe-login 或 int/qa-merge"
+                    className="w-full text-xs font-mono border border-slate-300 rounded px-2 py-1 bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-0.5">远程拉取/部署指令 (Deploy Command)</label>
+                  <input
+                    value={deployCommand}
+                    onChange={e => setDeployCommand(e.target.value)}
+                    onBlur={() => onSave({ deploy_command: deployCommand.trim() || null })}
+                    placeholder="如 git pull origin main && npm run build"
+                    className="w-full text-xs font-mono border border-slate-300 rounded px-2 py-1 bg-white"
+                  />
+                </div>
+              </div>
+
+              {/* Readiness gate: waiting-for-clarification panel */}
+              {(card.clarify_state === 'waiting' || (Array.isArray(card.clarify_questions) && card.clarify_questions.length > 0)) && (
+                <div className="mt-2.5 rounded-lg border border-amber-300 bg-amber-50 p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between flex-wrap gap-1.5">
+                    <span className="text-[11px] font-semibold text-amber-800 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      等待澄清 — 开发助手判定实施上下文不足，暂不派发
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void recheckClarify()}
+                      disabled={clarifyLoading}
+                      className="text-[11px] px-2 py-0.5 rounded border border-amber-400 text-amber-800 bg-white hover:bg-amber-100 disabled:opacity-50 cursor-pointer flex items-center gap-1 font-medium"
+                      title="带着下方评论区的全部补充信息重新评估；充分则解除等待，下轮启动流水自动继续"
+                    >
+                      {clarifyLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+                      重新评估上下文
+                    </button>
+                  </div>
+                  <ul className="text-[11px] text-amber-900 leading-relaxed list-disc pl-4">
+                    {(card.clarify_questions || []).map((q, i) => <li key={i}>{q}</li>)}
+                  </ul>
+                  <p className="text-[10px] text-amber-700/80">
+                    在下方评论区回答上述问题（或粘贴接口契约/目录/约束/验收方式），然后点「重新评估上下文」；下次启动流水也会自动复核。
+                  </p>
+                </div>
+              )}
+
+              {/* Deploy Matrix: per-machine deploy targets */}
+              <div className="mt-2.5 pt-2.5 border-t border-slate-100">
+                <div className="flex items-center justify-between flex-wrap gap-1.5 mb-1.5">
+                  <label className="block text-[11px] font-medium text-slate-600">
+                    部署矩阵 Deploy Targets（验收通过后在对应机器逐台拉取最新并执行）
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void saveDeployTargets([...deployTargets, { node_id: '', working_dir: '', command: '' }])}
+                      className="text-[11px] px-2 py-0.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                    >
+                      + 添加目标机器
+                    </button>
+                    {deployTargets.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void runDeployMatrix()}
+                        disabled={deployRunning}
+                        className="text-[11px] px-2 py-0.5 rounded border border-emerald-300 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer flex items-center gap-1 font-medium"
+                        title="按顺序在每台目标机器上执行部署命令，结果写入卡片评论并推送飞书"
+                      >
+                        {deployRunning ? <Loader2 className="w-3 h-3 animate-spin" /> : <Rocket className="w-3 h-3" />}
+                        执行部署矩阵
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {deployTargets.length === 0 ? (
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    未配置。为每台需要部署的机器添加一行：选择节点 + 工作目录 + 命令（命令留空则回退使用上方 Deploy Command）。默认需在验收后手动点「执行部署矩阵」；设置 deploy_requires_approval=0 可改为验收后自动执行。
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {deployTargets.map((t, i) => (
+                      <div key={i} className="flex items-center gap-1.5">
+                        <select
+                          value={t.node_id || ''}
+                          onChange={e => {
+                            const next = deployTargets.map((tt, j) => (j === i ? { ...tt, node_id: e.target.value } : tt));
+                            void saveDeployTargets(next);
+                          }}
+                          className="w-36 text-[11px] border border-slate-300 rounded px-1 py-1 bg-white"
+                        >
+                          <option value="">选择节点…</option>
+                          {agentNodes.map(n => (
+                            <option key={n.id} value={n.id}>
+                              {n.transport === 'ssh' ? '🖧' : '💻'} {n.name}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          value={t.working_dir || ''}
+                          onChange={e => setDeployTargets(prev => prev.map((tt, j) => (j === i ? { ...tt, working_dir: e.target.value } : tt)))}
+                          onBlur={() => void saveDeployTargets(deployTargets)}
+                          placeholder="工作目录（空=节点默认）"
+                          className="flex-1 min-w-0 text-[11px] font-mono border border-slate-300 rounded px-1.5 py-1 bg-white"
+                        />
+                        <input
+                          value={t.command || ''}
+                          onChange={e => setDeployTargets(prev => prev.map((tt, j) => (j === i ? { ...tt, command: e.target.value } : tt)))}
+                          onBlur={() => void saveDeployTargets(deployTargets)}
+                          placeholder="部署命令（空=回退 Deploy Command）"
+                          className="flex-1 min-w-0 text-[11px] font-mono border border-slate-300 rounded px-1.5 py-1 bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void saveDeployTargets(deployTargets.filter((_, j) => j !== i))}
+                          className="text-slate-400 hover:text-rose-600 cursor-pointer shrink-0"
+                          title="移除该部署目标"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* AI 拆解与多角色协同拆卡 */}
             <div className="mb-3 flex items-center justify-between flex-wrap gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   onClick={handleDecompose}
-                  disabled={decomposing}
+                  disabled={decomposing || multiDecomposing}
                   className="text-xs px-2.5 py-1 rounded border border-teal-300 text-teal-700 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 flex items-center gap-1 cursor-pointer font-medium"
-                  title="用模型把卡片拆解为待办清单 + 验收标准（可结合内置知识库）"
+                  title="拆解当前单张卡片内部的待办清单 + 验收标准"
                 >
                   {decomposing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
-                  AI 拆解
+                  单卡 AI 拆解
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleMultiRoleDecompose(false)}
+                  disabled={multiDecomposing || decomposing}
+                  className="text-xs px-2.5 py-1 rounded border border-indigo-300 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 flex items-center gap-1 cursor-pointer font-medium"
+                  title="将母需求按【接口契约 + 前端卡 + 后端卡 + 联调验证卡 + 部署上线卡】拆分为多张 DAG 子卡片并自动分配对应的 Agent 节点"
+                >
+                  {multiDecomposing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Layers className="w-3 h-3" />}
+                  ✨ 多角色拆卡 (FE/BE/QA/Deploy)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleMultiRoleDecompose(true)}
+                  disabled={multiDecomposing || decomposing}
+                  className="text-xs px-2.5 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 flex items-center gap-1 cursor-pointer font-medium shadow-2xs"
+                  title="一键拆分前后端/联调/部署子卡片，并立即并发派发前后端卡片，完成后自动唤醒联调与部署！"
+                >
+                  {multiDecomposing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Rocket className="w-3 h-3" />}
+                  拆卡并并发启动全链路
                 </button>
 
                 {/* 验收模板库下拉 */}
@@ -1645,7 +1952,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
 
             {agentStatus === 'idle' && (
               <button
-                onClick={() => dispatch(executor, workingDirDraft || null)}
+                onClick={() => dispatch(executor, workingDirDraft || null, assignedNodeId)}
                 className="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded hover:bg-indigo-700 flex items-center gap-1.5"
               >
                 <Rocket className="w-3.5 h-3.5" /> 发送给 Agent
@@ -1683,7 +1990,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                     <LogList logs={logs} />
                   )}
                 </details>
-                <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">再次执行</button>
+                <button onClick={() => dispatch(executor, workingDirDraft || null, assignedNodeId)} className="text-indigo-600 hover:underline">再次执行</button>
               </div>
             )}
             {agentStatus === 'interrupted' && (
@@ -1699,12 +2006,12 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => resume(executor, workingDirDraft || null)}
+                    onClick={() => resume(executor, workingDirDraft || null, assignedNodeId)}
                     className="px-2.5 py-1 bg-orange-600 hover:bg-orange-700 text-white rounded text-xs font-medium cursor-pointer shadow-xs inline-flex items-center gap-1"
                   >
                     <span>从断点继续执行 (Resume)</span>
                   </button>
-                  <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">从头重新执行</button>
+                  <button onClick={() => dispatch(executor, workingDirDraft || null, assignedNodeId)} className="text-indigo-600 hover:underline">从头重新执行</button>
                 </div>
               </div>
             )}
@@ -1727,9 +2034,9 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                   )}
                 </details>
                 <div className="flex items-center gap-2">
-                  <button onClick={() => resume(executor, workingDirDraft || null)} className="text-orange-600 hover:underline font-medium">从断点恢复 (Resume)</button>
+                  <button onClick={() => resume(executor, workingDirDraft || null, assignedNodeId)} className="text-orange-600 hover:underline font-medium">从断点恢复 (Resume)</button>
                   <span className="text-slate-300">|</span>
-                  <button onClick={() => dispatch(executor, workingDirDraft || null)} className="text-indigo-600 hover:underline">重试</button>
+                  <button onClick={() => dispatch(executor, workingDirDraft || null, assignedNodeId)} className="text-indigo-600 hover:underline">重试</button>
                 </div>
               </div>
             )}

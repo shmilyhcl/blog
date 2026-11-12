@@ -1,4 +1,5 @@
 import React, { useCallback, useState, useMemo, useEffect, useRef } from 'react';
+import { Cpu, Server, ShieldAlert, Settings2, ArrowUpRight } from 'lucide-react';
 import { useBoards } from './hooks/useBoards';
 import { useCards } from './hooks/useCards';
 import { useSprints } from './hooks/useSprints';
@@ -19,6 +20,8 @@ import WebviewPreviewModal from './WebviewPreviewModal';
 import ReleaseApprovalModal from './ReleaseApprovalModal';
 import TrendingHubModal from './TrendingHubModal';
 import ArchiveTrashModal from './ArchiveTrashModal';
+import { ROLE_META, type AgentNodeWithQuota } from './fleetMeta';
+import BoardAgentBindingModal from './BoardAgentBindingModal';
 import BoardActivityBar from './BoardActivityBar';
 import ErrorBoundary from '../ErrorBoundary';
 import { showToast } from '../feedback';
@@ -54,6 +57,9 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
   const [showReleaseModal, setShowReleaseModal] = useState(false);
   const [showTrendingModal, setShowTrendingModal] = useState(false);
   const [showArchiveTrash, setShowArchiveTrash] = useState(false);
+  const [showAgentFleetModal, setShowAgentFleetModal] = useState(false);
+  const [kickoffRunning, setKickoffRunning] = useState(false);
+  const [agentNodes, setAgentNodes] = useState<AgentNodeWithQuota[]>([]);
   const [devServerStatus, setDevServerStatus] = useState<DevServerStatus | null>(null);
   const newCardInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -67,6 +73,16 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
     error: string | null;
     hint: string | null;
   } | null>(null);
+
+  const loadAgentNodes = useCallback(async () => {
+    try {
+      const r = await fetch('/api/agent-nodes');
+      if (r.ok) {
+        const d = await r.json();
+        setAgentNodes(d.nodes || []);
+      }
+    } catch { /* best effort */ }
+  }, []);
 
   const loadLarkStatus = useCallback(async () => {
     try {
@@ -92,13 +108,16 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
   useEffect(() => {
     loadLarkStatus();
     loadDevServerStatus();
+    loadAgentNodes();
     const t = setInterval(loadLarkStatus, 15000);
     const dt = setInterval(loadDevServerStatus, 5000);
+    const nt = setInterval(loadAgentNodes, 8000);
     return () => {
       clearInterval(t);
       clearInterval(dt);
+      clearInterval(nt);
     };
-  }, [loadLarkStatus, loadDevServerStatus]);
+  }, [loadLarkStatus, loadDevServerStatus, loadAgentNodes]);
 
   useEffect(() => {
     if (!activeBoardId) return;
@@ -149,6 +168,27 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
       setIsSyncingSources(false);
     }
   }, [activeBoard, refresh, loadLarkStatus]);
+
+  const handleKickoff = useCallback(async () => {
+    if (!activeBoard) return;
+    setKickoffRunning(true);
+    try {
+      const r = await fetch(`/api/boards/${activeBoard.id}/kickoff`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '项目启动流水失败');
+      await refresh();
+      const failed = Array.isArray(d.items) ? d.items.filter((i: any) => i.error) : [];
+      showToast(
+        `🚀 启动流水完成：拆分 ${d.decomposedCount}/${d.candidateCount} 张待办，派发 ${d.dispatchedCardIds?.length || 0} 张任务` +
+        `${failed.length > 0 ? `，失败 ${failed.length} 张` : ''}；Sprint ${d.sprintCreated ? '已新建激活' : '沿用'}。飞书已收到汇总。`,
+        failed.length > 0 ? 'info' : 'success'
+      );
+    } catch (err: any) {
+      showToast(`项目启动流水失败：${err?.message || err}`, 'error');
+    } finally {
+      setKickoffRunning(false);
+    }
+  }, [activeBoard, refresh]);
 
   const handleEditCard = useCallback((card: Card, opts?: { openLogs?: boolean }) => {
     setEditingCard(card);
@@ -360,7 +400,7 @@ function generateRandomCardTitle(count: number): string {
           setEditingCard(null);
           return;
         }
-        if (showRepoModal || showDevServerModal || showWebviewModal || showReleaseModal || showSources || showTrendingModal) {
+        if (showRepoModal || showDevServerModal || showWebviewModal || showReleaseModal || showSources || showTrendingModal || showAgentFleetModal) {
           e.preventDefault();
           setShowRepoModal(false);
           setShowDevServerModal(false);
@@ -368,6 +408,7 @@ function generateRandomCardTitle(count: number): string {
           setShowReleaseModal(false);
           setShowSources(false);
           setShowTrendingModal(false);
+          setShowAgentFleetModal(false);
           return;
         }
       }
@@ -380,6 +421,9 @@ function generateRandomCardTitle(count: number): string {
       if (key === 'n') {
         e.preventDefault();
         focusNewCard();
+      } else if (key === 'a') {
+        e.preventDefault();
+        setShowAgentFleetModal(v => !v);
       } else if (key === 's') {
         e.preventDefault();
         setShowSidebar(v => !v);
@@ -424,8 +468,8 @@ function generateRandomCardTitle(count: number): string {
     return () => window.removeEventListener('keydown', handler);
   }, [
     editingCard, showHelp, focusNewCard, showRepoModal, showDevServerModal,
-    showWebviewModal, showReleaseModal, showSources, showTrendingModal, activeBoard,
-    handleToggleLayoutMode, onToggleImmersive
+    showWebviewModal, showReleaseModal, showSources, showTrendingModal, showAgentFleetModal,
+    activeBoard, handleToggleLayoutMode, onToggleImmersive
   ]);
 
   if (loading) {
@@ -499,6 +543,9 @@ function generateRandomCardTitle(count: number): string {
           onOpenReleaseApproval={() => setShowReleaseModal(v => !v)}
           onOpenSources={() => setShowSources(v => !v)}
           onOpenTrending={() => setShowTrendingModal(v => !v)}
+          onOpenAgentFleet={() => setShowAgentFleetModal(v => !v)}
+          onKickoff={() => void handleKickoff()}
+          kickoffRunning={kickoffRunning}
           showSidebar={showSidebar}
           onToggleSidebar={() => setShowSidebar(v => !v)}
           showTimeline={showTimeline}
@@ -508,6 +555,110 @@ function generateRandomCardTitle(count: number): string {
           onOpenHelp={() => setShowHelp(true)}
         />
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
+          {/* ── 本项目选用的已发行 Agent 与角色分工状态栏 ─────────────────── */}
+          {(() => {
+            const publishedNodes = agentNodes.filter(n => n.status !== 'disabled');
+            const enabledIds = Array.isArray(activeBoard.enabled_node_ids) ? activeBoard.enabled_node_ids : [];
+            const projectNodes = enabledIds.length > 0
+              ? publishedNodes.filter(n => enabledIds.includes(n.id))
+              : publishedNodes;
+            const roleBindings = activeBoard.role_node_bindings || {};
+
+            return publishedNodes.length > 0 ? (
+              <div className="bg-white border-b border-slate-200 px-3 py-1.5 flex items-center justify-between gap-2 text-xs shrink-0 overflow-x-auto">
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowAgentFleetModal(true)}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 font-semibold border border-indigo-200 hover:bg-indigo-100 transition-colors shrink-0 cursor-pointer"
+                    title="配置本项目选用的 Agent 节点与前后端/联调/部署角色绑定 (快捷键 A)"
+                  >
+                    <Cpu className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>本项目协作 Agent ({projectNodes.length}/{publishedNodes.length})</span>
+                  </button>
+                  <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
+                    {projectNodes.map(node => {
+                      const remPct = Math.max(0, Math.round((1 - (node.quota_usage_ratio ?? 0)) * 100));
+                      const isAllowed = node.quota_allowed !== false && node.status === 'online';
+                      const isQuotaLimited = node.status === 'quota_exhausted' || (!isAllowed && node.status === 'online');
+                      const boundRoles = Object.entries(roleBindings)
+                        .filter(([, nid]) => nid === node.id)
+                        .map(([r]) => r as keyof typeof ROLE_META);
+                      return (
+                        <button
+                          key={node.id}
+                          type="button"
+                          onClick={() => setShowAgentFleetModal(true)}
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border transition-colors shrink-0 cursor-pointer ${
+                            !isAllowed
+                              ? 'bg-amber-50/70 border-amber-200 text-amber-800'
+                              : (node.active_runs ?? 0) > 0
+                              ? 'bg-emerald-50/80 border-emerald-300 text-emerald-900'
+                              : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                          }`}
+                          title={`${node.name} (${node.transport.toUpperCase()}) · 今日运行 ${node.used_runs_today}/${node.daily_max_runs || '∞'} 次 · 剩余额度 ${remPct}%${node.quota_reason ? ` · ${node.quota_reason}` : ''}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${
+                            (node.active_runs ?? 0) > 0
+                              ? 'bg-emerald-500 animate-pulse'
+                              : isAllowed
+                              ? 'bg-emerald-500'
+                              : isQuotaLimited
+                              ? 'bg-amber-500'
+                              : 'bg-slate-400'
+                          }`} />
+                          <span className="font-medium truncate max-w-[120px]">{node.name}</span>
+                          {node.transport === 'ssh' && (
+                            <span className="inline-flex items-center gap-0.5 text-[9px] px-1 rounded bg-purple-100 text-purple-700 font-mono">
+                              <Server className="w-2.5 h-2.5" />SSH
+                            </span>
+                          )}
+                          {boundRoles.length > 0 ? (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] px-1 rounded bg-indigo-100 text-indigo-800 font-medium">
+                              绑定:{boundRoles.map(r => (ROLE_META[r]?.label || r).slice(0, 4)).join('/')}
+                            </span>
+                          ) : (
+                            <span className="hidden sm:inline-flex items-center gap-0.5">
+                              {node.roles.slice(0, 3).map(r => (
+                                <span key={r} className="text-[10px]" title={ROLE_META[r]?.label || r}>
+                                  {(ROLE_META[r]?.label || '🤖').slice(0, 2)}
+                                </span>
+                              ))}
+                            </span>
+                          )}
+                          <span className="text-[10px] font-mono text-slate-500">
+                            {node.used_runs_today}/{node.daily_max_runs || '∞'}
+                          </span>
+                          {isQuotaLimited && (
+                            <ShieldAlert className="w-3 h-3 text-amber-600" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowAgentFleetModal(true)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-indigo-600 hover:bg-indigo-50 cursor-pointer"
+                  >
+                    <Settings2 className="w-3 h-3" />
+                    <span>项目选用与分工</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { window.location.hash = '#fleet'; }}
+                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[11px] text-slate-500 hover:text-indigo-600 hover:bg-slate-100 cursor-pointer"
+                    title="前往顶部全局「Agent 发行中心」注册新机器或调整配额"
+                  >
+                    <span>全局发行中心</span>
+                    <ArrowUpRight className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+            ) : null;
+          })()}
           <div className="flex-1 overflow-auto bg-slate-50 min-h-0 flex flex-col">
             {activeBoard.layout_mode === 'columns' ? (
               <BoardColumnView
@@ -578,7 +729,24 @@ function generateRandomCardTitle(count: number): string {
           onUpdateBoard={async (patch) => {
             await updateBoard(activeBoard.id, patch);
           }}
+          onRefreshBoard={() => {
+            void refresh();
+            void loadAgentNodes();
+          }}
         />
+      )}
+      {showAgentFleetModal && activeBoard && (
+        <ErrorBoundary fallbackTitle="项目 Agent 选用与分工配置弹窗遇到异常" onReset={() => setShowAgentFleetModal(false)}>
+          <BoardAgentBindingModal
+            board={activeBoard}
+            onClose={() => setShowAgentFleetModal(false)}
+            onUpdateBoard={async (patch) => {
+              await updateBoard(activeBoard.id, patch);
+              await loadAgentNodes();
+              await refresh();
+            }}
+          />
+        </ErrorBoundary>
       )}
       {showHelp && <ShortcutsHelp onClose={() => setShowHelp(false)} />}
       {showArchiveTrash && activeBoard && (

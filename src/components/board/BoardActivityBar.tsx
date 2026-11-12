@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import {
   Plus, Columns3, LayoutGrid, FolderGit, Terminal, Globe,
   Rocket, Link2, Layers, Clock, Maximize2, Minimize2,
-  HelpCircle, ChevronLeft, ChevronRight, Flame
+  HelpCircle, ChevronLeft, ChevronRight, Flame, Cpu
 } from 'lucide-react';
 import type { Board } from '../../types';
 import type { DevServerStatus } from './DevServerModal';
@@ -19,6 +19,9 @@ interface Props {
   onOpenReleaseApproval: () => void;
   onOpenSources: () => void;
   onOpenTrending: () => void;
+  onOpenAgentFleet?: () => void;
+  onKickoff?: () => void;
+  kickoffRunning?: boolean;
   showSidebar: boolean;
   onToggleSidebar: () => void;
   showTimeline: boolean;
@@ -40,6 +43,9 @@ export default function BoardActivityBar({
   onOpenReleaseApproval,
   onOpenSources,
   onOpenTrending,
+  onOpenAgentFleet,
+  onKickoff,
+  kickoffRunning,
   showSidebar,
   onToggleSidebar,
   showTimeline,
@@ -162,6 +168,63 @@ export default function BoardActivityBar({
             </span>
           )}
         </button>
+
+        {/* K0 Project Kickoff Pipeline */}
+        {onKickoff && (
+          <button
+            type="button"
+            onClick={onKickoff}
+            disabled={kickoffRunning}
+            className={`w-full flex items-center gap-2 rounded-lg py-2 transition-colors cursor-pointer group relative disabled:opacity-60 ${
+              kickoffRunning
+                ? isExpanded ? 'px-2.5 bg-amber-50 text-amber-800' : 'justify-center bg-amber-50 text-amber-600'
+                : isExpanded ? 'px-2.5 text-emerald-700 hover:bg-emerald-50' : 'justify-center text-emerald-600 hover:bg-emerald-50'
+            }`}
+            title="项目启动流水：拉取飞书待办 → 开发助手拆分（含 Sprint 归置）→ 派发项目 Worker → 自动监督结算 → 更新 Sprints → 回写飞书"
+          >
+            <div className="relative flex items-center justify-center">
+              <Rocket className={`w-4 h-4 ${kickoffRunning ? 'animate-pulse' : ''}`} />
+            </div>
+            {isExpanded && (
+              <div className="flex items-center justify-between flex-1 min-w-0">
+                <span className="text-xs font-medium truncate">{kickoffRunning ? '流水执行中…' : '项目启动流水'}</span>
+              </div>
+            )}
+            {!isExpanded && (
+              <span className="absolute left-14 hidden group-hover:flex items-center gap-1.5 bg-slate-900 text-white text-xs px-2 py-1 rounded shadow-lg whitespace-nowrap z-50 pointer-events-none">
+                <span>项目启动流水（拉待办→拆分→派发→回写）</span>
+              </span>
+            )}
+          </button>
+        )}
+
+        {/* Agent Fleet & Quota Hub */}
+        {onOpenAgentFleet && (
+          <button
+            type="button"
+            onClick={onOpenAgentFleet}
+            className={`w-full flex items-center gap-2 rounded-lg py-2 transition-colors cursor-pointer group relative ${
+              isExpanded ? 'px-2.5 text-indigo-700 hover:bg-indigo-50' : 'justify-center text-indigo-600 hover:bg-indigo-50'
+            }`}
+            title="分布式 Agent 算力集群与额度管理 (快捷键 A)"
+          >
+            <div className="relative flex items-center justify-center">
+              <Cpu className="w-4 h-4 text-indigo-600" />
+            </div>
+            {isExpanded && (
+              <div className="flex items-center justify-between flex-1 min-w-0">
+                <span className="text-xs font-medium truncate">Agent 集群</span>
+                <kbd className="text-[10px] bg-indigo-100 text-indigo-700 px-1.5 py-0.2 rounded font-mono">A</kbd>
+              </div>
+            )}
+            {!isExpanded && (
+              <span className="absolute left-14 hidden group-hover:flex items-center gap-1.5 bg-slate-900 text-white text-xs px-2 py-1 rounded shadow-lg whitespace-nowrap z-50 pointer-events-none">
+                <span>Agent 集群与额度</span>
+                <kbd className="text-[10px] bg-slate-800 text-slate-300 px-1 py-0.2 rounded font-mono">A</kbd>
+              </span>
+            )}
+          </button>
+        )}
 
         {/* Dev Server Console */}
         <button

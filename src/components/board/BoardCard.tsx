@@ -1,7 +1,8 @@
 import React, { useRef, useState } from 'react';
-import { Pencil, Trash2, GripHorizontal, Rocket, Loader2, ExternalLink, Code2, Calendar, Clock, AlertCircle, GitFork } from 'lucide-react';
+import { Pencil, Trash2, GripHorizontal, Rocket, Loader2, ExternalLink, Code2, Calendar, Clock, AlertCircle, GitFork, GitBranch, Cpu } from 'lucide-react';
 import type { Card, CardStatus, Sprint } from '../../types';
 import AgentStatusChip from './AgentStatusChip';
+import { ROLE_META } from './fleetMeta';
 import { confirmDialog, showToast } from '../feedback';
 import { orderSprintsForSelect, sprintOptionLabel } from './sprintHelpers';
 
@@ -358,10 +359,36 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
           {(card.depends_on?.length ?? 0) > 0 && (
             <span
               className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-medium bg-amber-50 text-amber-800 border border-amber-200"
-              title={`包含 ${card.depends_on!.length} 个前置依赖卡片`}
+              title={`包含 ${card.depends_on!.length} 个前置依赖卡片（前置全部完成后将自动唤醒派发）`}
             >
               <GitFork className="w-2.5 h-2.5" />
               <span>前置: {card.depends_on!.length}</span>
+            </span>
+          )}
+          {card.agent_role && ROLE_META[card.agent_role] && (
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${ROLE_META[card.agent_role].color}`}
+              title={`分配角色：${ROLE_META[card.agent_role].label}`}
+            >
+              {ROLE_META[card.agent_role].label}
+            </span>
+          )}
+          {card.assigned_node_id && card.assigned_node_id !== 'auto' && (
+            <span
+              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 font-medium"
+              title={`指定执行节点: ${card.assigned_node_id}`}
+            >
+              <Cpu className="w-2.5 h-2.5" />
+              <span>{card.assigned_node_id}</span>
+            </span>
+          )}
+          {card.git_branch && (
+            <span
+              className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono"
+              title={`关联 Git 分支: ${card.git_branch}`}
+            >
+              <GitBranch className="w-2.5 h-2.5" />
+              <span>{card.git_branch}</span>
             </span>
           )}
           {card.tags.slice(0, 3).map(t => (
