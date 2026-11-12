@@ -10,7 +10,7 @@ import {
   activateSprint, completeSprint, getBoardStats,
   createChecklistItem, listChecklistItems, updateChecklistItem, deleteChecklistItem,
   addCronSchedule, getCronSchedules, deleteCronSchedule, listAcceptanceHistory,
-  getRun, getLogs, updateCardAgent,
+  getRun, getLogs, updateCardAgent, addCardComment,
 } from '../db/sqlite';
 import { buildTargetGoal, extractErrorMessage } from '../services/boardDispatch';
 import { boardDispatchQueue, QueuedDispatchItem } from '../services/boardDispatchQueue';
@@ -32,6 +32,7 @@ import {
 } from '../services/codeReviewService';
 import { generatePullRequestDetails, createPullRequestViaGh } from '../services/pullRequestService';
 import { isRegisteredExecutor } from '../integrations/agentExecutors';
+import { selectBestNodeForCard } from '../services/agentFleetService';
 import { sendLarkCardBroadcast } from '../services/larkBroadcastService';
 import { getCardComments, addCommentToCard, removeCardComment } from '../services/larkCommentService';
 import { createReleaseApproval, listReleaseApprovals } from '../services/larkApprovalService';
@@ -52,6 +53,20 @@ const watchers = new Map<string, NodeJS.Timeout>();
 
 function finishDispatch(runId: string, cardId: string, status: 'completed' | 'failed', summary: string) {
   updateCardAgent(cardId, { agent_status: status, agent_summary: summary });
+  // Exception push: watcher-level terminal failures (interrupted run, run
+  // deleted, watcher timeout) never reach the settle path, so they would
+  // fail silently while the user is away from the board — notify here.
+  if (status === 'failed') {
+    const card = getCard(cardId);
+    if (card) {
+      void notifyFeishu(`卡片执行异常终止：${card.title}`, [
+        `**卡片:** ${card.title}`,
+        `**Run:** ${runId}`,
+        `**原因:** ${summary}`,
+        '已在看板置为 review，可修复后重新派发。',
+      ], { success: false });
+    }
+  }
   void boardDispatchQueue.notifyDispatchFinished(cardId);
 }
 
@@ -135,14 +150,14 @@ router.get('/', (_req, res) => {
 });
 
 router.post('/', (req, res) => {
-  const { title, agent_type, description, working_dir } = req.body || {};
+  const { title, agent_type, description, working_dir, enabled_node_ids, role_node_bindings } = req.body || {};
   if (!title || typeof title !== 'string') {
     return res.status(400).json({ error: 'title is required' });
   }
   if (!VALID_AGENT_TYPES.includes(agent_type)) {
     return res.status(400).json({ error: `agent_type must be one of: ${VALID_AGENT_TYPES.join(', ')}` });
   }
-  const id = createBoard({ title, agent_type, description, working_dir });
+  const id = createBoard({ title, agent_type, description, working_dir, enabled_node_ids, role_node_bindings });
   const boards = listBoards();
   const board = boards.find(b => b.id === id);
   res.status(201).json({ board });
@@ -156,14 +171,14 @@ router.post('/reorder', (req, res) => {
 });
 
 router.patch('/:id', (req, res) => {
-  const { title, description, agent_type, working_dir, layout_mode } = req.body || {};
+  const { title, description, agent_type, working_dir, layout_mode, enabled_node_ids, role_node_bindings } = req.body || {};
   if (agent_type !== undefined && !VALID_AGENT_TYPES.includes(agent_type)) {
     return res.status(400).json({ error: `agent_type must be one of: ${VALID_AGENT_TYPES.join(', ')}` });
   }
   if (layout_mode !== undefined && !['free', 'columns'].includes(layout_mode)) {
     return res.status(400).json({ error: 'layout_mode must be "free" or "columns"' });
   }
-  updateBoard(req.params.id, { title, description, agent_type, working_dir, layout_mode });
+  updateBoard(req.params.id, { title, description, agent_type, working_dir, layout_mode, enabled_node_ids, role_node_bindings });
   const boards = listBoards();
   const board = boards.find(b => b.id === req.params.id);
   if (!board) return res.status(404).json({ error: 'Not found' });
@@ -272,11 +287,20 @@ router.delete('/:boardId/cards/:id', (req, res) => {
 });
 
 router.post('/:boardId/cards', (req, res) => {
-  const { title, description, sprint_id, status, due_date, priority, tags } = req.body || {};
+  const {
+    title, description, sprint_id, status, due_date, priority, tags,
+    depends_on, verify_command, agent_role, assigned_node_id,
+    parent_card_id, git_branch, deploy_command, deploy_targets,
+  } = req.body || {};
   if (!title || typeof title !== 'string') {
     return res.status(400).json({ error: 'title is required' });
   }
-  const id = createCard({ board_id: req.params.boardId, title, description, sprint_id, status, due_date, priority, tags });
+  const id = createCard({
+    board_id: req.params.boardId,
+    title, description, sprint_id, status, due_date, priority, tags,
+    depends_on, verify_command, agent_role, assigned_node_id,
+    parent_card_id, git_branch, deploy_command, deploy_targets,
+  });
   const cards = listCards(req.params.boardId);
   const card = cards.find(c => c.id === id);
   res.status(201).json({ card });
@@ -308,7 +332,9 @@ router.post('/:boardId/cards/bulk-action', (req, res) => {
 const CARD_ALLOWED_PATCH_KEYS = new Set([
   'title', 'description', 'sprint_id', 'status', 'priority', 'tags',
   'due_date', 'acceptance', 'verify_command', 'agent_status', 'agent_summary',
-  'order_index', 'grid_x', 'grid_y', 'grid_w', 'grid_h', 'external_url', 'depends_on'
+  'order_index', 'grid_x', 'grid_y', 'grid_w', 'grid_h', 'external_url', 'depends_on',
+  'agent_role', 'assigned_node_id', 'parent_card_id', 'git_branch', 'deploy_command', 'deploy_targets',
+  'clarify_state', 'clarify_questions'
 ]);
 
 router.patch('/:boardId/cards/:id', (req, res) => {
@@ -323,6 +349,14 @@ router.patch('/:boardId/cards/:id', (req, res) => {
   const cards = listCards(req.params.boardId);
   const card = cards.find(c => c.id === req.params.id);
   if (!card) return res.status(404).json({ error: 'Not found' });
+  if (req.body?.status === 'done') {
+    void (async () => {
+      try {
+        const { advanceDependentCards } = await import('../integrations/pipeline');
+        await advanceDependentCards(req.params.boardId, card.id);
+      } catch { /* best effort */ }
+    })();
+  }
   if (req.body?.status && card.source && card.source !== 'local') {
     void (async () => {
       try {
@@ -465,21 +499,137 @@ router.delete('/:boardId/cards/:cardId/checklist/:itemId', (req, res) => {
 
 // ─── Card → Agent Dispatch & Concurrency Queue ─────────────────────────────
 
-async function executeCardDispatch(item: QueuedDispatchItem): Promise<{ runId: string; executor: string }> {
+async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
+  runId: string;
+  executor: string;
+  nodeId?: string;
+  nodeName?: string;
+  routingReason?: string;
+  failoverFrom?: string;
+}> {
   const boards = listBoards();
   const board = boards.find(b => b.id === item.boardId);
   if (!board) throw new Error('board not found');
   const card = getCard(item.cardId);
   if (!card) throw new Error('card not found');
 
-  const checklist = listChecklistItems(card.id);
-  const targetGoal = buildTargetGoal({ ...card, checklist });
-  const executor = isRegisteredExecutor(item.executor) ? item.executor : 'claude';
+  // Collect upstream branches from dependent cards (for QA / integration merging)
+  const upstreamBranches: Array<{ title: string; branch: string }> = [];
+  if (Array.isArray(card.depends_on) && card.depends_on.length > 0) {
+    for (const depId of card.depends_on) {
+      const depCard = getCard(depId);
+      if (depCard?.git_branch) {
+        upstreamBranches.push({ title: depCard.title, branch: depCard.git_branch });
+      }
+    }
+  }
 
+  const checklist = listChecklistItems(card.id);
+
+  // Working directory: explicit item override → board's project dir → the
+  // agent-projects sandbox root (must exist before integration merging).
   const assetsRoot = process.env.ASSETS_DIR
     ? path.resolve(process.env.ASSETS_DIR)
     : path.resolve(process.cwd(), 'agent-projects');
   const workingDir = item.workingDir || board.working_dir || assetsRoot;
+
+  // Memory injection (L3 user rules + L2 project ledgers) and L1 task memory
+  // read back from the card branch (resume/failover continuation). All
+  // best-effort — a missing memory layer never blocks dispatch.
+  let memoryBlock: string | null = null;
+  let taskContext: string | null = null;
+  const spill: Array<{ label: string; content: string }> = [];
+  try {
+    const cm = await import('../services/contextMemory');
+    const proj = cm.readProjectMemory(workingDir);
+    memoryBlock = cm.formatMemoryInjection({
+      user: cm.getUserMemory(),
+      decisions: proj.decisions,
+      lessons: proj.lessons,
+      skillsIndex: proj.skillsIndex,
+    }) || null;
+  } catch { /* memory layer optional */ }
+  if (card.git_branch && workingDir) {
+    try {
+      const cm = await import('../services/contextMemory');
+      taskContext = await cm.readTaskContextFromBranch(workingDir, card.git_branch);
+    } catch { /* best effort */ }
+  }
+
+  // Super-Agent Integration Orchestrator: merging upstream feature branches
+  // into the integration branch is deterministic git work done in CODE before
+  // the QA/Deploy agent starts. Conflicts block dispatch and surface for a
+  // human / architect node — the model never improvises merge strategy.
+  let integrationNote: string | null = null;
+  if (upstreamBranches.length > 0 && workingDir && (card.agent_role === 'qa' || card.agent_role === 'deploy')) {
+    const { prepareIntegrationBranch } = await import('../services/integrationOrchestrator');
+    const mergeOutcome = await prepareIntegrationBranch(card, workingDir, upstreamBranches);
+    if (!mergeOutcome.ok) {
+      updateCardAgent(card.id, {
+        agent_status: 'failed',
+        agent_summary: `🚦 联调编排拦截：${mergeOutcome.notes}`,
+      });
+      updateCard(card.id, { status: 'review' });
+      void (async () => {
+        try {
+          const { notifyFeishu } = await import('../integrations/notify');
+          await notifyFeishu(`联调合并冲突，已拦截派发：${card.title}`, [
+            `**卡片:** ${card.title}`,
+            `**冲突分支:** ${mergeOutcome.conflictBranch || '(未知)'}`,
+            `**说明:** ${mergeOutcome.notes}`,
+            '请在工作目录解决冲突后重新派发。',
+          ], { success: false });
+        } catch { /* best effort */ }
+      })();
+      throw new Error(`联调分支合并失败，已拦截派发：${mergeOutcome.notes}`);
+    }
+    integrationNote = mergeOutcome.notes;
+  }
+
+  const targetGoal = buildTargetGoal({
+    ...card,
+    checklist,
+    upstream_branches: upstreamBranches.length > 0 ? upstreamBranches : null,
+    integration_note: integrationNote,
+    memory_block: memoryBlock,
+    task_context: taskContext,
+  }, (label, content) => {
+    // M-C3 spill: overflow content lands on the card comment feed so nothing
+    // is silently lost; the prompt keeps a truncation marker pointing here.
+    spill.push({ label, content });
+  });
+
+  if (spill.length > 0) {
+    try {
+      addCardComment(
+        card.id,
+        '开发助手',
+        `📎 派发上下文外置（超预算段）：\n${spill.map(s => `【${s.label}】\n${s.content.slice(0, 3000)}`).join('\n\n———\n\n')}`,
+        'system'
+      );
+    } catch { /* best effort */ }
+  }
+
+  // Resolve AgentNode when nodeId is requested or card has assigned_node_id / agent_role
+  let selectedNodeId: string | undefined;
+  let selectedNodeName: string | undefined;
+  let routingReason: string | undefined;
+  let failoverFrom: string | undefined;
+  let resolvedExecutor = isRegisteredExecutor(item.executor) ? item.executor : 'claude';
+
+  const requestedNodeId = item.nodeId || card.assigned_node_id;
+  if (requestedNodeId || card.agent_role) {
+    const activeMap = boardDispatchQueue.getActiveNodeCountsMap();
+    // Exclude this card itself if already counted
+    const selection = selectBestNodeForCard(card, requestedNodeId || 'auto', activeMap);
+    selectedNodeId = selection.node.id;
+    selectedNodeName = selection.node.name;
+    routingReason = selection.reason;
+    failoverFrom = selection.failoverFrom;
+    if (!item.executor || item.executor === 'auto' || requestedNodeId) {
+      resolvedExecutor = isRegisteredExecutor(selection.node.executor) ? selection.node.executor : 'claude';
+    }
+  }
 
   const port = Number(process.env.PORT) || 3000;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -493,8 +643,11 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{ runId: s
     body: JSON.stringify({
       agentType: board.agent_type,
       targetGoal,
-      executor,
+      executor: resolvedExecutor,
       workingDir,
+      ...(selectedNodeId ? { nodeId: selectedNodeId } : {}),
+      ...(card.git_branch ? { gitBranch: card.git_branch } : {}),
+      ...(card.deploy_command ? { deployCommand: card.deploy_command } : {}),
     }),
   });
   if (!r.ok) {
@@ -507,11 +660,25 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{ runId: s
     throw new Error('agent run start failed: upstream response missing run id');
   }
 
-  updateCardAgent(card.id, { agent_run_id: runId, agent_status: 'running', agent_summary: null });
-  updateCard(card.id, { status: 'in_progress' });
+  updateCardAgent(card.id, {
+    agent_run_id: runId,
+    agent_status: 'running',
+    agent_summary: routingReason || null,
+  });
+  updateCard(card.id, {
+    status: 'in_progress',
+    ...(selectedNodeId ? { assigned_node_id: selectedNodeId } : {}),
+  });
   startDispatchWatcher(runId, card.id);
 
-  return { runId, executor };
+  return {
+    runId,
+    executor: resolvedExecutor,
+    nodeId: selectedNodeId,
+    nodeName: selectedNodeName,
+    routingReason,
+    failoverFrom,
+  };
 }
 
 boardDispatchQueue.setExecutor(executeCardDispatch);
@@ -519,6 +686,7 @@ boardDispatchQueue.setExecutor(executeCardDispatch);
 router.get('/dispatch-queue', (req, res) => {
   res.json({
     activeCount: boardDispatchQueue.getActiveCount(),
+    activeNodeCounts: boardDispatchQueue.getActiveNodeCounts(),
     maxConcurrency: boardDispatchQueue.getMaxConcurrency(),
     dailyBudgetUsd: boardDispatchQueue.getDailyBudgetUsd(),
     queue: boardDispatchQueue.getQueue(),
@@ -563,6 +731,9 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
 
   // Executor: optional body param; defaults to 'claude' (deep pipeline).
   const executor = isRegisteredExecutor(String(req.body?.executor || '')) ? req.body.executor : 'claude';
+  const nodeId = typeof req.body?.nodeId === 'string' && req.body.nodeId.trim()
+    ? req.body.nodeId.trim()
+    : undefined;
 
   // Working directory: explicit body override → board's project dir → the
   // agent-projects sandbox root. Never leave it undefined: without a dir the
@@ -577,6 +748,7 @@ router.post('/:boardId/cards/:id/dispatch', async (req, res) => {
       boardId: req.params.boardId,
       cardId: req.params.id,
       executor,
+      nodeId,
       workingDir,
     });
     res.json(outcome);
@@ -611,6 +783,9 @@ router.post('/:boardId/cards/:id/resume', async (req, res) => {
   }
 
   const executor = isRegisteredExecutor(String(req.body?.executor || '')) ? req.body.executor : 'claude';
+  const nodeId = typeof req.body?.nodeId === 'string' && req.body.nodeId.trim()
+    ? req.body.nodeId.trim()
+    : undefined;
   const assetsRoot = process.env.ASSETS_DIR
     ? path.resolve(process.env.ASSETS_DIR)
     : path.resolve(process.cwd(), 'agent-projects');
@@ -622,6 +797,7 @@ router.post('/:boardId/cards/:id/resume', async (req, res) => {
       boardId: req.params.boardId,
       cardId: req.params.id,
       executor,
+      nodeId,
       workingDir,
     });
     res.json({ ...outcome, resumed: true });
@@ -725,6 +901,24 @@ router.post('/:boardId/cards/:id/decompose', async (req, res) => {
     res.json({ ...result, card });
   } catch (e: any) {
     res.status(500).json({ error: e?.message || '拆解失败' });
+  }
+});
+
+// ─── Super-Agent Multi-Role Sub-Card Decomposition (FE/BE/QA/Deploy DAG) ──
+
+router.post('/:boardId/cards/:id/decompose-multi', async (req, res) => {
+  try {
+    const { decomposeCardToSubCards } = await import('../integrations/pipeline');
+    const autoDispatchReady = !!req.body?.autoDispatchReady;
+    const includeDeploy = req.body?.includeDeploy !== false;
+    const result = await decomposeCardToSubCards(req.params.boardId, req.params.id, {
+      autoDispatchReady,
+      includeDeploy,
+    });
+    const parentCard = getCard(req.params.id);
+    res.json({ ok: true, ...result, parentCard });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '多角色协同拆解失败' });
   }
 });
 
@@ -1242,6 +1436,57 @@ router.delete('/:boardId/cards/:id/comments/:commentId', (req, res) => {
     res.json({ ok: true });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '删除评论失败' });
+  }
+});
+
+// ─── K0 Project Kickoff Pipeline: 拉取待办→拆分→派发→Sprint→回写飞书 ────────
+
+router.post('/:boardId/kickoff', async (req, res) => {
+  try {
+    const { runProjectKickoff } = await import('../services/projectKickoffService');
+    const result = await runProjectKickoff(req.params.boardId, {
+      mode: ['auto', 'single', 'multi'].includes(req.body?.mode) ? req.body.mode : 'auto',
+      maxDecompose: req.body?.maxDecompose !== undefined ? Number(req.body.maxDecompose) : undefined,
+    });
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '项目启动流水执行失败' });
+  }
+});
+
+// ─── Readiness Gate: re-judge one card's context with its comment feed ─────
+
+router.post('/:boardId/cards/:id/clarify', async (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  try {
+    const { recheckCardReadiness } = await import('../services/readinessGate');
+    const result = await recheckCardReadiness(req.params.boardId, req.params.id);
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '重新评估失败' });
+  }
+});
+
+// ─── Deploy Matrix: run the card's deploy targets on their machines ────────
+
+router.post('/:boardId/cards/:id/deploy', async (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  if (!Array.isArray(card.deploy_targets) || card.deploy_targets.length === 0) {
+    return res.status(400).json({ error: '该卡片未配置部署目标（deploy_targets）' });
+  }
+  const board = listBoards().find(b => b.id === req.params.boardId);
+  try {
+    const { executeDeployTargets } = await import('../services/deployMatrixService');
+    const results = await executeDeployTargets(card, board?.working_dir);
+    res.json({ ok: results.every(r => r.success), results });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '部署矩阵执行失败' });
   }
 });
 

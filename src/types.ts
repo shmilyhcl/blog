@@ -225,6 +225,8 @@ export interface StoryNode {
 
 export type BoardAgentType = 'claude-developer' | 'task-automation' | 'story';
 
+export type AgentRole = 'frontend' | 'backend' | 'qa' | 'deploy' | 'architect' | 'general';
+
 export interface Board {
   id: string;
   title: string;
@@ -232,12 +234,49 @@ export interface Board {
   agent_type: BoardAgentType;
   working_dir?: string | null;     // project directory dispatched agents run in
   layout_mode: 'free' | 'columns';
+  /** Subset of globally published AgentNode IDs enabled for this project (empty = all online nodes) */
+  enabled_node_ids?: string[];
+  /** Default role -> AgentNode ID bindings for this project (e.g. { frontend: 'codex-local', backend: 'claude-local' }) */
+  role_node_bindings?: Partial<Record<AgentRole, string>>;
   sort_index: number;
   created_at: string;
   updated_at: string;
 }
 
 export type CardStatus = 'backlog' | 'todo' | 'in_progress' | 'review' | 'done';
+
+export type AgentNodeTransport = 'local' | 'ssh';
+
+export type AgentNodeStatus = 'online' | 'busy' | 'quota_exhausted' | 'offline' | 'disabled';
+
+export interface AgentNode {
+  id: string;
+  name: string;
+  transport: AgentNodeTransport;
+  host?: string | null;
+  ssh_port: number;
+  ssh_options?: string | null;
+  remote_working_dir?: string | null;
+  executor: string;
+  command_override?: string | null;
+  roles: AgentRole[];
+  capabilities_desc?: string | null;
+  max_concurrency: number;
+  daily_max_runs: number;
+  daily_max_tokens: number;
+  daily_max_cost_usd: number;
+  used_runs_today: number;
+  used_tokens_today: number;
+  used_cost_usd_today: number;
+  quota_reset_date?: string | null;
+  status: AgentNodeStatus;
+  last_heartbeat_at?: string | null;
+  last_error?: string | null;
+  total_completed: number;
+  total_failed: number;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface Card {
   id: string;
@@ -260,9 +299,21 @@ export interface Card {
   external_url?: string | null;    // link back to the external task
   acceptance?: string[] | null;    // acceptance criteria (from decompose)
   acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string; overridden?: boolean }> | null;
+  verify_command?: string | null;
   due_date?: string | null;        // ISO 8601 string or date string (e.g. from Feishu task due_time)
   order_index: number;
   depends_on?: string[] | null;
+  agent_role?: AgentRole | null;
+  assigned_node_id?: string | null;
+  parent_card_id?: string | null;
+  git_branch?: string | null;
+  deploy_command?: string | null;
+  /** Deploy Matrix: per-machine deploy steps executed after acceptance. */
+  deploy_targets?: Array<{ node_id: string; working_dir?: string | null; command?: string | null }> | null;
+  /** Readiness gate: 'waiting' = context insufficient, questions pending user input. */
+  clarify_state?: 'none' | 'waiting' | null;
+  /** Concrete questions the dev-assistant needs answered before starting. */
+  clarify_questions?: string[] | null;
   archived_at?: string | null;
   deleted_at?: string | null;
   created_at: string;

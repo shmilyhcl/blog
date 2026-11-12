@@ -3,11 +3,18 @@
  * model-config assistant chat (optionally grounded via the external KB).
  */
 import express from 'express';
+import { execSync, spawn } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import {
   listTaskSources, createTaskSource, updateTaskSource, deleteTaskSource, getTaskSource,
   getSetting, getCard, listChecklistItems,
+  listAgentNodes, getAgentNode, createAgentNode, updateAgentNode, deleteAgentNode, resetAgentNodeDailyQuota,
 } from '../db/sqlite';
-import { listAgentExecutors } from '../integrations/agentExecutors';
+import { listAgentExecutors, DISCOVERY_CANDIDATES, detectBinary } from '../integrations/agentExecutors';
+import { checkNodeQuota, probeAgentNode } from '../services/agentFleetService';
+import { boardDispatchQueue } from '../services/boardDispatchQueue';
 import { syncTaskSource } from '../integrations/taskSources';
 import { queryExternalKnowledge, formatKnowledgeBlock, getMetaRagConfig } from '../integrations/externalKnowledge';
 import {
@@ -81,6 +88,308 @@ router.post('/sources/presets/:id/create', (req, res) => {
 
 router.get('/agents', (_req, res) => {
   res.json({ agents: listAgentExecutors(true) });
+});
+
+// ─── Agent Discovery (unified registration source: 全局发行中心唯一注册入口) ──
+
+/**
+ * Local machine scan: which known agent CLIs exist, their versions, config
+ * dirs and whether a node for that executor is already registered. `all`
+ * returns the full catalog (for the edit-form executor dropdown), `candidates`
+ * only entries worth registering (installed binary or leftover config dir).
+ */
+router.get('/agent-discovery/local', (_req, res) => {
+  const registered = new Set(
+    listAgentNodes().filter(n => n.transport === 'local').map(n => n.executor)
+  );
+  const custom = listAgentExecutors().filter(a => a.custom);
+  const all = DISCOVERY_CANDIDATES.map(c => {
+    const available = detectBinary(c.binary);
+    let version: string | null = null;
+    if (available) {
+      try {
+        version = execSync(`${JSON.stringify(c.binary)} --version 2>/dev/null || true`, {
+          encoding: 'utf8', timeout: 4000, stdio: 'pipe',
+        }).trim().split('\n')[0]?.slice(0, 80) || null;
+      } catch { version = null; }
+    }
+    return {
+      ...c,
+      available,
+      version,
+      config_found: c.configDirs.some(d => fs.existsSync(path.join(os.homedir(), d))),
+      registered: registered.has(c.id),
+    };
+  });
+  res.json({
+    candidates: all.filter(c => (c.available || c.config_found) && !c.registered),
+    all: [...all, ...custom.map(c => ({ id: c.id, name: c.name, binary: c.binary, configDirs: [], headlessArgs: c.args, note: c.description, available: c.available, version: null, config_found: false, registered: false }))],
+  });
+});
+
+/**
+ * Remote SSH machine scan: probe a host once and list which known agent CLIs
+ * are installed there, so each found CLI can be registered as its own node.
+ */
+router.post('/agent-discovery/remote', (req, res) => {
+  const { host, port, options } = req.body || {};
+  if (!host || !String(host).trim()) {
+    return res.status(400).json({ error: 'host required（如 user@192.168.1.50）' });
+  }
+  const sshArgs = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new', '-p', String(Number(port) || 22)];
+  if (options?.trim()) sshArgs.push(...options.trim().split(/\s+/));
+  sshArgs.push(String(host).trim());
+  // Non-interactive sshd hands commands a minimal PATH (/usr/bin:/bin:…) that
+  // misses every user-level install (~/.local/bin, /opt/homebrew/bin, npm
+  // globals…). Augment it explicitly, then probe each candidate binary and
+  // its aliases; echo id:matchedBinary:absolutePath for exact registration.
+  const pathPrefix = 'export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin:$HOME/bin:$HOME/.cargo/bin:$HOME/.local/share/pnpm";';
+  const script = pathPrefix + ' ' + DISCOVERY_CANDIDATES.map(c => {
+    const names = [c.binary, ...(c.aliases || [])];
+    return names.map(n => `command -v ${n} >/dev/null 2>&1 && echo "${c.id}:${n}:$(command -v ${n})" || true`).join('; ');
+  }).join('; ');
+  sshArgs.push(script);
+  try {
+    const out = execSync(`ssh ${sshArgs.map(a => JSON.stringify(a)).join(' ')}`, {
+      encoding: 'utf8', timeout: 15_000, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const found = out.split('\n').map(l => l.trim()).filter(Boolean).map(line => {
+      const seg = line.split(':');
+      if (seg.length < 3) return null;
+      const id = seg[0];
+      const cand = DISCOVERY_CANDIDATES.find(c => c.id === id);
+      if (!cand) return null;
+      const matchedBinary = seg[1];
+      const binaryPath = seg.slice(2).join(':');
+      return { ...cand, binaryPath, matchedBinary };
+    }).filter(Boolean);
+    const foundIds = new Set(found.map((f: any) => f.id));
+    res.json({
+      ok: true,
+      found,
+      // Candidates absent from this machine — the UI offers install-assist.
+      missing: DISCOVERY_CANDIDATES.filter(c => !foundIds.has(c.id)),
+      registeredExecutors: listAgentNodes()
+        .filter(n => n.transport === 'ssh' && n.host === String(host).trim())
+        .map(n => n.executor),
+    });
+  } catch (e: any) {
+    // Surface the REAL ssh failure reason (last stderr line) instead of the
+    // echoed command, plus an actionable hint per common failure class.
+    const stderr = String(e?.stderr || '');
+    const stdout = String(e?.stdout || '');
+    const blob = `${stderr}\n${stdout}`;
+    const reason = blob.split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('usage:')).pop()
+      || String(e?.message || e).slice(0, 160);
+    let hint = '';
+    if (/permission denied/i.test(blob)) {
+      hint = '目标机未授权本机公钥：把本机 ~/.ssh/*.pub 追加到目标机 ~/.ssh/authorized_keys，或改用 user@host 指定账号';
+    } else if (/connection refused/i.test(blob)) {
+      hint = '远端 sshd 未运行或端口不对（默认探测 22）';
+    } else if (/timed out|connect to host/i.test(blob)) {
+      hint = '网络不可达或被防火墙拦截';
+    } else if (/host key verification/i.test(blob)) {
+      hint = 'known_hosts 指纹冲突，请手动 ssh 该机器一次并确认';
+    }
+    const userNote = !String(host).includes('@') ? `（未填 user@，按本机用户名尝试）` : '';
+    res.status(502).json({
+      ok: false,
+      error: `SSH 扫描失败：${reason.slice(0, 160)}${userNote}${hint ? `。建议：${hint}` : ''}`,
+    });
+  }
+});
+
+/** Host suggestions from ~/.ssh/config (wildcards excluded). */
+router.get('/ssh-hosts', (_req, res) => {
+  try {
+    const cfgPath = path.join(os.homedir(), '.ssh', 'config');
+    if (!fs.existsSync(cfgPath)) {
+      return res.json({ hosts: [] });
+    }
+    const text = fs.readFileSync(cfgPath, 'utf8');
+    const hosts: string[] = [];
+    for (const m of text.matchAll(/^\s*Host\s+(.+)$/gmi)) {
+      for (const h of m[1].split(/\s+/)) {
+        if (h && !h.includes('*') && !h.includes('?') && !hosts.includes(h)) hosts.push(h);
+      }
+    }
+    res.json({ hosts: hosts.slice(0, 50) });
+  } catch {
+    res.json({ hosts: [] });
+  }
+});
+
+/**
+ * Install assist (一键部署): run a catalog's verified install command either
+ * locally or on a remote host over SSH. Only catalog commands are accepted —
+ * no free-form command execution from the UI. Installs can take minutes, so
+ * this spawns asynchronously (never execSync) with a hard timeout.
+ */
+const INSTALL_PATH_PREFIX = 'export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin:$HOME/bin:$HOME/.cargo/bin:$HOME/.local/share/pnpm";';
+
+function runInstallScript(opts: {
+  local: boolean; script: string; host?: string; port?: number; sshOptions?: string; timeoutMs?: number;
+}): Promise<{ exitCode: number | null; output: string }> {
+  return new Promise((resolve) => {
+    let command: string; let argv: string[]; let cwd: string;
+    if (opts.local) {
+      command = 'sh'; argv = ['-c', opts.script]; cwd = process.cwd();
+    } else {
+      command = 'ssh';
+      argv = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new', '-p', String(opts.port || 22)];
+      if (opts.sshOptions?.trim()) argv.push(...opts.sshOptions.trim().split(/\s+/));
+      argv.push(String(opts.host), opts.script);
+      cwd = process.cwd();
+    }
+    let child;
+    try {
+      child = spawn(command, argv, { cwd, env: { ...process.env, FORCE_COLOR: '0', CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e: any) {
+      resolve({ exitCode: -1, output: `启动失败: ${e?.message || e}` });
+      return;
+    }
+    let settled = false;
+    let output = '';
+    const finish = (exitCode: number | null) => {
+      if (settled) return; settled = true;
+      clearTimeout(timer);
+      resolve({ exitCode, output: output.trim().slice(-4000) });
+    };
+    const timer = setTimeout(() => {
+      output += '\n[安装超时被终止]';
+      try { child.kill('SIGTERM'); } catch { /* already dead */ }
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* already dead */ } }, 5000).unref?.();
+      finish(-1);
+    }, opts.timeoutMs ?? 300_000);
+    timer.unref?.();
+    child.stdout?.on('data', (d: Buffer) => { output += d.toString(); });
+    child.stderr?.on('data', (d: Buffer) => { output += d.toString(); });
+    child.on('error', (err: Error) => { output += `\n执行错误: ${err.message}`; finish(-1); });
+    child.on('exit', (code) => finish(code));
+  });
+}
+
+/** Classify an install failure's output into an actionable hint. */
+function installFailureHint(output: string): string {
+  if (/permission denied \(publickey/i.test(output)) return '目标机公钥未授权：本机跑 ssh-copy-id user@host';
+  if (/EACCES/i.test(output)) return 'npm 全局目录不可写：目标机 npm config set prefix 到用户目录，或用 sudo 安装';
+  if (/command not found/i.test(output) && /npm|node/i.test(output)) return '目标机没有 Node.js/npm：先装 Node ≥ 20（brew install node 或 nvm install 22）';
+  if (/connection refused/i.test(output)) return '目标机 SSH 服务未开启（Mac: 系统设置→通用→共享→远程登录）';
+  if (/host key verification/i.test(output)) return 'known_hosts 指纹冲突：手动 ssh 该机器一次并确认新指纹';
+  if (/404|ETARGET|Not Found/i.test(output)) return 'npm 包不存在或镜像源缺包：检查 registry 配置（npm config set registry）';
+  if (/timed out|network|ENOTFOUND/i.test(output)) return '网络不通：检查目标机出网与 DNS';
+  return '';
+}
+
+router.post('/agent-discovery/install', async (req, res) => {
+  const { candidateId, target, host, port, options } = req.body || {};
+  const cand = DISCOVERY_CANDIDATES.find(c => c.id === String(candidateId || ''));
+  if (!cand?.install?.command) {
+    return res.status(400).json({ ok: false, error: '该候选未配置安装命令' });
+  }
+  const isLocal = target === 'local';
+  if (!isLocal && (!host || !String(host).trim())) {
+    return res.status(400).json({ ok: false, error: '远程安装需要提供 host' });
+  }
+  const script = `${INSTALL_PATH_PREFIX} ${cand.install.command}`;
+  try {
+    const result = isLocal
+      ? await runInstallScript({ local: true, script })
+      : await runInstallScript({ local: false, script, host: String(host).trim(), port: Number(port) || 22, sshOptions: options });
+    res.json({
+      ok: result.exitCode === 0,
+      exitCode: result.exitCode,
+      output: result.output,
+      ...(result.exitCode !== 0 ? { hint: installFailureHint(result.output) } : {}),
+      command: cand.install.command,
+      docsUrl: cand.install.docsUrl || null,
+    });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '安装执行失败' });
+  }
+});
+
+/**
+ * Feishu comment backflow (Channel B): receive one Feishu-side reply/comment
+ * and append it to the matching card's comment feed. Cards resolve by
+ * card_id / external_ref (`<sourceId>:<ref>`) / task_guid. Any Feishu-side
+ * automation (relay script, bot, event bridge) can POST here; duplicate
+ * deliveries are deduped by (author, content). Honors AUTH_TOKEN when set.
+ */
+router.post('/feishu/comments', async (req, res) => {
+  try {
+    const { ingestFeishuComment } = await import('../services/feishuCommentFlow');
+    const result = ingestFeishuComment(req.body || {});
+    if (!result.ok) return res.status(result.error?.includes('未找到') ? 404 : 400).json(result);
+    res.status(201).json(result);
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '飞书评论接收失败' });
+  }
+});
+
+// ─── Distributed Agent Fleet Nodes (Super-Agent Registry & Quota) ─────────
+
+router.get('/agent-nodes', (_req, res) => {
+  const activeCounts = boardDispatchQueue.getActiveNodeCounts();
+  const nodes = listAgentNodes().map(n => {
+    const q = checkNodeQuota(n);
+    return {
+      ...n,
+      active_runs: activeCounts[n.id] || 0,
+      quota_allowed: q.allowed,
+      quota_reason: q.reason || null,
+      quota_usage_ratio: q.usageRatio,
+    };
+  });
+  res.json({ nodes, activeCounts });
+});
+
+router.post('/agent-nodes', (req, res) => {
+  const { name, transport } = req.body || {};
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    return res.status(400).json({ error: '节点名称 (name) 不能为空' });
+  }
+  if (transport === 'ssh' && (!req.body?.host || !String(req.body.host).trim())) {
+    return res.status(400).json({ error: 'SSH 远程节点必须提供主机地址 (host，如 user@192.168.1.50)' });
+  }
+  try {
+    const node = createAgentNode(req.body);
+    res.status(201).json({ node });
+  } catch (e: any) {
+    res.status(400).json({ error: e?.message || '创建节点失败' });
+  }
+});
+
+router.patch('/agent-nodes/:id', (req, res) => {
+  const existing = getAgentNode(req.params.id);
+  if (!existing) return res.status(404).json({ error: '节点不存在' });
+  try {
+    const node = updateAgentNode(req.params.id, req.body || {});
+    res.json({ node });
+  } catch (e: any) {
+    res.status(400).json({ error: e?.message || '更新节点失败' });
+  }
+});
+
+router.delete('/agent-nodes/:id', (req, res) => {
+  const existing = getAgentNode(req.params.id);
+  if (!existing) return res.status(404).json({ error: '节点不存在' });
+  deleteAgentNode(req.params.id);
+  res.status(204).end();
+});
+
+router.post('/agent-nodes/:id/probe', (req, res) => {
+  const existing = getAgentNode(req.params.id);
+  if (!existing) return res.status(404).json({ error: '节点不存在' });
+  const result = probeAgentNode(req.params.id);
+  res.json({ ...result, node: getAgentNode(req.params.id) });
+});
+
+router.post('/agent-nodes/:id/reset-quota', (req, res) => {
+  const existing = getAgentNode(req.params.id);
+  if (!existing) return res.status(404).json({ error: '节点不存在' });
+  const node = resetAgentNodeDailyQuota(req.params.id);
+  res.json({ ok: true, node });
 });
 
 // ─── Task sources (external connectors) ───────────────────────────────────

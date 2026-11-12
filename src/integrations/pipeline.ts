@@ -14,8 +14,12 @@ import { Type } from '@google/genai';
 import {
   getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
   createChecklistItem, replaceChecklistAndDecompose, recordAcceptanceHistory, getLogs, createLog, getRun, listProjects,
-  getSetting,
+  getSetting, createCard, listCards, checkCardDependencies, listAgentNodes,
+  getBoard, addCardComment, createKnowledgeDoc,
 } from '../db/sqlite';
+import type { AgentRole, Card } from '../types';
+import { selectBestNodeForCard } from '../services/agentFleetService';
+import { boardDispatchQueue } from '../services/boardDispatchQueue';
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
 import { pushCardUpdateToSource } from './taskSources';
@@ -30,11 +34,31 @@ export interface DecomposeResult {
 }
 
 import { isSafeVerifyCommand } from '../safetyRules';
+import * as contextMemory from '../services/contextMemory';
 export { isSafeVerifyCommand };
 
 /** Build project-memory context for a card (best-effort, may be empty). */
-function buildMemoryContext(): string {
+function buildMemoryContext(boardId?: string): string {
   try {
+    // L3+L2 memory injection (user rules, decision/lesson ledgers, SOP index)
+    // — the freshest context wins; decompose is where scope decisions happen.
+    if (boardId) {
+      try {
+        const board = getBoard(boardId);
+        const workingDir = board?.working_dir;
+        if (workingDir) {
+          const cm = contextMemory;
+          const proj = cm.readProjectMemory(workingDir);
+          const block = cm.formatMemoryInjection({
+            user: cm.getUserMemory(),
+            decisions: proj.decisions,
+            lessons: proj.lessons,
+            skillsIndex: proj.skillsIndex,
+          });
+          if (block) return `\n\n${block}`;
+        }
+      } catch { /* memory layer optional */ }
+    }
     const projects = listProjects().slice(0, 5);
     if (projects.length === 0) return '';
     const lines = projects.map(p =>
@@ -83,7 +107,7 @@ export async function decomposeCard(boardId: string, cardId: string): Promise<De
 
 卡片标题：${card.title}
 卡片描述：${card.description || '（无）'}
-${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${localKnowledgeBlock ? `\n${localKnowledgeBlock}` : ''}${buildMemoryContext()}
+${knowledgeBlock ? `\n${knowledgeBlock}` : ''}${localKnowledgeBlock ? `\n${localKnowledgeBlock}` : ''}${buildMemoryContext(boardId)}
 
 要求：
 1. todos：3-8 个有序的实现步骤，每条一句话，可独立勾选完成
@@ -157,12 +181,25 @@ export interface AcceptanceCriterionResult {
   reason?: string;
 }
 
+export interface MemoryNotes {
+  /** 轮次记忆：本轮做了什么 + 关键结果（≤200 字）。 */
+  roundSummary: string;
+  /** 踩坑/教训（含错误尝试——保留 wrong turns 是原则）。 */
+  lessons: string[];
+  /** 确定的决策（进了 DECISIONS 账本，定了的不问第二遍）。 */
+  decisions: string[];
+  /** M-C5: 可复用 SOP（hermes 式经验习得，成功时才提炼）。 */
+  skill?: { title: string; appliesWhen?: string; steps: string[] };
+}
+
 export interface AcceptanceResult {
   passed: boolean;
   failedCriteria: string[];
   /** Per-criterion verdicts — persisted on the card for board visibility. */
   results: AcceptanceCriterionResult[];
   summary: string;
+  /** Same-call memory extraction products (recap pattern). */
+  memoryNotes?: MemoryNotes;
 }
 
 /**
@@ -255,8 +292,8 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
   }
 
   const raw = await callUnifiedLlm({
-    systemInstruction: '你是严格的验收员。逐条核对验收标准，只有全部满足才允许通过。宁可打回也不放过未达成的条目。客观验证命令的结果优先于 Agent 的口头汇报。',
-    prompt: `任务：${card.title}\n\n验收标准：\n${acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\n执行产出（Agent 结果摘要）：\n${evidence}${objectiveBlock ? `\n\n=== 客观验证 ===\n${objectiveBlock}` : ''}\n\n逐条判断每条验收标准是否达成，只输出 JSON：{"results": [{"criterion": "...", "passed": true/false, "reason": "..."}], "summary": "一句话总结"}`,
+    systemInstruction: '你是严格的验收员。逐条核对验收标准，只有全部满足才允许通过。宁可打回也不放过未达成的条目。客观验证命令的结果优先于 Agent 的口头汇报。同时你是记忆提炼员：负责沉淀轮次记忆与项目账本条目。',
+    prompt: `任务：${card.title}\n\n验收标准：\n${acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\n执行产出（Agent 结果摘要）：\n${evidence}${objectiveBlock ? `\n\n=== 客观验证 ===\n${objectiveBlock}` : ''}\n\n① 逐条判断每条验收标准是否达成；② 作为记忆提炼（供后续轮次与项目账本沉淀，失败轮次也要提炼——保留错误尝试才有价值）：memory_notes = {"round_summary": "本轮做了什么+关键结果（≤200字）", "lessons": ["踩坑/教训 0-2 条，含错误尝试"], "decisions": ["确定的决策 0-1 条（没有则空数组）"], "skill": {"title": "若本次流程可复用给出 SOP 标题，否则 null", "applies_when": "适用场景", "steps": ["步骤…"]}}。\n只输出 JSON：{"results": [{"criterion": "...", "passed": true/false, "reason": "..."}], "summary": "一句话总结", "memory_notes": {...}}`,
     model: selectModelForTask('review'),
     schema: {
       type: Type.OBJECT,
@@ -274,6 +311,23 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
           },
         },
         summary: { type: Type.STRING },
+        memory_notes: {
+          type: Type.OBJECT,
+          properties: {
+            round_summary: { type: Type.STRING },
+            lessons: { type: Type.ARRAY, items: { type: Type.STRING } },
+            decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            skill: {
+              type: Type.OBJECT,
+              nullable: true,
+              properties: {
+                title: { type: Type.STRING },
+                applies_when: { type: Type.STRING },
+                steps: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+            },
+          },
+        },
       },
       required: ['results', 'summary'],
     },
@@ -312,6 +366,29 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
   } else {
     outcome = { passed: failedCriteria.length === 0, failedCriteria, results, summary };
   }
+
+  // Same-call memory extraction (recap pattern): round memory + ledger items
+  // + optional SOP. Best-effort — a missing/invalid memory_notes never
+  // affects the verdict itself.
+  try {
+    const mn = (parsed as any).memory_notes;
+    if (mn && typeof mn === 'object') {
+      outcome.memoryNotes = {
+        roundSummary: String(mn.round_summary || '').slice(0, 300),
+        lessons: Array.isArray(mn.lessons) ? mn.lessons.map(String).filter(Boolean).slice(0, 2) : [],
+        decisions: Array.isArray(mn.decisions) ? mn.decisions.map(String).filter(Boolean).slice(0, 1) : [],
+        ...(mn.skill && mn.skill.title && Array.isArray(mn.skill.steps) && mn.skill.steps.length > 0
+          ? {
+              skill: {
+                title: String(mn.skill.title).slice(0, 80),
+                ...(mn.skill.applies_when ? { appliesWhen: String(mn.skill.applies_when).slice(0, 200) } : {}),
+                steps: mn.skill.steps.map(String).filter(Boolean).slice(0, 8),
+              },
+            }
+          : {}),
+      };
+    }
+  } catch { /* best effort */ }
 
   // Write acceptance outcome to run logs for full auditability
   try {
@@ -392,6 +469,129 @@ export async function generateDeliveryReport(cardId: string, runId?: string | nu
 }
 
 /**
+ * Cross-machine handoff guarantee ("分支即上下文"): a completed run must
+ * never leave uncommitted changes behind — the acceptance judge reads the
+ * working tree, and any downstream machine (QA merge, deploy target, or a
+ * failover node) continues from the branch, not from this machine's tree.
+ * Best-effort: failures are logged to the run but never break settlement.
+ */
+async function ensureCleanWorktreeCommitted(card: Card, runId: string, workingDir?: string | null): Promise<void> {
+  if (!workingDir) return;
+  try {
+    const { runProjectGitCommand } = await import('../projectTooling');
+    const status = await runProjectGitCommand(workingDir, 'status --porcelain');
+    if (!status.success || !status.stdout.trim()) return;
+
+    const log = (message: string, isSafe = true) => createLog({
+      id: Math.random().toString(36).substring(2, 9),
+      runId, sender: 'system', message,
+      isSafe, requiresApproval: false, isApproved: true,
+      timestamp: new Date().toISOString(),
+    });
+
+    const fileCount = status.stdout.trim().split('\n').length;
+    log(`🧹 结算前发现 ${fileCount} 个未提交文件，自动提交并推送，保证跨机接力不丢代码。`);
+    const add = await runProjectGitCommand(workingDir, 'add -A');
+    if (!add.success) {
+      log(`自动暂存失败: ${(add.stderr || '').slice(0, 200)}`, false);
+      return;
+    }
+    const commitMsg = `chore(${card.id}): ${card.title} — 结算前自动提交工作区改动`.replace(/[&|;`$<>]/g, '');
+    const commit = await runProjectGitCommand(workingDir, `commit -m ${JSON.stringify(commitMsg)}`);
+    if (!commit.success) {
+      log(`自动提交失败: ${(commit.stderr || '').slice(0, 200)}`, false);
+      return;
+    }
+    if (card.git_branch) {
+      const push = await runProjectGitCommand(workingDir, `push -u origin ${card.git_branch}`);
+      log(push.success
+        ? `✅ 已自动推送分支 ${card.git_branch} 到远端。`
+        : `⚠️ 分支自动推送失败（远端不可达或无权限），跨机接力可能需要人工 push: ${(push.stderr || push.stdout || '').slice(0, 200)}`,
+        push.success);
+      if (!push.success) {
+        // E11 escalation: the auto-commit succeeded but the branch could not
+        // reach the remote — downstream QA merges and failover nodes read the
+        // remote tip, so this needs a human before the DAG advances.
+        void notifyFeishu(`卡片改动自动推送失败（跨机接力需人工 push）：${card.title}`, [
+          `**卡片:** ${card.title}`,
+          `**分支:** ${card.git_branch}`,
+          `**原因:** ${(push.stderr || push.stdout || '').trim().slice(0, 200)}`,
+          '改动已本地提交；请人工 push 后再推进下游联调/部署。',
+        ], { success: false });
+      }
+    }
+  } catch { /* best effort */ }
+}
+
+/**
+ * M-C2 记忆提炼落地：轮次记忆 → 卡片评论；教训/决策 → 项目账本
+ * (memory/LESSONS.md、DECISIONS.md) + RAG 入库（归档层可检索）；成功轮次的
+ * 可复用 SOP → memory/skills/。全部 best-effort，绝不影响结算主流程。
+ */
+async function persistMemoryNotes(card: Card, run: { workingDir?: string | null }, verdict: AcceptanceResult): Promise<void> {
+  const mn = verdict.memoryNotes;
+  if (!mn) return;
+
+  if (mn.roundSummary) {
+    try {
+      addCardComment(card.id, '开发助手', `🧠 轮次记忆：${mn.roundSummary}`, 'system');
+    } catch { /* best effort */ }
+  }
+
+  const board = getBoard(card.board_id);
+  const workingDir = board?.working_dir || run.workingDir;
+  if (!workingDir) return;
+
+  if (mn.lessons.length > 0 || mn.decisions.length > 0) {
+    contextMemory.appendMemoryLedger(workingDir, card.id, { lessons: mn.lessons, decisions: mn.decisions });
+
+    // 归档层入库：同一批提炼作为一条 RAG 文档，向量检索可召回。
+    try {
+      const content = [
+        `# 记忆提炼（${card.title}）`,
+        mn.lessons.length > 0 ? `\n## 教训\n${mn.lessons.map(l => `- ${l}`).join('\n')}` : '',
+        mn.decisions.length > 0 ? `\n## 决策\n${mn.decisions.map(d => `- ${d}`).join('\n')}` : '',
+      ].filter(Boolean).join('\n');
+      const docId = `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      createKnowledgeDoc({
+        id: docId,
+        title: `记忆提炼：${card.title}`.slice(0, 80),
+        path: `memory/${card.board_id}/${docId}.md`,
+        category: `memory/${(board?.title || card.board_id).slice(0, 40)}`,
+        content,
+        source: 'manual',
+        tags: ['memory', '提炼'],
+      });
+      void (async () => {
+        try {
+          const { ingestDocument } = await import('../knowledge/collector');
+          await ingestDocument(docId);
+        } catch { /* embedding optional */ }
+      })();
+    } catch { /* best effort */ }
+  }
+
+  if (verdict.passed && mn.skill) {
+    try {
+      const { saveSkillSop } = await import('../services/contextMemory');
+      const saved = saveSkillSop(workingDir, mn.skill);
+      if (saved) {
+        try {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId: (card as any).agent_run_id || 'settle',
+            sender: 'system',
+            message: `🎓 经验习得：新 SOP 已沉淀 → ${saved}`,
+            isSafe: true, requiresApproval: false, isApproved: true,
+            timestamp: new Date().toISOString(),
+          });
+        } catch { /* best effort */ }
+      }
+    } catch { /* best effort */ }
+  }
+}
+
+/**
  * Settle a dispatched card after its agent run reached a terminal state:
  * acceptance gate (when criteria exist) → card status → push back to the
  * external task source. Best-effort end to end; never throws.
@@ -418,10 +618,20 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
       return;
     }
 
+    // Branch-as-context protocol: commit & push any work the agent left in the
+    // working tree before judging acceptance (M1 cross-machine handoff).
+    await ensureCleanWorktreeCommitted(card, runId, run.workingDir);
+
     const verdict = await judgeAcceptance(cardId, runId);
     // Persist per-criterion verdicts so the board can show "3/5 达标" and the
     // next dispatch can inject the unmet criteria.
     updateCard(cardId, { acceptance_results: verdict.results });
+
+    // M-C2 记忆提炼落地（轮次记忆/账本/RAG/SOP）——成功与失败轮次都提炼。
+    try {
+      await persistMemoryNotes(card, run, verdict);
+    } catch { /* best effort */ }
+
     try {
       recordAcceptanceHistory({
         cardId,
@@ -513,6 +723,38 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         ...(autoPrLine ? [autoPrLine] : []),
         '已在看板标记为 done。',
       ], { success: true });
+
+      // Deploy Matrix: run the card's per-machine deploy targets after
+      // acceptance. Default is approval-gated (manual trigger from the card
+      // detail "执行部署矩阵" button); auto-run only when the owner has
+      // explicitly disabled the gate via `deploy_requires_approval` = '0'.
+      const deployTargets = Array.isArray((card as any).deploy_targets) ? (card as any).deploy_targets : [];
+      if (deployTargets.length > 0 && getSetting('deploy_requires_approval', '1') === '0') {
+        try {
+          const { executeDeployTargets } = await import('../services/deployMatrixService');
+          await executeDeployTargets(card, run.workingDir);
+        } catch { /* best effort — results land in the card comments */ }
+      }
+
+      // K0: Sprint auto-settle — when the last card of an active sprint is
+      // done, complete the sprint and announce it (Sprint 更新闭环).
+      try {
+        const { maybeCompleteSprint } = await import('../services/sprintService');
+        if (maybeCompleteSprint(card.board_id, (card as any).sprint_id)) {
+          void notifyFeishu(`🏁 Sprint 全部交付完成`, [
+            `**看板:** ${card.board_id}`,
+            `**Sprint:** ${(card as any).sprint_id}`,
+            '所有卡片均已验收通过，Sprint 已自动完结。',
+          ], { success: true });
+        }
+      } catch { /* best effort */ }
+
+      // Super-Agent Event-Driven DAG Auto-Advance:
+      // Automatically unlock and dispatch downstream dependent cards (e.g. QA Integration -> Deploy)
+      // and settle parent Epic card if all sibling sub-cards are done.
+      try {
+        await advanceDependentCards(card.board_id, cardId);
+      } catch { /* best effort */ }
     } else {
       const passCount = verdict.results.filter(r => r.passed).length;
       const failSummary = `⚠️ 验收 ${passCount}/${verdict.results.length} 条达标：${verdict.failedCriteria.join('；').slice(0, 300)}`;
@@ -544,4 +786,351 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
       updateCard(cardId, { status: 'review' });
     } catch { /* ignore */ }
   }
+}
+
+// ─── Super-Agent Multi-Role Decomposition & Event-Driven DAG Auto-Advance ───
+
+export interface SubCardSpec {
+  role: AgentRole;
+  title: string;
+  description: string;
+  todos: string[];
+  acceptance: string[];
+  verifyCommand?: string | null;
+  deployCommand?: string | null;
+  dependsOnRoles?: AgentRole[];
+}
+
+export interface MultiRoleDecomposeResult {
+  parentCardId: string;
+  apiContract: string;
+  createdCards: Card[];
+  autoDispatchedCardIds: string[];
+}
+
+/**
+ * Super-Agent Router: Decompose an Epic / Feature card into multi-role sub-cards
+ * (e.g., Backend + Frontend -> QA Integration -> Target Machine Deploy) with
+ * shared API Contract, Git branch protocol, topological `depends_on` edges,
+ * and automatic AgentNode role+quota assignment.
+ */
+export async function decomposeCardToSubCards(
+  boardId: string,
+  cardId: string,
+  opts?: { autoDispatchReady?: boolean; includeDeploy?: boolean }
+): Promise<MultiRoleDecomposeResult> {
+  const parentCard = getCard(cardId);
+  if (!parentCard || parentCard.board_id !== boardId) {
+    throw new Error('母卡片不存在');
+  }
+
+  let nodesSummary = '';
+  try {
+    const nodes = listAgentNodes();
+    if (nodes.length > 0) {
+      nodesSummary = `\n【当前可用 Agent 节点池】\n` + nodes.map(n =>
+        `- ${n.name} (id: ${n.id}, 连接: ${n.transport}, 专长角色: ${n.roles.join(',')}, 说明: ${n.capabilities_desc || '无'})`
+      ).join('\n');
+    }
+  } catch { /* optional */ }
+
+  const includeDeploy = opts?.includeDeploy !== false;
+
+  const prompt = `你是 Super-Agent 架构中的 Router（项目总管）。请将以下需求卡片拆解为多角色协同开发的子卡片 DAG 工作流（前端、后端、联调测试${includeDeploy ? '、拉取部署' : ''}）。
+
+母卡标题：${parentCard.title}
+母卡描述：${parentCard.description || '（无）'}
+${nodesSummary}${buildMemoryContext(boardId)}
+
+拆解要求：
+1. apiContract：前后端协同的共享接口/数据结构契约（简明列出核心 API 路径、请求/响应字段约定，确保前后端并行开发时字段对齐）。
+2. subCards：按角色拆分为 3~4 张子卡片：
+   - role="backend"：后端接口与数据逻辑开发（可与前端并行，dependsOnRoles: []）
+   - role="frontend"：前端页面与交互对接（可与后端并行，遵循 apiContract，dependsOnRoles: []）
+   - role="qa"：前后端联调、分支合并与自动化测试验证（dependsOnRoles: ["backend", "frontend"]）
+   ${includeDeploy ? '- role="deploy"：在目标机器拉取最新代码、构建与重启部署验证（dependsOnRoles: ["qa"]）' : ''}
+3. 每张子卡包含：
+   - role: "backend" | "frontend" | "qa" | "deploy"
+   - title: 清晰的子任务标题（带【后端】/【前端】/【联调验证】/【部署上线】前缀）
+   - description: 具体实现说明
+   - todos: 2-5 条具体待办步骤
+   - acceptance: 2-4 条客观可核验的验收标准
+   - verifyCommand: 客观验证命令（如 npm test / npm run build，可选）
+   - deployCommand: 仅 deploy 角色填写的拉取与部署指令（如 "git pull origin main && npm run build"，可选）
+   - dependsOnRoles: 依赖的前置角色数组
+
+只输出 JSON：
+{
+  "apiContract": "...",
+  "subCards": [
+    {
+      "role": "backend",
+      "title": "【后端】...",
+      "description": "...",
+      "todos": ["..."],
+      "acceptance": ["..."],
+      "verifyCommand": "npm test",
+      "deployCommand": null,
+      "dependsOnRoles": []
+    }
+  ]
+}`;
+
+  const raw = await callUnifiedLlm({
+    systemInstruction: '你是 Super-Agent 分布式研发调度总管，擅长将复杂需求按【契约先行 -> 前后端并行 -> 联调验证 -> 自动拉取部署】拆解为高内聚的子卡片 DAG。',
+    prompt,
+    model: selectModelForTask('review'),
+    schema: {
+      type: Type.OBJECT,
+      properties: {
+        apiContract: { type: Type.STRING },
+        subCards: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              role: { type: Type.STRING },
+              title: { type: Type.STRING },
+              description: { type: Type.STRING },
+              todos: { type: Type.ARRAY, items: { type: Type.STRING } },
+              acceptance: { type: Type.ARRAY, items: { type: Type.STRING } },
+              verifyCommand: { type: Type.STRING, nullable: true },
+              deployCommand: { type: Type.STRING, nullable: true },
+              dependsOnRoles: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ['role', 'title', 'description', 'todos', 'acceptance'],
+          },
+        },
+      },
+      required: ['apiContract', 'subCards'],
+    },
+  });
+
+  const parsed = extractJsonFromLlm(raw, {}, 'decomposeCardToSubCards');
+  const apiContract = typeof parsed.apiContract === 'string' ? parsed.apiContract.trim() : '';
+  const rawSubCards: any[] = Array.isArray(parsed.subCards) ? parsed.subCards : [];
+
+  if (rawSubCards.length === 0) {
+    throw new Error('多角色拆解未返回有效子卡片');
+  }
+
+  const shortRef = (parentCard.external_ref || parentCard.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(-6) || 'task';
+  const roleToCardId = new Map<string, string>();
+  const createdIds: Array<{ id: string; role: AgentRole; dependsOnRoles: string[] }> = [];
+
+  const activeCounts = boardDispatchQueue.getActiveNodeCountsMap();
+  const simulatedCounts = new Map<string, number>(activeCounts);
+
+  for (let i = 0; i < rawSubCards.length; i++) {
+    const sc = rawSubCards[i];
+    const role: AgentRole = ['frontend', 'backend', 'qa', 'deploy', 'architect'].includes(sc.role)
+      ? sc.role
+      : 'general';
+    const title = String(sc.title || `[${role.toUpperCase()}] ${parentCard.title}`).trim();
+    const contractBlock = apiContract ? `\n\n### 共享接口契约 (API Contract)\n${apiContract}` : '';
+    const desc = `${String(sc.description || '').trim()}${contractBlock}`;
+    const todos = Array.isArray(sc.todos) ? sc.todos.map(String).filter(Boolean).slice(0, 8) : [];
+    const acceptance = Array.isArray(sc.acceptance) ? sc.acceptance.map(String).filter(Boolean).slice(0, 6) : [];
+    const verifyCmdRaw = typeof sc.verifyCommand === 'string' ? sc.verifyCommand.trim() : '';
+    const verifyCommand = verifyCmdRaw && isSafeVerifyCommand(verifyCmdRaw) ? verifyCmdRaw : null;
+    const deployCommand = typeof sc.deployCommand === 'string' && sc.deployCommand.trim() ? sc.deployCommand.trim() : null;
+
+    // Pick best AgentNode for this role (respecting project-level enabled_node_ids & role_node_bindings)
+    let assignedNodeId: string | null = null;
+    try {
+      const sel = selectBestNodeForCard({ board_id: boardId, title, agent_role: role, tags: [role] }, 'auto', simulatedCounts);
+      assignedNodeId = sel.node.id;
+      simulatedCounts.set(sel.node.id, (simulatedCounts.get(sel.node.id) || 0) + 1);
+    } catch { /* fallback to auto at dispatch time */ }
+
+    const defaultBranch =
+      role === 'backend' ? `feat/${shortRef}-be`
+      : role === 'frontend' ? `feat/${shortRef}-fe`
+      : role === 'qa' ? `int/${shortRef}-qa`
+      : 'main';
+
+    const newCardId = createCard({
+      board_id: boardId,
+      sprint_id: parentCard.sprint_id || undefined,
+      title,
+      description: desc,
+      status: 'todo',
+      priority: parentCard.priority ?? 2,
+      tags: Array.from(new Set([...(parentCard.tags || []), role, 'sub-card'])),
+      acceptance,
+      verify_command: verifyCommand,
+      agent_role: role,
+      assigned_node_id: assignedNodeId,
+      parent_card_id: cardId,
+      git_branch: defaultBranch,
+      deploy_command: deployCommand,
+      grid_x: (i % 3) * 4,
+      grid_y: (parentCard.grid_y || 0) + 2 + Math.floor(i / 3) * 2,
+      grid_w: 4,
+      grid_h: 2,
+    });
+
+    for (let tIdx = 0; tIdx < todos.length; tIdx++) {
+      createChecklistItem({ card_id: newCardId, title: todos[tIdx], done: 0, sort_index: tIdx });
+    }
+
+    roleToCardId.set(role, newCardId);
+    createdIds.push({
+      id: newCardId,
+      role,
+      dependsOnRoles: Array.isArray(sc.dependsOnRoles) ? sc.dependsOnRoles.map(String) : [],
+    });
+  }
+
+  // Second pass: wire `depends_on` using the created card IDs
+  for (const item of createdIds) {
+    let depCardIds = item.dependsOnRoles
+      .map(r => roleToCardId.get(r))
+      .filter((id): id is string => Boolean(id && id !== item.id));
+
+    // Default topology safety: if QA has no explicit deps, make it depend on FE & BE
+    if (depCardIds.length === 0 && item.role === 'qa') {
+      depCardIds = ['backend', 'frontend']
+        .map(r => roleToCardId.get(r))
+        .filter((id): id is string => Boolean(id && id !== item.id));
+    }
+    // If Deploy has no explicit deps, make it depend on QA (or FE/BE)
+    if (depCardIds.length === 0 && item.role === 'deploy') {
+      const qaId = roleToCardId.get('qa');
+      if (qaId) {
+        depCardIds = [qaId];
+      } else {
+        depCardIds = ['backend', 'frontend']
+          .map(r => roleToCardId.get(r))
+          .filter((id): id is string => Boolean(id && id !== item.id));
+      }
+    }
+
+    if (depCardIds.length > 0) {
+      updateCard(item.id, { depends_on: depCardIds } as any);
+    }
+  }
+
+  // Update parent Epic card summary & contract
+  const updatedParentDesc = [
+    parentCard.description || '',
+    apiContract ? `\n\n---\n### 🤝 Super-Agent 共享接口契约\n${apiContract}` : '',
+    `\n\n### 🗂️ 已拆解子任务卡片 (${createdIds.length} 张)\n` +
+      createdIds.map((c, idx) => `${idx + 1}. \`${c.role.toUpperCase()}\` — ID: \`${c.id}\``).join('\n'),
+  ].filter(Boolean).join('');
+
+  updateCard(cardId, {
+    description: updatedParentDesc,
+    status: parentCard.status === 'backlog' ? 'in_progress' : parentCard.status,
+    agent_summary: `已按角色拆分为 ${createdIds.length} 张协同子卡片（前后端并行 → 联调验证 → 自动部署）`,
+  });
+
+  const createdCards = createdIds.map(c => getCard(c.id)).filter(Boolean);
+  const autoDispatchedCardIds: string[] = [];
+
+  if (opts?.autoDispatchReady) {
+    for (const c of createdCards) {
+      const depStatus = checkCardDependencies(c.id);
+      if (!depStatus.blocked) {
+        try {
+          let executor = 'claude';
+          if (c.assigned_node_id) {
+            const node = listAgentNodes().find(n => n.id === c.assigned_node_id);
+            if (node) executor = node.executor;
+          }
+          await boardDispatchQueue.enqueueOrDispatch({
+            boardId,
+            cardId: c.id,
+            executor,
+            nodeId: c.assigned_node_id || 'auto',
+          });
+          autoDispatchedCardIds.push(c.id);
+        } catch { /* best effort */ }
+      }
+    }
+  }
+
+  return {
+    parentCardId: cardId,
+    apiContract,
+    createdCards: createdIds.map(c => getCard(c.id)).filter(Boolean),
+    autoDispatchedCardIds,
+  };
+}
+
+/**
+ * Event-Driven DAG Auto-Advance:
+ * Called when `completedCardId` finishes and passes acceptance (`status === 'done'`).
+ * 1. Finds any downstream cards on the same board whose `depends_on` includes `completedCardId`.
+ * 2. If all dependencies of a downstream card are now `'done'`, automatically dispatches it!
+ * 3. If `completedCardId` has a `parent_card_id` and all sibling sub-cards are `'done'`,
+ *    marks the parent Epic card as `'done'`.
+ */
+export async function advanceDependentCards(
+  boardId: string,
+  completedCardId: string
+): Promise<{ triggeredCardIds: string[]; parentSettled: boolean }> {
+  // Ensure the completed card's concurrency slot is released before dispatching downstream cards
+  try {
+    await boardDispatchQueue.notifyDispatchFinished(completedCardId);
+  } catch { /* best effort */ }
+
+  const allCards = listCards(boardId);
+  const completedCard = allCards.find(c => c.id === completedCardId);
+  const triggeredCardIds: string[] = [];
+
+  for (const candidate of allCards) {
+    if (candidate.id === completedCardId) continue;
+    const deps: string[] = Array.isArray(candidate.depends_on) ? candidate.depends_on : [];
+    if (!deps.includes(completedCardId)) continue;
+
+    // Only auto-trigger cards that are waiting in backlog/todo and not already running/queued
+    if (!['backlog', 'todo'].includes(candidate.status)) continue;
+    if (candidate.agent_status === 'running' || candidate.agent_status === 'queued') continue;
+
+    const depCheck = checkCardDependencies(candidate.id);
+    if (!depCheck.blocked) {
+      try {
+        let executor = 'claude';
+        const nodes = listAgentNodes();
+        if (candidate.assigned_node_id && candidate.assigned_node_id !== 'auto') {
+          const matched = nodes.find(n => n.id === candidate.assigned_node_id);
+          if (matched) executor = matched.executor;
+        }
+        updateCardAgent(candidate.id, {
+          agent_summary: `⚡ 前置依赖【${completedCard?.title || completedCardId}】已完成，系统事件驱动自动唤醒派发`,
+        });
+        await boardDispatchQueue.enqueueOrDispatch({
+          boardId,
+          cardId: candidate.id,
+          executor,
+          nodeId: candidate.assigned_node_id || 'auto',
+        });
+        triggeredCardIds.push(candidate.id);
+      } catch (err: any) {
+        updateCardAgent(candidate.id, {
+          agent_status: 'failed',
+          agent_summary: `前置依赖已满足，但自动唤醒派发失败: ${err?.message || err}`,
+        });
+      }
+    }
+  }
+
+  // Check if parent Epic card is now completely done
+  let parentSettled = false;
+  if (completedCard?.parent_card_id) {
+    const parentId = completedCard.parent_card_id;
+    const refreshedCards = listCards(boardId);
+    const siblings = refreshedCards.filter(c => c.parent_card_id === parentId);
+    if (siblings.length > 0 && siblings.every(s => s.status === 'done')) {
+      updateCard(parentId, {
+        status: 'done',
+        agent_status: 'completed',
+        agent_summary: `🎉 所有 ${siblings.length} 张协同子卡片（前端/后端/联调/部署）均已验收完成！`,
+      });
+      parentSettled = true;
+    }
+  }
+
+  return { triggeredCardIds, parentSettled };
 }

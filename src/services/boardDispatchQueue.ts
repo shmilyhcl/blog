@@ -14,6 +14,7 @@ export interface QueuedDispatchItem {
   boardId: string;
   cardId: string;
   executor: string;
+  nodeId?: string;
   workingDir?: string;
   queuedAt: string;
 }
@@ -23,13 +24,25 @@ export interface DispatchExecutionResult {
   position?: number;
   runId?: string;
   executor?: string;
+  nodeId?: string;
+  nodeName?: string;
+  routingReason?: string;
+  failoverFrom?: string;
 }
 
-export type DispatchExecutorFn = (item: QueuedDispatchItem) => Promise<{ runId: string; executor: string }>;
+export type DispatchExecutorFn = (item: QueuedDispatchItem) => Promise<{
+  runId: string;
+  executor: string;
+  nodeId?: string;
+  nodeName?: string;
+  routingReason?: string;
+  failoverFrom?: string;
+}>;
 
 class BoardDispatchQueueManager {
   private queue: QueuedDispatchItem[] = [];
   private activeCardIds: Set<string> = new Set();
+  private activeNodeByCard: Map<string, string> = new Map();
   private dispatchExecutor?: DispatchExecutorFn;
 
   /** Register the actual dispatch trigger function */
@@ -56,6 +69,23 @@ class BoardDispatchQueueManager {
     return this.activeCardIds.size;
   }
 
+  /** Active count grouped by AgentNode id */
+  public getActiveNodeCountsMap(): Map<string, number> {
+    const map = new Map<string, number>();
+    for (const nodeId of this.activeNodeByCard.values()) {
+      map.set(nodeId, (map.get(nodeId) || 0) + 1);
+    }
+    return map;
+  }
+
+  public getActiveNodeCounts(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [k, v] of this.getActiveNodeCountsMap().entries()) {
+      out[k] = v;
+    }
+    return out;
+  }
+
   /** Get queue snapshot */
   public getQueue(): QueuedDispatchItem[] {
     return [...this.queue];
@@ -68,6 +98,7 @@ class BoardDispatchQueueManager {
     boardId: string;
     cardId: string;
     executor: string;
+    nodeId?: string;
     workingDir?: string;
   }): Promise<DispatchExecutionResult> {
     const card = getCard(item.cardId);
@@ -84,13 +115,13 @@ class BoardDispatchQueueManager {
 
     // 2. Already running check
     if (this.activeCardIds.has(item.cardId)) {
-      return { queued: false, runId: card.agent_run_id || undefined, executor: item.executor };
+      return { queued: false, runId: card.agent_run_id || undefined, executor: item.executor, nodeId: item.nodeId };
     }
 
     // 3. Already in queue check
     const existingIdx = this.queue.findIndex(q => q.cardId === item.cardId);
     if (existingIdx >= 0) {
-      return { queued: true, position: existingIdx + 1, executor: item.executor };
+      return { queued: true, position: existingIdx + 1, executor: item.executor, nodeId: item.nodeId };
     }
 
     const maxConcurrency = this.getMaxConcurrency();
@@ -98,6 +129,7 @@ class BoardDispatchQueueManager {
     // 4. Can dispatch immediately?
     if (this.activeCardIds.size < maxConcurrency) {
       this.activeCardIds.add(item.cardId);
+      if (item.nodeId) this.activeNodeByCard.set(item.cardId, item.nodeId);
       try {
         if (!this.dispatchExecutor) {
           throw new Error('Dispatch executor is not initialized');
@@ -107,9 +139,21 @@ class BoardDispatchQueueManager {
           queuedAt: new Date().toISOString(),
         };
         const res = await this.dispatchExecutor(queuedItem);
-        return { queued: false, runId: res.runId, executor: res.executor };
+        if (res.nodeId) {
+          this.activeNodeByCard.set(item.cardId, res.nodeId);
+        }
+        return {
+          queued: false,
+          runId: res.runId,
+          executor: res.executor,
+          nodeId: res.nodeId,
+          nodeName: res.nodeName,
+          routingReason: res.routingReason,
+          failoverFrom: res.failoverFrom,
+        };
       } catch (err) {
         this.activeCardIds.delete(item.cardId);
+        this.activeNodeByCard.delete(item.cardId);
         throw err;
       }
     }
@@ -127,7 +171,7 @@ class BoardDispatchQueueManager {
       agent_summary: `排队中（并发上限 ${maxConcurrency}，当前等待第 ${position} 位）`,
     });
 
-    return { queued: true, position, executor: item.executor };
+    return { queued: true, position, executor: item.executor, nodeId: item.nodeId };
   }
 
   /**
@@ -159,6 +203,7 @@ class BoardDispatchQueueManager {
    */
   public async notifyDispatchFinished(cardId: string): Promise<void> {
     this.activeCardIds.delete(cardId);
+    this.activeNodeByCard.delete(cardId);
     await this.processNextInQueue();
   }
 
@@ -179,17 +224,32 @@ class BoardDispatchQueueManager {
       });
 
       this.activeCardIds.add(nextItem.cardId);
+      if (nextItem.nodeId) this.activeNodeByCard.set(nextItem.cardId, nextItem.nodeId);
       try {
         if (this.dispatchExecutor) {
-          await this.dispatchExecutor(nextItem);
+          const res = await this.dispatchExecutor(nextItem);
+          if (res.nodeId) {
+            this.activeNodeByCard.set(nextItem.cardId, res.nodeId);
+          }
         }
       } catch (err: any) {
         this.activeCardIds.delete(nextItem.cardId);
+        this.activeNodeByCard.delete(nextItem.cardId);
         updateCardAgent(nextItem.cardId, {
           agent_status: 'failed',
           agent_summary: `队列自动派发启动失败: ${err.message}`,
         });
         updateCard(nextItem.cardId, { status: 'review' });
+        // Exception push: a queued card that fails to START (all nodes
+        // exhausted, routing error, …) must not fail silently — the user
+        // is explicitly waiting on the DAG auto-advance here.
+        void import('../integrations/notify').then(m =>
+          m.notifyFeishu(`排队卡片派发启动失败`, [
+            `**卡片 ID:** ${nextItem.cardId}`,
+            `**原因:** ${String(err?.message || err).slice(0, 300)}`,
+            '已在看板置为 review，可检查 Agent 节点额度/在线状态后重新派发。',
+          ], { success: false })
+        ).catch(() => { /* best effort */ });
       }
     }
   }
@@ -198,6 +258,7 @@ class BoardDispatchQueueManager {
   public _resetForTest(): void {
     this.queue = [];
     this.activeCardIds.clear();
+    this.activeNodeByCard.clear();
   }
 }
 

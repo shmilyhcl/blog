@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { AgentRun, AgentLog, CronSchedule, CollectedItem, SubTask, CardComment } from '../types';
+import { AgentRun, AgentLog, CronSchedule, CollectedItem, SubTask, CardComment, AgentNode, AgentRole, AgentNodeTransport, AgentNodeStatus } from '../types';
 import path from 'path';
 import fs from 'fs';
 
@@ -304,6 +304,35 @@ export function initDb() {
       FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS agent_nodes (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      transport TEXT NOT NULL DEFAULT 'local',
+      host TEXT,
+      ssh_port INTEGER NOT NULL DEFAULT 22,
+      ssh_options TEXT,
+      remote_working_dir TEXT,
+      executor TEXT NOT NULL DEFAULT 'claude',
+      command_override TEXT,
+      roles TEXT NOT NULL DEFAULT '[]',
+      capabilities_desc TEXT,
+      max_concurrency INTEGER NOT NULL DEFAULT 1,
+      daily_max_runs INTEGER NOT NULL DEFAULT 0,
+      daily_max_tokens INTEGER NOT NULL DEFAULT 0,
+      daily_max_cost_usd REAL NOT NULL DEFAULT 0,
+      used_runs_today INTEGER NOT NULL DEFAULT 0,
+      used_tokens_today INTEGER NOT NULL DEFAULT 0,
+      used_cost_usd_today REAL NOT NULL DEFAULT 0,
+      quota_reset_date TEXT,
+      status TEXT NOT NULL DEFAULT 'online',
+      last_heartbeat_at TEXT,
+      last_error TEXT,
+      total_completed INTEGER NOT NULL DEFAULT 0,
+      total_failed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_acceptance_history_card_id ON card_acceptance_history(card_id);
     CREATE INDEX IF NOT EXISTS idx_card_comments_card_id ON card_comments(card_id);
     CREATE INDEX IF NOT EXISTS idx_doc_chunks_docId ON doc_chunks(docId);
@@ -472,6 +501,39 @@ export function initDb() {
   try {
     db.exec('ALTER TABLE cron_schedules ADD COLUMN card_id TEXT');
   } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN agent_role TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN assigned_node_id TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN parent_card_id TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN git_branch TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN deploy_command TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN deploy_targets TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec("ALTER TABLE cards ADD COLUMN clarify_state TEXT DEFAULT 'none'");
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN clarify_questions TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE runs ADD COLUMN node_id TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec("ALTER TABLE boards ADD COLUMN enabled_node_ids TEXT DEFAULT '[]'");
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec("ALTER TABLE boards ADD COLUMN role_node_bindings TEXT DEFAULT '{}'");
+  } catch (error) { /* already exists */ }
 
   // One-time rebuild: sub_tasks created before ON DELETE CASCADE existed made
   // deleteRun fail with FOREIGN KEY constraint errors. SQLite cannot alter an
@@ -554,6 +616,66 @@ export function initDb() {
   // Seed default tech templates from config file (async, non-blocking)
   seedTechTemplates().catch(e => console.warn('[initDb] seed failed:', e));
 
+  // Seed default Agent Fleet nodes if empty
+  try {
+    const nodesCount = db.prepare('SELECT COUNT(*) as count FROM agent_nodes').get() as { count: number };
+    if (nodesCount.count === 0) {
+      const now = new Date().toISOString();
+      const today = now.slice(0, 10);
+      const insertNode = db.prepare(`
+        INSERT INTO agent_nodes (
+          id, name, transport, host, ssh_port, ssh_options, remote_working_dir,
+          executor, command_override, roles, capabilities_desc, max_concurrency,
+          daily_max_runs, daily_max_tokens, daily_max_cost_usd,
+          used_runs_today, used_tokens_today, used_cost_usd_today, quota_reset_date,
+          status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'online', ?, ?)
+      `);
+      insertNode.run(
+        'claude-local',
+        '本机 Claude 主力 (架构/后端)',
+        'local',
+        null,
+        22,
+        null,
+        null,
+        'claude',
+        null,
+        JSON.stringify(['architect', 'backend', 'qa', 'general']),
+        '深度监督流水线，擅长后端架构、复杂核心逻辑重构、联调排错与安全验收',
+        2,
+        50,
+        0,
+        15.0,
+        today,
+        now,
+        now
+      );
+      insertNode.run(
+        'codex-local',
+        '本机 Codex 节点 (前端/测试)',
+        'local',
+        null,
+        22,
+        null,
+        null,
+        'codex',
+        null,
+        JSON.stringify(['frontend', 'qa', 'deploy', 'general']),
+        '高速通用执行器，擅长 React/Tailwind 前端组件开发、自动化测试编写与构建脚本',
+        2,
+        100,
+        0,
+        10.0,
+        today,
+        now,
+        now
+      );
+    }
+  } catch (e) {
+    console.warn('[initDb] agent_nodes seed failed:', e);
+  }
+
   return db;
 }
 
@@ -569,11 +691,11 @@ export function getRun(id: string): AgentRun | undefined {
   return localDb.prepare('SELECT * FROM runs WHERE id = ?').get(id) as AgentRun | undefined;
 }
 
-export function createRun(run: AgentRun & { executor?: string | null }) {
+export function createRun(run: AgentRun & { executor?: string | null; node_id?: string | null }) {
   const localDb = initDb();
   const stmt = localDb.prepare(`
-    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, allowedTools, disallowedTools, executor)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, allowedTools, disallowedTools, executor, node_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     run.id,
@@ -596,7 +718,8 @@ export function createRun(run: AgentRun & { executor?: string | null }) {
     run.existingProject ? 1 : null,
     run.allowedTools ?? null,
     run.disallowedTools ?? null,
-    (run as any).executor ?? null
+    (run as any).executor ?? null,
+    (run as any).node_id ?? null
   );
 }
 
@@ -1336,24 +1459,86 @@ function parseTags(tags: string | null | undefined): string[] {
   try { return JSON.parse(tags); } catch { return []; }
 }
 
-export function createBoard(input: { title: string; agent_type: string; description?: string; working_dir?: string }): string {
+function parseBoardRow(row: any): any {
+  if (!row) return row;
+  let enabled_node_ids: string[] = [];
+  let role_node_bindings: Record<string, string> = {};
+  try {
+    if (typeof row.enabled_node_ids === 'string') {
+      const parsed = JSON.parse(row.enabled_node_ids);
+      if (Array.isArray(parsed)) enabled_node_ids = parsed;
+    } else if (Array.isArray(row.enabled_node_ids)) {
+      enabled_node_ids = row.enabled_node_ids;
+    }
+  } catch { /* ignore */ }
+  try {
+    if (typeof row.role_node_bindings === 'string') {
+      const parsed = JSON.parse(row.role_node_bindings);
+      if (parsed && typeof parsed === 'object') role_node_bindings = parsed;
+    } else if (row.role_node_bindings && typeof row.role_node_bindings === 'object') {
+      role_node_bindings = row.role_node_bindings;
+    }
+  } catch { /* ignore */ }
+  return {
+    ...row,
+    enabled_node_ids,
+    role_node_bindings,
+  };
+}
+
+export function createBoard(input: {
+  title: string;
+  agent_type: string;
+  description?: string;
+  working_dir?: string;
+  enabled_node_ids?: string[];
+  role_node_bindings?: Record<string, string>;
+}): string {
   const localDb = initDb();
   const id = makeId('board');
   const now = new Date().toISOString();
   const maxIdx = localDb.prepare('SELECT COALESCE(MAX(sort_index), -1) as m FROM boards').get() as { m: number };
   localDb.prepare(
-    `INSERT INTO boards (id, title, description, agent_type, working_dir, layout_mode, sort_index, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'free', ?, ?, ?)`
-  ).run(id, input.title, input.description || null, input.agent_type, input.working_dir || null, maxIdx.m + 1, now, now);
+    `INSERT INTO boards (id, title, description, agent_type, working_dir, layout_mode, enabled_node_ids, role_node_bindings, sort_index, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'free', ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    input.title,
+    input.description || null,
+    input.agent_type,
+    input.working_dir || null,
+    JSON.stringify(Array.isArray(input.enabled_node_ids) ? input.enabled_node_ids : []),
+    JSON.stringify(input.role_node_bindings && typeof input.role_node_bindings === 'object' ? input.role_node_bindings : {}),
+    maxIdx.m + 1,
+    now,
+    now
+  );
   return id;
+}
+
+export function getBoard(id: string): any | undefined {
+  const localDb = initDb();
+  const row = localDb.prepare('SELECT * FROM boards WHERE id = ?').get(id);
+  return row ? parseBoardRow(row) : undefined;
 }
 
 export function listBoards(): any[] {
   const localDb = initDb();
-  return localDb.prepare('SELECT * FROM boards ORDER BY sort_index ASC, created_at ASC').all();
+  return (localDb.prepare('SELECT * FROM boards ORDER BY sort_index ASC, created_at ASC').all() as any[]).map(parseBoardRow);
 }
 
-export function updateBoard(id: string, patch: { title?: string; description?: string; agent_type?: string; working_dir?: string | null; layout_mode?: 'free' | 'columns' }): void {
+export function updateBoard(
+  id: string,
+  patch: {
+    title?: string;
+    description?: string;
+    agent_type?: string;
+    working_dir?: string | null;
+    layout_mode?: 'free' | 'columns';
+    enabled_node_ids?: string[];
+    role_node_bindings?: Record<string, string>;
+  }
+): void {
   const localDb = initDb();
   const fields: string[] = [];
   const values: any[] = [];
@@ -1362,6 +1547,14 @@ export function updateBoard(id: string, patch: { title?: string; description?: s
   if (patch.agent_type !== undefined) { fields.push('agent_type = ?'); values.push(patch.agent_type); }
   if (patch.working_dir !== undefined) { fields.push('working_dir = ?'); values.push(patch.working_dir || null); }
   if (patch.layout_mode !== undefined) { fields.push('layout_mode = ?'); values.push(patch.layout_mode); }
+  if (patch.enabled_node_ids !== undefined) {
+    fields.push('enabled_node_ids = ?');
+    values.push(JSON.stringify(Array.isArray(patch.enabled_node_ids) ? patch.enabled_node_ids : []));
+  }
+  if (patch.role_node_bindings !== undefined) {
+    fields.push('role_node_bindings = ?');
+    values.push(JSON.stringify(patch.role_node_bindings && typeof patch.role_node_bindings === 'object' ? patch.role_node_bindings : {}));
+  }
   if (fields.length === 0) return;
   fields.push('updated_at = ?');
   values.push(new Date().toISOString());
@@ -1389,6 +1582,11 @@ export function createCard(input: {
   board_id: string; title: string; description?: string; sprint_id?: string;
   source?: string; external_ref?: string; external_url?: string; acceptance?: string[];
   tags?: string[]; status?: string; due_date?: string | null; priority?: number;
+  depends_on?: string[]; verify_command?: string | null;
+  agent_role?: string | null; assigned_node_id?: string | null;
+  parent_card_id?: string | null; git_branch?: string | null; deploy_command?: string | null;
+  deploy_targets?: Array<{ node_id: string; working_dir?: string | null; command?: string | null }> | null;
+  grid_x?: number; grid_y?: number; grid_w?: number; grid_h?: number;
 }): string {
   const localDb = initDb();
   const id = makeId('card');
@@ -1398,16 +1596,26 @@ export function createCard(input: {
     `INSERT INTO cards (id, board_id, sprint_id, title, description, status, priority, tags,
                         grid_x, grid_y, grid_w, grid_h, agent_run_id, agent_status, agent_summary,
                         source, external_ref, external_url, acceptance, due_date,
+                        depends_on, verify_command, agent_role, assigned_node_id, parent_card_id, git_branch, deploy_command, deploy_targets,
                         order_index, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 4, 2, NULL, 'idle', NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id, input.board_id, input.sprint_id || null, input.title, input.description || null,
     input.status || 'backlog',
     input.priority ?? 0,
     JSON.stringify(input.tags || []),
+    input.grid_x ?? 0, input.grid_y ?? 0, input.grid_w ?? 4, input.grid_h ?? 2,
     input.source || 'local', input.external_ref || null, input.external_url || null,
     input.acceptance?.length ? JSON.stringify(input.acceptance) : null,
     input.due_date || null,
+    input.depends_on?.length ? JSON.stringify(input.depends_on) : null,
+    input.verify_command || null,
+    input.agent_role || null,
+    input.assigned_node_id || null,
+    input.parent_card_id || null,
+    input.git_branch || null,
+    input.deploy_command || null,
+    Array.isArray(input.deploy_targets) && input.deploy_targets.length ? JSON.stringify(input.deploy_targets) : null,
     maxIdx.m + 1, now, now
   );
   return id;
@@ -1425,6 +1633,14 @@ export function getCard(id: string): any | undefined {
     verify_command: r.verify_command || null,
     due_date: r.due_date || null,
     depends_on: (() => { try { return JSON.parse(r.depends_on || '[]'); } catch { return []; } })(),
+    agent_role: r.agent_role || null,
+    assigned_node_id: r.assigned_node_id || null,
+    parent_card_id: r.parent_card_id || null,
+    git_branch: r.git_branch || null,
+    deploy_command: r.deploy_command || null,
+    deploy_targets: (() => { try { return r.deploy_targets ? JSON.parse(r.deploy_targets) : null; } catch { return null; } })(),
+    clarify_state: r.clarify_state || 'none',
+    clarify_questions: (() => { try { return r.clarify_questions ? JSON.parse(r.clarify_questions) : null; } catch { return null; } })(),
   };
 }
 
@@ -1452,6 +1668,14 @@ export function listCards(boardId: string, filter?: { archived?: boolean; trash?
     verify_command: r.verify_command || null,
     due_date: r.due_date || null,
     depends_on: (() => { try { return JSON.parse(r.depends_on || '[]'); } catch { return []; } })(),
+    agent_role: r.agent_role || null,
+    assigned_node_id: r.assigned_node_id || null,
+    parent_card_id: r.parent_card_id || null,
+    git_branch: r.git_branch || null,
+    deploy_command: r.deploy_command || null,
+    deploy_targets: (() => { try { return r.deploy_targets ? JSON.parse(r.deploy_targets) : null; } catch { return null; } })(),
+    clarify_state: r.clarify_state || 'none',
+    clarify_questions: (() => { try { return r.clarify_questions ? JSON.parse(r.clarify_questions) : null; } catch { return null; } })(),
     archived_at: r.archived_at || null,
     deleted_at: r.deleted_at || null,
   }));
@@ -1503,11 +1727,20 @@ export function updateCard(id: string, patch: {
   agent_run_id?: string | null; agent_status?: string; agent_summary?: string | null;
   source?: string; external_ref?: string | null; external_url?: string | null; acceptance?: string[] | null; acceptance_results?: Array<{ criterion: string; passed: boolean; reason?: string }> | null; verify_command?: string | null;
   due_date?: string | null;
+  agent_role?: string | null; assigned_node_id?: string | null;
+  parent_card_id?: string | null; git_branch?: string | null; deploy_command?: string | null;
+  deploy_targets?: Array<{ node_id: string; working_dir?: string | null; command?: string | null }> | null;
+  clarify_state?: 'none' | 'waiting' | null;
+  clarify_questions?: string[] | null;
 }): void {
   const localDb = initDb();
   const fields: string[] = [];
   const values: any[] = [];
-  const simpleString = ['title', 'description', 'status', 'agent_status', 'agent_summary', 'sprint_id', 'agent_run_id', 'source', 'external_ref', 'external_url', 'due_date'];
+  const simpleString = [
+    'title', 'description', 'status', 'agent_status', 'agent_summary', 'sprint_id',
+    'agent_run_id', 'source', 'external_ref', 'external_url', 'due_date',
+    'agent_role', 'assigned_node_id', 'parent_card_id', 'git_branch', 'deploy_command'
+  ];
   const simpleNumber = ['priority', 'grid_x', 'grid_y', 'grid_w', 'grid_h'];
   for (const k of simpleString) {
     if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }
@@ -1534,6 +1767,20 @@ export function updateCard(id: string, patch: {
     const deps = (patch as any).depends_on;
     fields.push('depends_on = ?');
     values.push(Array.isArray(deps) ? JSON.stringify(deps) : (deps || '[]'));
+  }
+  if ((patch as any).deploy_targets !== undefined) {
+    const dt = (patch as any).deploy_targets;
+    fields.push('deploy_targets = ?');
+    values.push(Array.isArray(dt) && dt.length ? JSON.stringify(dt) : null);
+  }
+  if ((patch as any).clarify_state !== undefined) {
+    fields.push('clarify_state = ?');
+    values.push((patch as any).clarify_state || 'none');
+  }
+  if ((patch as any).clarify_questions !== undefined) {
+    const cq = (patch as any).clarify_questions;
+    fields.push('clarify_questions = ?');
+    values.push(Array.isArray(cq) && cq.length ? JSON.stringify(cq) : null);
   }
   if (fields.length === 0) return;
   fields.push('updated_at = ?');
@@ -2237,5 +2484,204 @@ export function listAcceptanceHistory(cardId: string): AcceptanceHistoryRecord[]
     results: (() => { try { return JSON.parse(r.results); } catch { return []; } })(),
     created_at: r.created_at,
   }));
+}
+
+// ─── Distributed Agent Fleet Nodes (Super-Agent Registry) ──────────────────
+
+function parseAgentNodeRow(r: any): AgentNode {
+  let roles: AgentRole[] = [];
+  try {
+    const parsed = JSON.parse(r.roles || '[]');
+    if (Array.isArray(parsed)) roles = parsed;
+  } catch { /* ignore */ }
+  return {
+    id: r.id,
+    name: r.name,
+    transport: (r.transport === 'ssh' ? 'ssh' : 'local') as AgentNodeTransport,
+    host: r.host || null,
+    ssh_port: Number(r.ssh_port) || 22,
+    ssh_options: r.ssh_options || null,
+    remote_working_dir: r.remote_working_dir || null,
+    executor: r.executor || 'claude',
+    command_override: r.command_override || null,
+    roles,
+    capabilities_desc: r.capabilities_desc || null,
+    max_concurrency: Math.max(1, Number(r.max_concurrency) || 1),
+    daily_max_runs: Math.max(0, Number(r.daily_max_runs) || 0),
+    daily_max_tokens: Math.max(0, Number(r.daily_max_tokens) || 0),
+    daily_max_cost_usd: Math.max(0, Number(r.daily_max_cost_usd) || 0),
+    used_runs_today: Math.max(0, Number(r.used_runs_today) || 0),
+    used_tokens_today: Math.max(0, Number(r.used_tokens_today) || 0),
+    used_cost_usd_today: Math.max(0, Number(r.used_cost_usd_today) || 0),
+    quota_reset_date: r.quota_reset_date || null,
+    status: (r.status || 'online') as AgentNodeStatus,
+    last_heartbeat_at: r.last_heartbeat_at || null,
+    last_error: r.last_error || null,
+    total_completed: Math.max(0, Number(r.total_completed) || 0),
+    total_failed: Math.max(0, Number(r.total_failed) || 0),
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+/** Auto-reset daily counters when calendar date has rolled over */
+export function ensureAgentNodesDailyReset(): void {
+  const localDb = initDb();
+  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date().toISOString();
+  localDb.prepare(`
+    UPDATE agent_nodes
+    SET used_runs_today = 0,
+        used_tokens_today = 0,
+        used_cost_usd_today = 0,
+        quota_reset_date = ?,
+        status = CASE WHEN status = 'quota_exhausted' THEN 'online' ELSE status END,
+        updated_at = ?
+    WHERE quota_reset_date IS NULL OR quota_reset_date != ?
+  `).run(today, now, today);
+}
+
+export function listAgentNodes(): AgentNode[] {
+  ensureAgentNodesDailyReset();
+  const localDb = initDb();
+  const rows = localDb.prepare('SELECT * FROM agent_nodes ORDER BY created_at ASC').all() as any[];
+  return rows.map(parseAgentNodeRow);
+}
+
+export function getAgentNode(id: string): AgentNode | undefined {
+  if (!id) return undefined;
+  ensureAgentNodesDailyReset();
+  const localDb = initDb();
+  const r = localDb.prepare('SELECT * FROM agent_nodes WHERE id = ?').get(id) as any;
+  return r ? parseAgentNodeRow(r) : undefined;
+}
+
+export function createAgentNode(input: Partial<AgentNode> & { name: string }): AgentNode {
+  const localDb = initDb();
+  const id = (input.id && /^[a-z0-9][a-z0-9_-]{0,48}$/i.test(input.id.trim()))
+    ? input.id.trim().toLowerCase()
+    : makeId('node');
+  const now = new Date().toISOString();
+  const today = now.slice(0, 10);
+  localDb.prepare(`
+    INSERT INTO agent_nodes (
+      id, name, transport, host, ssh_port, ssh_options, remote_working_dir,
+      executor, command_override, roles, capabilities_desc, max_concurrency,
+      daily_max_runs, daily_max_tokens, daily_max_cost_usd,
+      used_runs_today, used_tokens_today, used_cost_usd_today, quota_reset_date,
+      status, last_heartbeat_at, last_error, total_completed, total_failed,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, 0, ?, ?)
+  `).run(
+    id,
+    input.name.trim(),
+    input.transport === 'ssh' ? 'ssh' : 'local',
+    input.host?.trim() || null,
+    Number(input.ssh_port) || 22,
+    input.ssh_options?.trim() || null,
+    input.remote_working_dir?.trim() || null,
+    input.executor?.trim() || 'claude',
+    input.command_override?.trim() || null,
+    JSON.stringify(Array.isArray(input.roles) ? input.roles : ['general']),
+    input.capabilities_desc?.trim() || null,
+    Math.max(1, Number(input.max_concurrency) || 1),
+    Math.max(0, Number(input.daily_max_runs) || 0),
+    Math.max(0, Number(input.daily_max_tokens) || 0),
+    Math.max(0, Number(input.daily_max_cost_usd) || 0),
+    today,
+    input.status || 'online',
+    input.last_heartbeat_at || null,
+    input.last_error || null,
+    now,
+    now
+  );
+  return getAgentNode(id)!;
+}
+
+export function updateAgentNode(id: string, patch: Partial<AgentNode>): AgentNode | undefined {
+  const localDb = initDb();
+  const fields: string[] = [];
+  const values: any[] = [];
+  const stringKeys = [
+    'name', 'transport', 'host', 'ssh_options', 'remote_working_dir',
+    'executor', 'command_override', 'capabilities_desc', 'quota_reset_date',
+    'status', 'last_heartbeat_at', 'last_error'
+  ];
+  const numberKeys = [
+    'ssh_port', 'max_concurrency', 'daily_max_runs', 'daily_max_tokens',
+    'daily_max_cost_usd', 'used_runs_today', 'used_tokens_today', 'used_cost_usd_today',
+    'total_completed', 'total_failed'
+  ];
+  for (const k of stringKeys) {
+    if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }
+  }
+  for (const k of numberKeys) {
+    if ((patch as any)[k] !== undefined) { fields.push(`${k} = ?`); values.push((patch as any)[k]); }
+  }
+  if (patch.roles !== undefined) {
+    fields.push('roles = ?');
+    values.push(JSON.stringify(Array.isArray(patch.roles) ? patch.roles : []));
+  }
+  if (fields.length === 0) return getAgentNode(id);
+  fields.push('updated_at = ?');
+  values.push(new Date().toISOString());
+  values.push(id);
+  localDb.prepare(`UPDATE agent_nodes SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+  return getAgentNode(id);
+}
+
+export function deleteAgentNode(id: string): void {
+  const localDb = initDb();
+  localDb.prepare('DELETE FROM agent_nodes WHERE id = ?').run(id);
+}
+
+export function resetAgentNodeDailyQuota(id: string): AgentNode | undefined {
+  const localDb = initDb();
+  const now = new Date().toISOString();
+  const today = now.slice(0, 10);
+  localDb.prepare(`
+    UPDATE agent_nodes
+    SET used_runs_today = 0,
+        used_tokens_today = 0,
+        used_cost_usd_today = 0,
+        quota_reset_date = ?,
+        status = CASE WHEN status = 'quota_exhausted' THEN 'online' ELSE status END,
+        updated_at = ?
+    WHERE id = ?
+  `).run(today, now, id);
+  return getAgentNode(id);
+}
+
+export function recordAgentNodeUsage(id: string, delta: {
+  runs?: number;
+  tokens?: number;
+  costUsd?: number;
+  success?: boolean;
+}): AgentNode | undefined {
+  const node = getAgentNode(id);
+  if (!node) return undefined;
+  const newRuns = node.used_runs_today + (delta.runs ?? 0);
+  const newTokens = node.used_tokens_today + (delta.tokens ?? 0);
+  const newCost = Number((node.used_cost_usd_today + (delta.costUsd ?? 0)).toFixed(4));
+  const totalCompleted = node.total_completed + (delta.success === true ? 1 : 0);
+  const totalFailed = node.total_failed + (delta.success === false ? 1 : 0);
+
+  const runExceeded = node.daily_max_runs > 0 && newRuns >= node.daily_max_runs;
+  const tokenExceeded = node.daily_max_tokens > 0 && newTokens >= node.daily_max_tokens;
+  const costExceeded = node.daily_max_cost_usd > 0 && newCost >= node.daily_max_cost_usd;
+
+  const nextStatus: AgentNodeStatus = (runExceeded || tokenExceeded || costExceeded)
+    ? 'quota_exhausted'
+    : (node.status === 'quota_exhausted' ? 'online' : node.status);
+
+  return updateAgentNode(id, {
+    used_runs_today: newRuns,
+    used_tokens_today: newTokens,
+    used_cost_usd_today: newCost,
+    total_completed: totalCompleted,
+    total_failed: totalFailed,
+    status: nextStatus,
+    last_heartbeat_at: new Date().toISOString(),
+  });
 }
 

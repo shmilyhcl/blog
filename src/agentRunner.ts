@@ -2986,7 +2986,12 @@ function runClaudeOneRound(
   if (claudeConnectionPool.has(poolKey)) {
     _destroyConnection(poolKey);
   }
-  return _spawnOneShotRound(run, promptText, allowedTools, disallowedTools, resumeSessionId, poolKey);
+  // M-C4 (Manus recite): continuation rounds re-open with a one-line goal
+  // restatement to counter lost-in-the-middle drift across long sessions.
+  const finalPrompt = resumeSessionId && !promptText.includes('[目标重述]')
+    ? `[目标重述] 任务目标：${run.targetGoal.split('\n')[0].slice(0, 160)}\n请先对照该目标确认本轮行动方向，再继续执行。\n\n${promptText}`
+    : promptText;
+  return _spawnOneShotRound(run, finalPrompt, allowedTools, disallowedTools, resumeSessionId, poolKey);
 }
 
 /**

@@ -33,7 +33,9 @@ import {
   addSubTask,
   updateSubTask,
   deleteSubTasksForRun,
-  getSubTaskProgress
+  getSubTaskProgress,
+  getAgentNode,
+  recordAgentNodeUsage,
 } from './src/db/sqlite';
 
 import { isRegisteredExecutor } from './src/integrations/agentExecutors';
@@ -331,7 +333,7 @@ app.get('/api/agent/runs/:id/logs', (req, res) => {
 });
 
 app.post('/api/agent/runs', (req, res) => {
-  const { agentType, targetGoal, maxTime, maxTokens, maxChats, workingDir, agentMode, resumeFromSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, executor } = req.body;
+  const { agentType, targetGoal, maxTime, maxTokens, maxChats, workingDir, agentMode, resumeFromSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, executor, nodeId, gitBranch, deployCommand } = req.body;
 
   if (!targetGoal) {
     return res.status(400).json({ error: 'targetGoal parameter is required' });
@@ -349,12 +351,15 @@ app.post('/api/agent/runs', (req, res) => {
     ? (workingDir.startsWith('/') ? workingDir : path.resolve(DEFAULT_ASSETS_DIR, workingDir))
     : undefined;
 
+  const targetNode = typeof nodeId === 'string' && nodeId ? getAgentNode(nodeId) : undefined;
+
   // Executor: which local agent CLI runs this task. 'claude' (default) uses
   // the deep supervised pipeline; codex/pi (and custom executors registered
   // via the `custom_agent_executors` setting) go through the generic adapter.
-  const resolvedExecutor = isRegisteredExecutor(String(executor || '')) ? executor : 'claude';
+  const effectiveExecutorInput = targetNode?.executor || executor || 'claude';
+  const resolvedExecutor = isRegisteredExecutor(String(effectiveExecutorInput)) ? effectiveExecutorInput : 'claude';
 
-  const newRun: AgentRun = {
+  const newRun: AgentRun & { node_id?: string | null } = {
     id: Math.random().toString(36).substring(2, 9),
     agentType: agentType || 'claude-developer',
     targetGoal,
@@ -373,7 +378,8 @@ app.post('/api/agent/runs', (req, res) => {
       : null,
     maxBudgetUsd: typeof maxBudgetUsd === 'number' && maxBudgetUsd > 0 ? maxBudgetUsd : 5,
     planDoc: planDoc || undefined,
-    techTemplate: techTemplate || undefined
+    techTemplate: techTemplate || undefined,
+    node_id: targetNode ? targetNode.id : null,
   };
   newRun.executor = resolvedExecutor;
 
@@ -389,7 +395,7 @@ app.post('/api/agent/runs', (req, res) => {
     id: Math.random().toString(36).substring(2, 9),
     runId: newRun.id,
     sender: 'system',
-    message: `🤖 Agent lifecycle initialized. Mode: ${resolvedMode === 'claude-real' ? '真接入 Claude Code' : '仿真'}\nTarget Goal: "${targetGoal}"\nLimits: Max Time ${newRun.maxTime}s | Max Chats ${newRun.maxChats} | Max Tokens ${newRun.maxTokens}\nWorking Dir: ${newRun.workingDir || '(server cwd)'}`,
+    message: `🤖 Agent lifecycle initialized. Mode: ${resolvedMode === 'claude-real' ? '真接入 Claude Code' : '仿真'}${targetNode ? ` | 节点: ${targetNode.name} (${targetNode.transport.toUpperCase()})` : ''}\nTarget Goal: "${targetGoal}"\nLimits: Max Time ${newRun.maxTime}s | Max Chats ${newRun.maxChats} | Max Tokens ${newRun.maxTokens}\nWorking Dir: ${newRun.workingDir || '(server cwd)'}`,
     isSafe: true,
     requiresApproval: false,
     isApproved: true,
@@ -397,22 +403,34 @@ app.post('/api/agent/runs', (req, res) => {
   });
 
   // Asynchronously trigger execution in non-blocking fashion.
-  // Generic executors (codex/pi) get the simple spawn adapter; claude keeps
-  // the deep supervised pipeline. task-automation runs its own loop.
-  if (newRun.agentType === 'claude-developer') {
-    if (resolvedExecutor !== 'claude') {
-      import('./src/integrations/agentExecutors').then(({ runGenericAgentStep }) => {
-        setTimeout(() => runGenericAgentStep(newRun.id), 500);
-      }).catch(() => {
-        updateRun({ id: newRun.id, status: 'failed' });
-      });
-    } else if (resolvedMode === 'claude-real') {
-      setTimeout(() => runClaudeRealAgentStep(newRun.id), 500);
-    } else {
-      setTimeout(() => runDeveloperAgentStep(newRun.id), 500);
-    }
+  // If a remote SSH node or custom-command local node was selected, execute via agentFleetService;
+  // otherwise use standard local pipelines and record quota usage on the node.
+  if (targetNode && (targetNode.transport === 'ssh' || targetNode.command_override)) {
+    import('./src/services/agentFleetService').then(({ runAgentNodeStep }) => {
+      setTimeout(() => runAgentNodeStep(newRun.id, targetNode.id, { gitBranch, deployCommand }), 300);
+    }).catch(() => {
+      updateRun({ id: newRun.id, status: 'failed' });
+    });
   } else {
-    setTimeout(() => runTaskAgentStep(newRun.id), 500);
+    if (targetNode) {
+      // Count the run toward the local node's daily quota
+      try { recordAgentNodeUsage(targetNode.id, { runs: 1, success: true }); } catch {}
+    }
+    if (newRun.agentType === 'claude-developer') {
+      if (resolvedExecutor !== 'claude') {
+        import('./src/integrations/agentExecutors').then(({ runGenericAgentStep }) => {
+          setTimeout(() => runGenericAgentStep(newRun.id), 500);
+        }).catch(() => {
+          updateRun({ id: newRun.id, status: 'failed' });
+        });
+      } else if (resolvedMode === 'claude-real') {
+        setTimeout(() => runClaudeRealAgentStep(newRun.id), 500);
+      } else {
+        setTimeout(() => runDeveloperAgentStep(newRun.id), 500);
+      }
+    } else {
+      setTimeout(() => runTaskAgentStep(newRun.id), 500);
+    }
   }
 
   res.status(201).json(newRun);

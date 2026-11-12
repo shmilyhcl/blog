@@ -1,6 +1,39 @@
 import { describe, it, expect } from 'vitest';
 import { buildTargetGoal, extractSummary, extractErrorMessage } from './boardDispatch';
 
+describe('buildTargetGoal memory & budget (M-C2/M-C3)', () => {
+  it('injects the memory block as stable prefix (before variable description) and task context', () => {
+    const goal = buildTargetGoal({
+      title: '实现登录',
+      description: '登录页',
+      agent_role: 'backend',
+      memory_block: '【全局记忆 · 用户铁律与偏好】\n不做平台化\n【踩坑账本 · 最近（不要重犯）】\n- WAL 教训',
+      task_context: '## 关键决定\n用微信支付',
+      git_branch: 'feat/login',
+    });
+    expect(goal).toContain('【全局记忆 · 用户铁律与偏好】');
+    expect(goal).toContain('【任务记忆 · 分支 task-context.md 摘要（前情，勿重复已完成项）】');
+    expect(goal).toContain('task-context.md');
+    // stable prefix ordering: memory block before the variable description
+    expect(goal.indexOf('【全局记忆')).toBeLessThan(goal.indexOf('登录页'));
+  });
+
+  it('spills over-budget segments to the caller instead of losing them', () => {
+    const spills: Array<{ label: string; content: string }> = [];
+    const longDescription = Array.from({ length: 900 }, (_, i) => `line-${i}`).join('\n');
+    const goal = buildTargetGoal({
+      title: '大需求',
+      description: longDescription,
+    }, (label, content) => spills.push({ label, content }));
+    expect(goal).toContain('超出预算已截断');
+    expect(goal.length).toBeLessThan(longDescription.length);
+    expect(spills).toHaveLength(1);
+    expect(spills[0].label).toBe('需求描述');
+    expect(spills[0].content).toContain('line-899'); // nothing silently lost
+  });
+});
+
+
 describe('buildTargetGoal', () => {
   it('joins title and description', () => {
     expect(buildTargetGoal({ title: 'Fix bug', description: 'Details here' }))

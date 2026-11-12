@@ -286,6 +286,15 @@ export async function syncTaskSource(sourceId: string): Promise<SyncResult> {
     }
     markTaskSourceSynced(sourceId, `ok：导入 ${imported}，更新 ${updated}，跳过 ${skipped}`);
     failureCounts.delete(sourceId);
+    // Feishu comment backflow (readiness-gate context channel): pull task
+    // discussion comments onto card feeds. Fire-and-forget, best-effort,
+    // no-op without a token — never blocks or fails the sync itself.
+    void (async () => {
+      try {
+        const { syncFeishuCommentsForBoard } = await import('../services/feishuCommentFlow');
+        await syncFeishuCommentsForBoard(source.board_id);
+      } catch { /* best effort */ }
+    })();
     return { imported, updated, skipped };
   } catch (e: any) {
     const msg = String(e?.message || e);

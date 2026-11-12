@@ -127,6 +127,7 @@ function detectBinary(binary: string): boolean {
     return false;
   }
 }
+export { detectBinary };
 
 /** Scan PATH for known agent CLIs (cached 30s). */
 export function listAgentExecutors(force = false): AgentExecutorInfo[] {
@@ -148,6 +149,66 @@ export function listAgentExecutors(force = false): AgentExecutorInfo[] {
   });
   scanCache = { at: Date.now(), result };
   return result;
+}
+
+// ─── Discovery catalog (fleet center: unified agent discovery) ────────────
+
+/**
+ * Candidate agent CLIs the global AgentFleetPanel can auto-discover on this
+ * machine or on a remote SSH host. Superset of the executable specs above:
+ * some entries (e.g. hermes) have no one-shot headless mode yet and are
+ * discovery-only until their ACP story lands. `headlessArgs` is the default
+ * one-shot invocation (prompt arrives via stdin) — `command_override` on an
+ * AgentNode always wins over these defaults.
+ */
+export interface AgentInstallInfo {
+  command: string;
+  docsUrl?: string;
+  note?: string;
+}
+
+export interface AgentDiscoveryCandidate {
+  id: string;
+  name: string;
+  binary: string;
+  /** Alternative binary names shipped by the same product (e.g. workbuddy↔codebuddy). */
+  aliases?: string[];
+  /** Local config dirs (relative to $HOME) hinting an installed/logged-in CLI. */
+  configDirs: string[];
+  headlessArgs: string;
+  note: string;
+  /** Verified install command (official package) for the install-assist flow. */
+  install?: AgentInstallInfo;
+}
+
+export const DISCOVERY_CANDIDATES: AgentDiscoveryCandidate[] = [
+  { id: 'claude', name: 'Claude Code', binary: 'claude', configDirs: ['.claude'], headlessArgs: '--print', note: '本工作台一等公民：深度监督流水线', install: { command: 'npm install -g @anthropic-ai/claude-code' } },
+  { id: 'codex', name: 'OpenAI Codex CLI', binary: 'codex', configDirs: ['.codex'], headlessArgs: 'exec -', note: 'stdin 提示词，stdout 结果', install: { command: 'npm install -g @openai/codex' } },
+  { id: 'gemini', name: 'Gemini CLI', binary: 'gemini', configDirs: ['.gemini'], headlessArgs: '-p', note: 'Google 账号免费档', install: { command: 'npm install -g @google/gemini-cli' } },
+  { id: 'qwen', name: 'Qwen Code', binary: 'qwen', configDirs: ['.qwen'], headlessArgs: '-p', note: '阿里 Qwen OAuth 免费额度', install: { command: 'npm install -g @qwen-code/qwen-code' } },
+  { id: 'antigravity', name: 'Antigravity CLI', binary: 'agy', aliases: ['antigravity'], configDirs: ['.antigravity'], headlessArgs: '-p', note: 'Google 官方终端 Agent（agy -p 无头模式，本机已装 v1.1.25）', install: { command: 'npm install -g @google/antigravity-cli', docsUrl: 'https://antigravity.google/docs/install' } },
+  { id: 'dsh', name: 'DeepSeek Harness', binary: 'dsh', configDirs: ['.dsh'], headlessArgs: '--profile headless', note: '一次性任务；stdout 静默，日志在 ~/.dsh/sessions', install: { command: 'npm install -g @deepseek-ai/dsh', docsUrl: 'https://github.com/deepseek-ai/deepseek-harness' } },
+  { id: 'codebuddy', name: 'CodeBuddy (Work Buddy)', binary: 'codebuddy', aliases: ['workbuddy'], configDirs: ['.codebuddy'], headlessArgs: '-p -y', note: '腾讯 WorkBuddy 生态 CLI', install: { command: 'npm install -g @tencent-ai/codebuddy-code', docsUrl: 'https://www.npmjs.com/package/@tencent-ai/codebuddy-code' } },
+  { id: 'zcode', name: 'ZCode', binary: 'zcode', configDirs: ['.zcode'], headlessArgs: '-p', note: 'claude 系范式，以实测为准' },
+  { id: 'trae', name: 'Trae CLI', binary: 'trae', configDirs: ['.trae'], headlessArgs: '', note: '无头参数待实测，可用自定义命令兜底' },
+  { id: 'hermes', name: 'Hermes Agent', binary: 'hermes', configDirs: ['.hermes'], headlessArgs: '', note: '暂无 -p 无头模式（ACP #569）——仅发现展示，暂不建议派发', install: { command: 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash', docsUrl: 'https://hermes-agent.nousresearch.com/docs/zh-Hans/getting-started/installation', note: '官方安装脚本；装完仍无 -p 模式' } },
+  { id: 'pi', name: 'PI Agent', binary: 'pi', configDirs: ['.pi'], headlessArgs: '', note: 'stdin 提示词，stdout 结果' },
+  { id: 'kimi', name: 'Kimi CLI', binary: 'kimi', configDirs: ['.kimi'], headlessArgs: '', note: '无头参数待实测' },
+];
+
+/**
+ * Default one-shot CLI flags for an executor id: per-executor setting
+ * override → built-in/custom spec → discovery catalog. Single source used by
+ * both the local generic adapter and the fleet SSH runner.
+ */
+export function getExecutorDefaultArgs(executorId: string): string {
+  try {
+    const override = getSetting(`agentExecArgs_${executorId}`, '').trim();
+    if (override) return override;
+  } catch { /* db unavailable — fall through */ }
+  const spec = listExecutorSpecs().find(s => s.id === executorId);
+  if (spec) return spec.defaultArgs;
+  return DISCOVERY_CANDIDATES.find(c => c.id === executorId)?.headlessArgs ?? '';
 }
 
 // ─── Optional Docker isolation for generic dispatch ───────────────────────
