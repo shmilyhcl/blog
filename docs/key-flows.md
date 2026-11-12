@@ -113,3 +113,26 @@ runNovelExport（异步）：
   → status 终态（done/closed/…）→ 本地卡自动归档；重开 → 恢复
 卡片结算后 → updateCommandTemplate({ref,status,summary,report}) 回写外部
 ```
+
+## 9. 多机舰队：跨机接力 → 联调编排 → 部署矩阵（2026-11-10）
+
+**跨机接力（分支即上下文，agentFleetService.ts / pipeline.ts）**
+```
+节点开跑（SSH）→ git fetch → checkout -B <分支> origin/<分支>（拿远端最新，分支不存在才新建）
+Agent 结束 → 按硬性协议 add/commit/push → 若漏做：结算前 ensureCleanWorktreeCommitted 自动补
+→ 验收读到的、下一台机器拉到的都是分支最新提交（额度耗尽 failover 换机不丢代码）
+```
+
+**联调编排器（integrationOrchestrator.ts，挂 executeCardDispatch 唯一漏斗）**
+```
+qa/deploy 卡 + 有上游分支 → fetch → 检出 int/* 分支（远端 tip 优先）
+→ 逐个 merge --no-ff 上游分支 → 冲突: merge --abort + 卡片置 review + 飞书通知 + 拦截派发
+→ 成功: push + 合并摘要注入 targetGoal【联调合并状态】（模型被明确告知勿重复合并）
+```
+
+**部署矩阵（deployMatrixService.ts）**
+```
+cards.deploy_targets = [{node_id, working_dir, command}]（UI: 卡片详情）
+手动: POST /api/boards/:b/cards/:id/deploy ｜ 自动: 验收通过且 deploy_requires_approval=0
+→ 逐台执行（SSH: cd <目录>; (<命令>)；本机: sh -c）→ 结果写卡片评论 + 飞书汇总
+```

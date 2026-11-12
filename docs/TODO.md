@@ -12,6 +12,23 @@
 - [ ] 派发 Docker 隔离真实容器跑通（可选，配 `dispatch_docker_image` 后用一个自定义执行器试）
 - [x] 晨报手动触发（2026-10-28 实测：9 平台 → 去重 24 条 → 飞书推送成功）
 
+## 多机舰队专项（2026-11-10 立项）
+
+- [ ] **多机 Agent 舰队编排**：完整计划见 [fleet-orchestration-plan.md](fleet-orchestration-plan.md)
+  - [x] M1 跨机分支交接修复（checkout -B origin/<branch> + 硬性 commit/push 协议 + 结算前自动补提交）（2026-11-10）
+  - [x] M2 发现/注册 vs 使用分层（executor 统一注册表 + 本机/SSH 扫描发现端点 + 发行中心候选区 + 删除项目内死组件 AgentFleetModal）（2026-11-10）
+  - [x] M3 联调编排器（integrationOrchestrator：派发前确定性 merge 上游分支，冲突拦截+飞书）（2026-11-10）
+  - [x] M4 部署矩阵（deploy_targets 字段 + deployMatrixService 逐机执行 + deploy_requires_approval 审批门 + 卡片详情 UI）（2026-11-10）
+  - [ ] M5 心跳/真实额度回流（ccusage）/ 分角色画像 node_role_stats / Watchdog 巡检
+  - [ ] M6 可选：进行中卡片追加消息下轮注入；内网机器轮询接单脚本
+  - [x] K0 项目启动流水成链（2026-11-11）：拉飞书待办 → 就绪门 → 拆分（Sprint 归置）→ 派发 → 自动监督 → Sprint 自动完结 → 回写飞书；`projectKickoffService`+`sprintService`+活动栏按钮，护栏=串行拆分+每轮上限
+  - [x] 就绪门「主动但不盲目」（2026-11-11）：批量评估上下文→不清晰置 waiting+问题写评论+飞书、绝不派发；评论渐进积累、下轮自动复核 ready 自动继续；卡片详情「重新评估上下文」；fail-open；`readinessGate` 测试 +6 例
+  - [x] 飞书评论自动回流（2026-11-11）：同步后拉取 task-v2 评论 + `POST /api/feishu/comments` 接收端点，author+content 去重，waiting 卡收补充只提示不烧 LLM；`feishuCommentFlow` 测试 +6 例（全量 465/465）
+  - [x] 上下文/记忆体系设计成文（docs/context-memory-design.md）：调研 DSH/Manus/Hermes/Letta → 三层记忆（L1 任务记忆放卡分支 / L2 决策+踩坑账本 / L3 USER.md）+ 预算 Spill + 结算提炼；分期 M-C1~C5 待实施
+  - [x] M-C1~C5 全量实施（2026-11-11）：task-context.md 上分支+读回注入；DECISIONS/LESSONS 账本+同调用提炼+RAG 入库；memory_user_md 全局记忆；分段预算+onSpill 评论外置；agentRunner 重述目标；SOP 经验习得；测试 +7 例（全量 472/472）
+  - [x] 角色分工·生命周期·异常处置矩阵成文（docs/agent-lifecycle-roles.md）：三主体（开发助手/Worker/代码编排层）× 十阶段 × 23 类异常（17 类已实现，E6/E8 等 M5 项待建）；E11 补齐 push 失败飞书提醒（2026-11-11）
+  - 调研表（claude/codex/gemini/qwen/dsh/codebuddy/hermes/trae 无头调用与额度读取）见计划文档 §0
+
 ## P1 体验增强（低成本、日常感知强）
 
 - [ ] **review 场景主动节流**：免费档 ~1 RPM 下「拆解 + 验收 + 评审」连环调用仍会排队等 429 退避；给 review 类调用加每分钟 ≤N 次的主动限速（预防优于退避）

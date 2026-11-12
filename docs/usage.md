@@ -93,3 +93,33 @@
 ## 11. 快捷键（看板）
 
 `n` 新卡片 · `/` 搜索 · `s` 侧栏 · `t` 时间线 · `?` 帮助 · `Esc` 关弹窗
+
+## 12. 多机 Agent 舰队（发现 → 注册 → 项目选用 → 联调 → 部署矩阵）
+
+> 计划与调研背景见 [fleet-orchestration-plan.md](fleet-orchestration-plan.md)。分层原则：**发现/注册/画像只在全局发行中心，项目下纯使用**。
+
+**① 统一发现与注册（全局「Agent 发行中心」页）**
+- 「发现新 Agent」区自动扫描本机 PATH 与 `~/.claude`/`~/.codex`/`~/.gemini`/`~/.qwen`/`~/.dsh` 等配置目录，列出未注册候选（Claude Code / Codex / Gemini / Qwen / DeepSeek Harness / CodeBuddy(Work Buddy) / ZCode / Trae / Hermes…），一键注册为 local 节点
+- **一键安装**：候选与远程扫描缺失列表均带已核实的官方安装命令（claude/codex/gemini/qwen/dsh/codebuddy/antigravity 的 npm 包名 + hermes 官方脚本）——点「安装」在确认框展示命令后于本机或远程机器执行（白名单命令、5 分钟超时），装完自动重扫
+- 输入 SSH 主机（自动建议 `~/.ssh/config` 里的主机）→「扫描该机器」远程探测装了哪些 Agent CLI → 逐个注册为 SSH 节点
+- 手动「+ 发行」依旧可用（多账号实例用 command_override 区分）；无头参数由统一注册表解析（`agentExecArgs_<id>` 可覆盖）
+
+**远程接入排障速查**（面板内「接入新机器？三步接入 + 常见报错排查」同款内容）：
+- 三步接入：① 目标机开 SSH（Mac：系统设置→通用→共享→远程登录；Linux：`sudo systemctl enable --now sshd`）→ ② 本机免密（`ssh-keygen -t ed25519 -N ''` → `ssh-copy-id user@host`）→ ③ 扫描 → 安装缺失 → 注册
+- `Connection refused` = SSH 服务没开（不是端口错）；`Permission denied (publickey,…)` = 公钥未授权（ssh-copy-id）；`Host key verification failed` = 指纹冲突（手动 ssh 一次确认）；`timed out` = 网络/防火墙
+- 扫描为空 = 目标机真没装 CLI（在缺失区一键远程装）；安装报 `npm: command not found` = 先装 Node ≥ 20；`EACCES` = npm 全局目录权限（set prefix 或 sudo）
+- SSH 节点注册自动锚定扫描到的绝对路径（command_override），派发不受 sshd 精简 PATH 影响；全部 SSH 通道已带 `StrictHostKeyChecking=accept-new`（新指纹自动接受，变更仍拒绝）
+
+**② 项目侧只做选用**：项目弹窗（发行中心之外的唯一项目入口）= 只读节点卡 + 勾选启用节点 + 角色→节点绑定矩阵（auto=按角色专长+剩余额度智能匹配，额度耗尽自动故障转移）
+
+**③ 跨机接力协议（分支即上下文）**：SSH 节点开跑前先 `git checkout -B <分支> origin/<分支>` 拿远端最新（上一台的提交不再丢）；派发目标含硬性协议「结束前 add→commit→push」；结算时若发现脏工作区自动补 commit+push 再验收
+
+**④ 联调编排器**：qa/deploy 卡派发前，系统用纯 git 把各上游卡分支 `--no-ff` 合并进联调分支并推送（冲突→回滚、卡片置 review、飞书通知、拦截派发）——合并是代码的事，模型只负责在合并好的树上跑构建与集成验证
+
+**⑤ 部署矩阵**：卡片详情可配 `deploy_targets`（N 行：节点 + 工作目录 + 命令，命令留空回退 Deploy Command）；「执行部署矩阵」按顺序逐台 SSH/本机执行，结果写卡片评论 + 推飞书。默认验收后需手动触发（审批门）；设置 `deploy_requires_approval=0` 改为验收通过自动执行
+
+**新增设置项**：`deploy_requires_approval`（默认 `1`=验收后手动点执行；`0`=验收后自动执行部署矩阵）、`kickoff_max_decompose`（项目启动流水每轮拆分上限，默认 5）
+
+**项目启动流水（K0）**：看板左侧活动栏「🚀 项目启动流水」一键触发（或 `POST /api/boards/:id/kickoff`）——拉取飞书待办 → **就绪门**（批量评估上下文充分性，每轮 1 次调用：不清晰的卡置「等待澄清」、问题写卡片评论并飞书汇总，绝不派发）→ 拆分（前后端协同类自动走多角色 DAG，其余单卡拆解；自动归入活跃 Sprint）→ 就绪任务派发项目 Worker（仅本项目启用节点）→ 监督/验收/联调/部署全自动 → Sprint 全 done 自动完结并播报 → 飞书收到流水汇总。**不盲目原则**：上下文随卡片评论渐进积累，下轮流水自动复核等待中的卡，ready 即自动继续；也可在卡片详情点「重新评估上下文」即时复评。**飞书回流**：飞书任务讨论区的回复自动进入卡片评论——通道①任务源同步后拉取（需 `FEISHU_APP_TOKEN`/`LARK_ACCESS_TOKEN` 环境变量）；通道②`POST /api/feishu/comments` 接收端点（JSON：`{card_id|external_ref|task_guid, author, content}`，按 author+content 去重，配置了 `AUTH_TOKEN` 时需带 Bearer 头），任何飞书侧自动化均可推送。拆分串行限速防 429，每轮上限见 `kickoff_max_decompose`。
+
+**三层记忆（上下文组织）**：详见 [context-memory-design.md](context-memory-design.md)——①**L3 全局**：设置项 `memory_user_md`（用户铁律/偏好，注入所有派发与拆解 prompt 的最前缀）；②**L2 项目账本**：项目工作目录下 `memory/DECISIONS.md`（决策账本）与 `memory/LESSONS.md`（踩坑账本），结算时由验收员同调用提炼自动追加（失败轮次也提炼），同时入库 RAG 可检索；`memory/skills/` 存放结算沉淀的 SOP（经验习得，拆解时注入索引）；③**L1 任务记忆**：Worker 在卡分支维护 `task-context.md`（需求要点/关键决定/遗留问题/验证方式+轮次记忆），跨机接力 checkout 即恢复前情，派发时自动读回注入。所有 prompt 分段有预算，超限段自动外置到卡片评论（零丢失）。

@@ -5,6 +5,67 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 按日期组织（个人项目，未采用语义化版本号）。
 
+## 2026-11-12 — 发行中心提示与排障引导完善
+
+- 发行中心扫描区新增**「接入新机器？三步接入 + 常见报错排查」折叠指引**：裸机到舰队的标准路径（开 SSH → ssh-copy-id 免密 → 扫描/安装/注册）+ 8 类真实踩坑对照（Connection refused/Permission denied/Host key/timed out/扫描为空/npm not found/EACCES/404）
+- **安装端点失败返回分类建议**（`hint` 字段）：公钥未授权/EACCES npm 权限/目标机无 Node/SSH 未开/指纹冲突/镜像源缺包，UI toast 直接带「建议：…」
+- **probe 消息可行动化**：「本机未检测到可执行文件 X」→ 追加「可到发现区一键安装」；远端缺命令 → 指向扫描远程安装；SSH 连接失败按类别追加处置建议（公钥/服务未开/指纹/网络）
+- 全量 472/472，tsc 绿
+
+## 2026-11-11 — 三层记忆体系（M-C1~C5 全量落地）
+
+对标 DSH（预算+淘汰哲学/Inline&Spill）、Manus（五诫）、Hermes（有界分层记忆/经验习得）、Letta（两级记忆）的设计，见 [context-memory-design.md](docs/context-memory-design.md)：
+
+- **L1 任务记忆上分支**：Worker 硬性协议在卡分支维护 `task-context.md`（需求要点/关键决定/遗留问题/验证方式 + 结束前追加轮次记忆）；派发时 `readTaskContextFromBranch`（origin tip 优先/本地兜底，自包含 git show）自动读回注入——跨机接力恢复前情零分发
+- **L2 项目账本**：board 工作目录 `memory/DECISIONS.md`（定了的事，卡兹克模式）+ `memory/LESSONS.md`（踩坑账本，append-only 保留 wrong turns）；**judgeAcceptance 同调用提炼** memory_notes（recap 模式，失败轮次也提炼），settle 落账本 + RAG 入库（category `memory/<board>`，归档层可检索）；decompose/buildTargetGoal 双注入（预算 tail 取最近条目）
+- **L3 全局记忆**：设置项 `memory_user_md`（用户铁律/偏好），所有派发与拆解 prompt 的最前缀稳定段
+- **M-C3 预算纪律**：buildTargetGoal 分段预算（记忆 2.8k/描述 4k/清单 2k/任务记忆 2k/验收 4k），超限段经 onSpill 落卡片评论（零丢失）+ 截断标记；稳定段前/变化段后
+- **M-C4 重述目标**：agentRunner 续跑轮次开头注入一行 `[目标重述]`（防 lost-in-the-middle）
+- **M-C5 经验习得**：验收成功且流程可复用 → 自动沉淀 `memory/skills/<SOP>.md`（hermes 式，重名跳过），拆解时注入 SOP 索引
+- 测试 +7 例（账本读写/tail 预算/SOP/分支任务记忆真实 git/记忆前缀与 spill/settle 全链提炼落盘），全量 **472/472**，tsc+build 绿
+
+## 2026-11-11 — 流程审计补洞：异常推送全覆盖 + Antigravity 收编
+
+- **发行中心安装协助**（发现→安装→注册闭环）：DISCOVERY_CANDIDATES 带已核实的官方安装命令（claude/codex/gemini/qwen/dsh/codebuddy/antigravity 的 npm 包名 + hermes 官方脚本，均经检索核实）；`POST /api/agent-discovery/install` 本机/远程执行白名单安装命令（spawn 异步 5 分钟超时，绝不阻塞事件循环；远程走 SSH+PATH 增强）；远程扫描响应新增 `missing` 列表（未发现的 CLI 可直接点装）；UI 候选卡与远程缺失区均有安装按钮+确认框。冒烟实测：本机一键装上 codex 0.167.1（`added 2 packages in 18s`）
+
+- **就绪门（主动、智能、不盲目）**（`readinessGate` + K0 接入）：启动流水拆分前**一次批量 LLM 调用**评估全部候选「上下文是否足够开工」（目标/在哪做/约束/怎么验收，从严判断）——不清晰的卡置 `clarify_state='waiting'`、具体问题写卡片评论 + 飞书汇总、**绝不派发**；上下文随评论渐进积累，下轮流水自动复核 ready 即自动解除并继续；卡片详情新增「重新评估上下文」按钮（`POST .../cards/:id/clarify`）带全部评论即时复评；门禁自身失败 fail-open 不成为新单点故障。`cards.clarify_state/clarify_questions` 迁移 + PATCH 白名单；测试 +6 例（gate 解析/fail-open/复评两态/流水门禁/渐进续跑），全量 459/459
+- **飞书评论自动回流**（`feishuCommentFlow`）：飞书任务讨论区回复自动进入卡片评论（就绪门的上下文通道）——通道①任务源同步后拉取 task-v2 评论（需 `FEISHU_APP_TOKEN`/`LARK_ACCESS_TOKEN`，best-effort 无 token 静默跳过）；通道②`POST /api/feishu/comments` 接收端点（card_id/external_ref/task_guid 三种寻卡，author+content 去重）；等待中的卡收到补充只更新摘要提示（额度纪律：绝不自动烧 LLM）；测试 +6 例，全量 465/465
+- **K0 项目启动流水**（`projectKickoffService` + `sprintService`）：活动栏「🚀 项目启动流水」一键跑完 ①拉取飞书待办（syncAllBoardSources，失败不阻塞）→ ②Sprint 归置（ensureActiveSprint：活跃→激活最早 planned→新建日期 Sprint）→ ③就绪门 → ④逐卡拆分（auto 规则：跨端信号走多角色 DAG，否则单卡拆解；候选过滤保证母卡/子卡永不重复拆）→ ⑤就绪任务派发 Worker（节点池=本项目启用节点）→ ⑥监督结算全自动 → ⑦Sprint 内全部 done 自动完结+飞书播报（maybeCompleteSprint 挂结算钩）→ ⑧飞书汇总。护栏：串行拆分防 1 RPM 限流、`kickoff_max_decompose` 每轮上限（默认 5）
+- **任务管理八段流程审计**（分析/增强/拆分/负载均衡执行/轮询/异常推送/验收/成功推送）：7.5 段已有实现，异常推送存在两处静默失败——补齐：① watcher 级终局异常（run 中断/被删/6h 超时兜底）原 `finishDispatch` 只改卡片状态不通知，现失败时推飞书；② 排队卡片派发启动失败（节点全满/路由错误）原只置 review，现推飞书（`boardDispatchQueue.processNextInQueue`）
+- **Antigravity 收编进发现目录**：官方 CLI 命令名 `agy`，有正式无头模式 `agy -p`（[headless 文档](https://antigravity.google/docs/cli/headless)）；本机已装 v1.1.25（~/.local/bin/agy），`DISCOVERY_CANDIDATES` 新增 antigravity 条目（binary `agy`，headless `-p`），发行中心扫描即可发现注册
+- 全量 450/450 测试 + tsc 保持绿
+
+## 2026-11-10 — 多机舰队四连：跨机接力 / 统一发现注册 / 联调编排 / 部署矩阵
+
+对标 DeepSeek《Super-agent 设计探索》评估后的第一个实施批次（计划见 `docs/fleet-orchestration-plan.md`）：
+
+### ① M1 跨机接力「分支即上下文」（修真 bug）
+- **修复 SSH 节点跨机丢提交**：远端开跑命令原为 `git checkout -B <分支>`（只 fetch 不指定起点），上一台推到远端分支的新提交下一台拿不到——改为 `checkout -B <分支> origin/<分支>` 优先远端 tip，分支不存在才新建
+- **硬性 commit/push 协议**进派发目标提示（结束前 add→commit→push，跨机接力与下游联调依赖远端最新）
+- **结算前自动补提交**（`ensureCleanWorktreeCommitted`）：脏工作区自动 add/commit/push 后再走验收，杜绝"验收读到旧代码/下一台拉不到改动"
+
+### ② M2 发现/注册 vs 使用分层
+- **统一注册表**：`DISCOVERY_CANDIDATES`（claude/codex/gemini/qwen/dsh/codebuddy/zcode/trae/hermes/pi/kimi 的无头参数与配置目录）+ `getExecutorDefaultArgs` 单一事实源，`agentFleetService` 硬编码 flags 移除
+- **发现端点**：`GET /api/integrations/agent-discovery/local`（本机 PATH+配置目录扫描、版本、已注册排除）、`POST /agent-discovery/remote`（SSH 扫描远端装了哪些 CLI）、`GET /ssh-hosts`（~/.ssh/config 主机建议）
+- **发行中心 UI**：新增「发现新 Agent」区（本机候选一键注册 / 远程扫描逐个注册）、执行器下拉改动态目录
+- **删除死组件 AgentFleetModal.tsx（-595 行）**：共享元数据迁至 `fleetMeta.ts`；项目侧唯一入口 BoardAgentBindingModal 本就是只读选用，分层边界从此清晰
+
+### ③ M3 联调编排器（merge 是代码的事，模型只修问题）
+- 新 `src/services/integrationOrchestrator.ts`：qa/deploy 卡派发前确定性执行 fetch → 检出联调分支（远端 tip 优先）→ 逐个 `merge --no-ff` 上游卡分支 → push
+- **冲突**：`merge --abort` 回滚 + 卡片置 review + 飞书通知 + 拦截派发（模型不再即兴发挥合并策略）
+- 合并摘要注入 targetGoal【联调合并状态】，明确告知模型勿重复合并；挂载点为 `executeCardDispatch` 唯一漏斗（手动派发/自动推进/排队补发全覆盖）
+
+### ④ M4 部署矩阵
+- `cards.deploy_targets`（JSON：[{node_id, working_dir, command}]）+ 迁移 + 卡片 CRUD 透传
+- 新 `src/services/deployMatrixService.ts`：逐台执行（SSH: `cd <目录>; (<命令>)`；本机: `sh -c`），结果写卡片评论 + 飞书汇总，纯命令零 LLM
+- `POST /api/boards/:b/cards/:id/deploy` 手动触发；验收通过自动执行仅当 `deploy_requires_approval=0`（默认审批门开）
+- 卡片详情新增部署矩阵编辑器（节点/目录/命令行编辑 +「执行部署矩阵」按钮）
+
+### 测试
+- 新增 10 例：SSH checkout 远端 tip 断言、注册表参数解析（gemini→`-p`）、commit/push 协议注入、**真实 git 仓库**的联调合并/冲突回滚（工作区必须干净）、部署矩阵成功与异常路径（节点缺失降级）
+- 顺带修复晨报日期炸弹：`sendTrendingDigest` 记账改用调度 tick 时间（原用真实时钟，写测试次日必红）
+- 全量 450/450 通过，tsc 严格模式零错误
+
 ## 2026-10-28 — 个人场景三连：信息源定时晨报 / 小说连续性账本 / 验收自动 PR
 
 按个人使用优先级（信息获取 → 写作 → 开发）补齐的三组能力：
