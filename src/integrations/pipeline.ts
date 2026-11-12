@@ -17,7 +17,7 @@ import {
   getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
   createChecklistItem, replaceChecklistAndDecompose, recordAcceptanceHistory, getLogs, createLog, getRun, listProjects,
   getSetting, createCard, listCards, checkCardDependencies, listAgentNodes,
-  getBoard, addCardComment, createKnowledgeDoc,
+  getBoard, addCardComment, createKnowledgeDoc, getCardFailedRunCount, recordAgentNodeRoleStats,
 } from '../db/sqlite';
 import type { AgentRole, Card } from '../types';
 import { selectBestNodeForCard } from '../services/agentFleetService';
@@ -717,6 +717,52 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         `**状态:** ${run.status}`,
         '请在看板中查看日志并决定是否重试。',
       ], { success: false });
+
+      // E8 换机重试（断供场景，上限 1 次）：run 崩溃/超时 ≠ 代码有问题，
+      // 换一台节点再试是断供的自愈路径；危险标记拦截的 run 绝不自动重试。
+      try {
+        // isSafe is stored as SQLite INTEGER (0/1) — strict `=== false` never
+        // matches a read-back row, which would auto-retry dangerous runs.
+        const dangerInLogs = getLogs(runId).some(l => Number(l.isSafe) === 0);
+        const failedCount = getCardFailedRunCount(cardId);
+        const firstFailure = failedCount <= 1;
+        if (dangerInLogs) {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId, sender: 'system',
+            message: '⛔ 检测到危险操作拦截，不自动换机重试——等待人工复核。',
+            isSafe: true, requiresApproval: false, isApproved: true,
+            timestamp: new Date().toISOString(),
+          });
+        } else if (firstFailure) {
+          const activeMap = boardDispatchQueue.getActiveNodeCountsMap();
+          const selection = selectBestNodeForCard(
+            { ...card, title: card.title, tags: card.tags, agent_role: card.agent_role },
+            'auto',
+            activeMap,
+            { excludeNodeIds: run.node_id ? [run.node_id] : [] }
+          );
+          await boardDispatchQueue.enqueueOrDispatch({
+            boardId: card.board_id,
+            cardId,
+            executor: selection.node.executor,
+            nodeId: selection.node.id,
+          });
+          updateCardAgent(cardId, {
+            agent_summary: `🔁 自动换机重试（第 1 次）：运行失败（${run.status}），已从原节点转移至「${selection.node.name}」`,
+          });
+          void notifyFeishu(`🔁 已自动换机重试：${card.title}`, [
+            `**卡片:** ${card.title}`,
+            `**原节点:** ${run.node_id || 'auto'}`,
+            `**新节点:** ${selection.node.name}`,
+            '每张卡自动重试上限 1 次；再次失败将等待人工处理。',
+          ], { success: true });
+        }
+      } catch (e: any) {
+        try {
+          updateCardAgent(cardId, { agent_summary: `自动换机重试未成功：${String(e?.message || e).slice(0, 120)}——等待人工处理` });
+        } catch { /* ignore */ }
+      }
       return;
     }
 
@@ -743,6 +789,15 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         verdict.memoryNotes?.roundSummary || verdict.summary,
         verdict.failedCriteria.slice(0, 3)
       );
+    } catch { /* best effort */ }
+
+    // M5 分角色画像: deep-pipeline runs don't pass through runAgentNodeStep,
+    // so settlement is where their per-role stats get recorded.
+    try {
+      if (run.node_id) {
+        const seconds = Math.max(0, (Date.parse(run.updatedAt || '') - Date.parse(run.createdAt || '')) / 1000);
+        recordAgentNodeRoleStats(run.node_id, String(card.agent_role || 'general'), verdict.passed, seconds, run.currentTokens || 0);
+      }
     } catch { /* best effort */ }
 
     try {

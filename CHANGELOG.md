@@ -5,6 +5,16 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 按日期组织（个人项目，未采用语义化版本号）。
 
+## 2026-11-12 — M5 舰队批次：Watchdog/换机重试/真实额度/分角色画像/定时心跳
+
+- **Watchdog 卡死检测（E6）**：watchdogService 每 5min 扫 running runs，无日志增长超 `watchdog_stall_minutes`（默认 15）→ 卡片标「疑似停滞」+ 飞书推送；同一 run 每小时最多提醒一次（通知纪律），绝不自动终止（终止权在人）
+- **E8 断供自动换机重试（上限 1 次）**：settle 失败路径检查 runs.card_id 失败计数——首次失败且非危险拦截时，selectBestNodeForCard 新增 excludeNodeIds 排除刚失败的节点自动重派；危险标记 run 绝不重试；二次失败等待人工
+- **真实额度回流**：usageSyncService 在节点机执行 ccusage（installed 优先/npx 回退），括号配平扫描器解析 `{daily:[…],totals}` 任意包裹形状（period 字段、agent=all 聚合行、本地时区今日），真实 tokens/cost 覆盖估算（GLM 等未定价模型 cost=0 时保留估算）；节点操作栏「⟳↓ 同步真实额度」按钮 + `POST /api/agent-nodes/:id/usage-sync` + 心跳期 `usage_sync_auto=1` 自动模式
+- **分角色画像**：node_role_stats 表（node×role：成功/失败/均时/tokens）；runAgentNodeStep 终态 + settle（深度流水线路径）按 card.agent_role 累计；selectBestNodeForCard 评分改用「该角色成功率+速度」替代全局成功率（无历史回退）；GET /agent-nodes 暴露 role_stats；发行中心角色徽章显示胜率百分比（悬停看 成/败/均时）
+- **runs.card_id 迁移**：派发透传 cardId 入 runs——E8 计数与画像的数据底座
+- **定时心跳**：startFleetTimers（server 启动钩）双定时器 watchdog 300s / heartbeat 300s（SSH 节点探活刷新状态），设置项 watchdog_interval_sec / heartbeat_interval_sec
+- 测试 +7 例（停滞通知去重/新鲜 run 不误报/画像评分+E8 排除/ccusage 解析两态/E8 重试一次+危险不重试），全量 **483/483**，tsc+build 绿，live 冒烟：本机真实额度回流 2.72 亿 tokens/$0.83、fleet 定时器启动确认
+
 ## 2026-11-12 — 发行中心提示与排障引导完善
 
 - **M-C6 记忆治理**：①账本追加前 bigram-Dice 去重（阈值 0.6，同类教训不再重复膨胀）；②「整理账本」手动按钮（memoryConsolidation：LLM 合并重复/退役被推翻决策并标注取代来源，代码确定性重建格式，.bak 备份，LLM 失败 fail-closed 原样保留）；③活动栏「🧠 项目记忆」面板（L3 全局记忆编辑 + L2 双账本只读 + SOP 索引；`GET/PUT /api/boards/:id/memory*`、`POST .../memory/consolidate`）；④结算校验卡分支 task-context.md：Worker 忘写时由代码从卡片+提炼自动生成/追加并 commit（先切卡分支完成后恢复工作树），跨机接力前情不再依赖模型自觉；⑤决策注入标注「新旧冲突以最新为准」。测试 +4 例（去重/整理三态/settle 全链含分支自动补），全量 **476/476**

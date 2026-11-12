@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import {
   Server, Laptop, Plus, Trash2, RefreshCw, RotateCcw,
   AlertTriangle, Cpu, Terminal, Sparkles, Edit3, Power, FolderKanban, ArrowUpRight,
-  Radar, HelpCircle, CheckCircle2, Wrench
+  Radar, HelpCircle, CheckCircle2, Wrench, ArrowDownToLine
 } from 'lucide-react';
 import type { AgentNode, AgentRole, AgentNodeTransport, Board } from '../types';
 import { ROLE_META, type AgentNodeWithQuota } from './board/fleetMeta';
@@ -21,6 +21,24 @@ interface DiscoveryCandidate {
   matchedBinary?: string;
   headlessArgs?: string;
   install?: { command: string; docsUrl?: string; note?: string };
+}
+
+type RoleStat = { completed: number; failed: number; successRate: number; avgSeconds: number };
+
+/** Sync one node's real usage (ccusage backflow). */
+async function syncUsage(id: string, name: string, onDone: () => void) {
+  try {
+    const r = await fetch(`/api/agent-nodes/${id}/usage-sync`, { method: 'POST' });
+    const d = await r.json();
+    if (d.ok) {
+      showToast(`「${name}」真实额度已回流：${(d.tokens / 1000).toFixed(1)}k tokens / $${Number(d.costUsd).toFixed(2)}`, 'success');
+    } else {
+      showToast(`额度同步失败：${String(d.error || '').slice(0, 160)}`, 'error');
+    }
+    onDone();
+  } catch (e: any) {
+    showToast(`额度同步失败: ${e?.message || e}`, 'error');
+  }
 }
 
 const FALLBACK_EXECUTORS = [
@@ -944,6 +962,14 @@ export default function AgentFleetPanel() {
                       </button>
                       <button
                         type="button"
+                        onClick={() => void syncUsage(node.id, node.name, () => { void loadData(); })}
+                        title="在节点机器上运行 ccusage，用真实用量覆盖今日估算（used_tokens/cost）"
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 cursor-pointer"
+                      >
+                        <ArrowDownToLine className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setEditingNode(node)}
                         title="编辑发行配置与限额"
                         className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 cursor-pointer"
@@ -969,16 +995,28 @@ export default function AgentFleetPanel() {
                     </div>
                   </div>
 
-                  {/* Role Badges */}
+                  {/* Role Badges + per-role win rates (M5 分角色画像) */}
                   <div className="flex flex-wrap gap-1.5 mt-3.5">
                     {(node.roles || []).map(r => {
                       const meta = ROLE_META[r] || ROLE_META.general;
+                      const stat = (node.role_stats || {})[r];
+                      const winPct = stat && stat.completed + stat.failed > 0
+                        ? Math.round(stat.successRate * 100)
+                        : null;
                       return (
                         <span
                           key={r}
-                          className={`text-[11px] px-2 py-0.5 rounded-md border font-medium ${meta.color}`}
+                          className={`text-[11px] px-2 py-0.5 rounded-md border font-medium ${meta.color} ${winPct !== null ? 'ring-1 ring-slate-300' : ''}`}
+                          title={stat
+                            ? `${meta.label}：${stat.completed} 成 / ${stat.failed} 败，均时 ${Math.round(stat.avgSeconds / 60)} 分钟`
+                            : `${meta.label}（暂无该角色历史）`}
                         >
                           {meta.label}
+                          {winPct !== null && (
+                            <span className={`ml-1 ${winPct >= 80 ? 'text-emerald-700' : winPct >= 50 ? 'text-amber-700' : 'text-rose-600'}`}>
+                              {winPct}%
+                            </span>
+                          )}
                         </span>
                       );
                     })}

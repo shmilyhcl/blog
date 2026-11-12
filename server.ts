@@ -89,6 +89,7 @@ import('./src/rag/retriever').then(({ initFtsIndex }) => {
 
 // Recover from any stale runs left by a previous server crash
 recoverAfterRestart();
+import('./src/services/watchdogService').then(m => m.startFleetTimers()).catch(() => { /* timers optional */ });
 
 // Re-arm board card dispatch watchers for runs that were mid-flight
 import('./src/routes/board').then(({ recoverDispatchWatchers }) => {
@@ -333,7 +334,7 @@ app.get('/api/agent/runs/:id/logs', (req, res) => {
 });
 
 app.post('/api/agent/runs', (req, res) => {
-  const { agentType, targetGoal, maxTime, maxTokens, maxChats, workingDir, agentMode, resumeFromSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, executor, nodeId, gitBranch, deployCommand } = req.body;
+  const { agentType, targetGoal, maxTime, maxTokens, maxChats, workingDir, agentMode, resumeFromSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, executor, nodeId, gitBranch, deployCommand, cardId } = req.body;
 
   if (!targetGoal) {
     return res.status(400).json({ error: 'targetGoal parameter is required' });
@@ -380,6 +381,7 @@ app.post('/api/agent/runs', (req, res) => {
     planDoc: planDoc || undefined,
     techTemplate: techTemplate || undefined,
     node_id: targetNode ? targetNode.id : null,
+    card_id: typeof cardId === 'string' && cardId ? cardId : null,
   };
   newRun.executor = resolvedExecutor;
 

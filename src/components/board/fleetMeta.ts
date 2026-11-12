@@ -10,6 +10,8 @@ export interface AgentNodeWithQuota extends AgentNode {
   quota_allowed?: boolean;
   quota_reason?: string | null;
   quota_usage_ratio?: number;
+  /** M5 分角色画像: per-role win rate & avg duration. */
+  role_stats?: Record<string, { completed: number; failed: number; successRate: number; avgSeconds: number }>;
 }
 
 export const ROLE_META: Record<AgentRole, { label: string; color: string; desc: string }> = {

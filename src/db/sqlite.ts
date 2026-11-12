@@ -520,6 +520,21 @@ export function initDb() {
     db.exec('ALTER TABLE cards ADD COLUMN deploy_targets TEXT');
   } catch (error) { /* already exists */ }
   try {
+    db.exec('ALTER TABLE runs ADD COLUMN card_id TEXT');
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS node_role_stats (
+      node_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      total_seconds INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (node_id, role)
+    )`);
+  } catch (error) { /* already exists */ }
+  try {
     db.exec("ALTER TABLE cards ADD COLUMN clarify_state TEXT DEFAULT 'none'");
   } catch (error) { /* already exists */ }
   try {
@@ -691,11 +706,11 @@ export function getRun(id: string): AgentRun | undefined {
   return localDb.prepare('SELECT * FROM runs WHERE id = ?').get(id) as AgentRun | undefined;
 }
 
-export function createRun(run: AgentRun & { executor?: string | null; node_id?: string | null }) {
+export function createRun(run: AgentRun & { executor?: string | null; node_id?: string | null; card_id?: string | null }) {
   const localDb = initDb();
   const stmt = localDb.prepare(`
-    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, allowedTools, disallowedTools, executor, node_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO runs (id, agentType, targetGoal, status, maxTime, maxTokens, maxChats, currentTokens, currentChats, createdAt, updatedAt, workingDir, agentMode, claudeSessionId, maxBudgetUsd, planDoc, techTemplate, existingProject, allowedTools, disallowedTools, executor, node_id, card_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     run.id,
@@ -719,8 +734,51 @@ export function createRun(run: AgentRun & { executor?: string | null; node_id?: 
     run.allowedTools ?? null,
     run.disallowedTools ?? null,
     (run as any).executor ?? null,
-    (run as any).node_id ?? null
+    (run as any).node_id ?? null,
+    (run as any).card_id ?? null
   );
+}
+
+/** M5: per-role capability stats — the data behind "哪个 Agent 适合做哪些". */
+export function recordAgentNodeRoleStats(nodeId: string, role: string, success: boolean, seconds: number, tokens: number): void {
+  const localDb = initDb();
+  const safeRole = String(role || 'general').slice(0, 24);
+  const existing = localDb.prepare('SELECT completed, failed, total_seconds, total_tokens FROM node_role_stats WHERE node_id = ? AND role = ?').get(nodeId, safeRole) as any;
+  if (!existing) {
+    localDb.prepare(`
+      INSERT INTO node_role_stats (node_id, role, completed, failed, total_seconds, total_tokens, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(nodeId, safeRole, success ? 1 : 0, success ? 0 : 1, Math.max(0, Math.round(seconds)), Math.max(0, Math.round(tokens)), new Date().toISOString());
+    return;
+  }
+  localDb.prepare(`
+    UPDATE node_role_stats
+    SET completed = completed + ?, failed = failed + ?, total_seconds = total_seconds + ?, total_tokens = total_tokens + ?, updated_at = ?
+    WHERE node_id = ? AND role = ?
+  `).run(success ? 1 : 0, success ? 0 : 1, Math.max(0, Math.round(seconds)), Math.max(0, Math.round(tokens)), new Date().toISOString(), nodeId, safeRole);
+}
+
+export function getNodeRoleStats(nodeId: string): Record<string, { completed: number; failed: number; successRate: number; avgSeconds: number }> {
+  const localDb = initDb();
+  const rows = localDb.prepare('SELECT role, completed, failed, total_seconds, total_tokens FROM node_role_stats WHERE node_id = ?').all(nodeId) as any[];
+  const out: Record<string, { completed: number; failed: number; successRate: number; avgSeconds: number }> = {};
+  for (const r of rows) {
+    const total = (r.completed || 0) + (r.failed || 0);
+    out[r.role] = {
+      completed: r.completed || 0,
+      failed: r.failed || 0,
+      successRate: total > 0 ? (r.completed || 0) / total : 0,
+      avgSeconds: (r.completed || 0) > 0 ? Math.round((r.total_seconds || 0) / r.completed) : 0,
+    };
+  }
+  return out;
+}
+
+/** E8 换机重试 eligibility: how many failed runs a card already had. */
+export function getCardFailedRunCount(cardId: string): number {
+  const localDb = initDb();
+  const r = localDb.prepare("SELECT COUNT(*) as c FROM runs WHERE card_id = ? AND status = 'failed'").get(cardId) as { c: number };
+  return r?.c || 0;
 }
 
 export function updateRun(run: Partial<AgentRun> & { id: string }) {

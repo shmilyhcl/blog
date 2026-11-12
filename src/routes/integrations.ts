@@ -11,6 +11,7 @@ import {
   listTaskSources, createTaskSource, updateTaskSource, deleteTaskSource, getTaskSource,
   getSetting, getCard, listChecklistItems,
   listAgentNodes, getAgentNode, createAgentNode, updateAgentNode, deleteAgentNode, resetAgentNodeDailyQuota,
+  getNodeRoleStats,
 } from '../db/sqlite';
 import { listAgentExecutors, DISCOVERY_CANDIDATES, detectBinary } from '../integrations/agentExecutors';
 import { checkNodeQuota, probeAgentNode } from '../services/agentFleetService';
@@ -339,6 +340,7 @@ router.get('/agent-nodes', (_req, res) => {
       quota_allowed: q.allowed,
       quota_reason: q.reason || null,
       quota_usage_ratio: q.usageRatio,
+      role_stats: getNodeRoleStats(n.id),
     };
   });
   res.json({ nodes, activeCounts });
@@ -390,6 +392,26 @@ router.post('/agent-nodes/:id/reset-quota', (req, res) => {
   if (!existing) return res.status(404).json({ error: '节点不存在' });
   const node = resetAgentNodeDailyQuota(req.params.id);
   res.json({ ok: true, node });
+});
+
+/**
+ * M5 真实额度回流: run ccusage on the node's machine and overwrite the
+ * estimated used_tokens/cost with actual machine consumption.
+ */
+router.post('/agent-nodes/:id/usage-sync', async (req, res) => {
+  const existing = getAgentNode(req.params.id);
+  if (!existing) return res.status(404).json({ error: '节点不存在' });
+  try {
+    const { syncNodeUsage } = await import('../services/usageSyncService');
+    const result = await syncNodeUsage(req.params.id);
+    if (result.ok) {
+      res.json({ ok: true, tokens: result.tokens, costUsd: result.costUsd, node: getAgentNode(req.params.id) });
+    } else {
+      res.status(502).json({ ok: false, error: result.error, output: result.output });
+    }
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '额度同步失败' });
+  }
 });
 
 // ─── Task sources (external connectors) ───────────────────────────────────

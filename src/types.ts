@@ -27,6 +27,9 @@ export interface AgentRun {
   planDoc?: string; // inline requirements JSON (see /api/runs/:id/design note)
   existingProject?: boolean; // incremental mode: analyze existing code before designing
   uiStyle?: string; // UI style hint injected into prompts
+  /** M5: owning board card (set by board dispatch) — powers per-role stats & E8 retry counting. */
+  card_id?: string | null;
+  node_id?: string | null;
   // Tool permissions saved after first pre-auth review, reused on resume to avoid changing permissions
   allowedTools?: string; // JSON string of allowed tool names
   disallowedTools?: string; // JSON string of disallowed tool names

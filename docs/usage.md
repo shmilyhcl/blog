@@ -109,6 +109,9 @@
 - `Connection refused` = SSH 服务没开（不是端口错）；`Permission denied (publickey,…)` = 公钥未授权（ssh-copy-id）；`Host key verification failed` = 指纹冲突（手动 ssh 一次确认）；`timed out` = 网络/防火墙
 - 扫描为空 = 目标机真没装 CLI（在缺失区一键远程装）；安装报 `npm: command not found` = 先装 Node ≥ 20；`EACCES` = npm 全局目录权限（set prefix 或 sudo）
 - SSH 节点注册自动锚定扫描到的绝对路径（command_override），派发不受 sshd 精简 PATH 影响；全部 SSH 通道已带 `StrictHostKeyChecking=accept-new`（新指纹自动接受，变更仍拒绝）
+- **Watchdog + 心跳（默认开启）**：进程内定时器每 5 分钟两巡——①运行中 run 无日志增长超 `watchdog_stall_minutes`（默认 15）→ 卡片标「疑似停滞」+ 飞书推送（同一 run 每小时最多提醒 1 次，不自动终止）；②SSH 节点自动探活刷新在线状态。设置项 `watchdog_interval_sec`/`heartbeat_interval_sec`
+- **分角色画像**：每次结算按卡片角色累计 node_role_stats（成功/失败/均时），路由评分第 4 项用「该角色下的历史表现」替代全局成功率；发行中心节点卡的角色徽章直接显示胜率（如 联调验证 92%），悬停看明细
+- **真实额度回流**：节点操作栏 ⟳↓ 按钮 = 在该机跑 ccusage，用**真实**今日 tokens/cost 覆盖估算值（未定价模型如 GLM cost 为 0 时保留估算）；心跳期可开 `usage_sync_auto=1` 自动回流
 
 **② 项目侧只做选用**：项目弹窗（发行中心之外的唯一项目入口）= 只读节点卡 + 勾选启用节点 + 角色→节点绑定矩阵（auto=按角色专长+剩余额度智能匹配，额度耗尽自动故障转移）
 

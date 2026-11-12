@@ -19,7 +19,7 @@
   - [x] M2 发现/注册 vs 使用分层（executor 统一注册表 + 本机/SSH 扫描发现端点 + 发行中心候选区 + 删除项目内死组件 AgentFleetModal）（2026-11-10）
   - [x] M3 联调编排器（integrationOrchestrator：派发前确定性 merge 上游分支，冲突拦截+飞书）（2026-11-10）
   - [x] M4 部署矩阵（deploy_targets 字段 + deployMatrixService 逐机执行 + deploy_requires_approval 审批门 + 卡片详情 UI）（2026-11-10）
-  - [ ] M5 心跳/真实额度回流（ccusage）/ 分角色画像 node_role_stats / Watchdog 巡检
+  - [x] M5 心跳/真实额度回流（ccusage+usage-sync 端点+auto 开关）/ 分角色画像 node_role_stats（评分+徽章胜率）/ Watchdog 巡检（停滞检测+换机重试上限1次）（2026-11-12，测试 483/483）
   - [ ] M6 可选：进行中卡片追加消息下轮注入；内网机器轮询接单脚本
   - [x] K0 项目启动流水成链（2026-11-11）：拉飞书待办 → 就绪门 → 拆分（Sprint 归置）→ 派发 → 自动监督 → Sprint 自动完结 → 回写飞书；`projectKickoffService`+`sprintService`+活动栏按钮，护栏=串行拆分+每轮上限
   - [x] 就绪门「主动但不盲目」（2026-11-11）：批量评估上下文→不清晰置 waiting+问题写评论+飞书、绝不派发；评论渐进积累、下轮自动复核 ready 自动继续；卡片详情「重新评估上下文」；fail-open；`readinessGate` 测试 +6 例

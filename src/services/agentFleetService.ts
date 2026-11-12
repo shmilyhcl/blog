@@ -8,10 +8,13 @@ import {
   getAgentNode,
   updateAgentNode,
   recordAgentNodeUsage,
+  getNodeRoleStats,
   getBoard,
   getRun,
   updateRun,
   createLog,
+  getCard,
+  recordAgentNodeRoleStats,
 } from '../db/sqlite';
 import type { AgentNode, AgentRole, Card } from '../types';
 import { findDangerousMarkers } from '../safetyRules';
@@ -107,12 +110,14 @@ export function inferCardRole(card: Partial<Card>): AgentRole {
  * 2. Role specialization match (`frontend`, `backend`, `qa`, `deploy`, `architect`, `general`)
  * 3. Per-node active concurrency slots
  * 4. Remaining daily quota headroom
- * 5. Historical success rate
+ * 5. Per-role historical success rate & speed (node_role_stats — 分角色画像),
+ *    falling back to the global rate when the role has no history yet.
  */
 export function selectBestNodeForCard(
   card: Partial<Card>,
   preferredNodeId?: string | null,
-  activeCountByNode: Map<string, number> = new Map()
+  activeCountByNode: Map<string, number> = new Map(),
+  options?: { excludeNodeIds?: string[] }
 ): NodeSelectionOutcome {
   const allNodes = listAgentNodes();
   if (allNodes.length === 0) {
@@ -168,8 +173,10 @@ export function selectBestNodeForCard(
   // Score all eligible nodes in the project's candidate pool
   const candidates: Array<{ node: AgentNode; score: number; quotaRatio: number }> = [];
   const exhaustedReasons: string[] = [];
+  const excluded = new Set(options?.excludeNodeIds || []);
 
   for (const node of candidatePool) {
+    if (excluded.has(node.id)) continue; // E8: never retry on the node that just failed
     const q = checkNodeQuota(node);
     if (!q.allowed) {
       if (q.reason) exhaustedReasons.push(q.reason);
@@ -195,10 +202,19 @@ export function selectBestNodeForCard(
     // 3. Quota headroom (+0..30 pts for nodes with more remaining daily quota)
     score += Math.round((1 - q.usageRatio) * 30);
 
-    // 4. Historical reliability (+0..20 pts)
-    const total = node.total_completed + node.total_failed;
-    const successRate = total > 0 ? node.total_completed / total : 0.8;
-    score += Math.round(successRate * 20);
+    // 4. Per-role historical performance (+0..30 pts): success rate & speed for
+    //    THIS role from node_role_stats; global rate as fallback when the role
+    //    has no history (M5 分角色画像).
+    const roleStats = getNodeRoleStats(node.id)[requiredRole];
+    const totalRuns = (node.total_completed || 0) + (node.total_failed || 0);
+    if (roleStats && roleStats.completed + roleStats.failed > 0) {
+      const rate = roleStats.successRate;
+      const speedBonus = roleStats.avgSeconds > 0 ? Math.max(0, 1 - roleStats.avgSeconds / 3600) * 10 : 5;
+      score += Math.round(rate * 20 + speedBonus);
+    } else {
+      const successRate = totalRuns > 0 ? (node.total_completed || 0) / totalRuns : 0.8;
+      score += Math.round(successRate * 20);
+    }
 
     candidates.push({ node, score, quotaRatio: q.usageRatio });
   }
@@ -438,6 +454,16 @@ export async function runAgentNodeStep(
   const node = getAgentNode(nodeId);
   if (!run || run.status !== 'running' || !node) return;
 
+  const runStartedAt = Date.now();
+  // M5 分角色画像: resolve the card's role from run.card_id (set by dispatch).
+  const cardRow = (run as any).card_id ? getCard((run as any).card_id) : undefined;
+  const cardRole = String((cardRow as any)?.agent_role || 'general');
+  const recordRoleStats = (success: boolean) => {
+    try {
+      recordAgentNodeRoleStats(node.id, cardRole, success, (Date.now() - runStartedAt) / 1000, (run as any).currentTokens || 0);
+    } catch { /* stats are best-effort */ }
+  };
+
   const log = (sender: string, message: string, extra?: any) => createLog({
     id: Math.random().toString(36).substring(2, 9),
     runId,
@@ -457,6 +483,7 @@ export async function runAgentNodeStep(
     log('error', `节点命令构建失败: ${err?.message || err}`);
     updateRun({ id: runId, status: 'failed' });
     recordAgentNodeUsage(node.id, { runs: 1, success: false });
+    recordRoleStats(false);
     return;
   }
 
@@ -528,12 +555,14 @@ export async function runAgentNodeStep(
       log('error', `🚨 节点「${node.name}」输出中发现危险操作标记（${dangerHits.slice(0, 3).join('、')}），已拦截等待复核。`, { isSafe: false });
       updateRun({ id: runId, status: 'failed' });
       recordAgentNodeUsage(node.id, { runs: 1, tokens: estimatedTokens, costUsd: estimatedCostUsd, success: false });
+      recordRoleStats(false);
       trackRunOutcome(false);
       return;
     }
     log('result', result.output.slice(0, 400) || `节点「${node.name}」执行完成`);
     updateRun({ id: runId, status: 'completed', currentTokens: estimatedTokens });
     recordAgentNodeUsage(node.id, { runs: 1, tokens: estimatedTokens, costUsd: estimatedCostUsd, success: true });
+    recordRoleStats(true);
     trackRunOutcome(true);
   } else {
     const reason = result.timedOut
@@ -543,6 +572,7 @@ export async function runAgentNodeStep(
     log('error', `${reason}\n${result.output.slice(-1500)}`);
     updateRun({ id: runId, status: 'failed' });
     recordAgentNodeUsage(node.id, { runs: 1, tokens: estimatedTokens, costUsd: estimatedCostUsd, success: false });
+    recordRoleStats(false);
     trackRunOutcome(false);
   }
 }
