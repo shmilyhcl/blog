@@ -647,6 +647,7 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
       executor: resolvedExecutor,
       workingDir,
       cardId: card.id,
+      maxTime: 600,
       ...(selectedNodeId ? { nodeId: selectedNodeId } : {}),
       ...(card.git_branch ? { gitBranch: card.git_branch } : {}),
       ...(card.deploy_command ? { deployCommand: card.deploy_command } : {}),

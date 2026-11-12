@@ -5,6 +5,15 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 按日期组织（个人项目，未采用语义化版本号）。
 
+## 2026-11-13 — 真环境验证 + 结算互斥锁 + K0 定时触发 + 部署审批卡片 + 舰队事件流
+
+- **真环境全链验证（最重要）**：注册真实 SSH 节点（172.30.0.137）→ 真实卡片跨机派发。抓到并修复 4 个 mock 永远抓不到的问题：① 目标机无 Node.js 导致 claude 脚本无法执行（改用官方原生安装器，自包含二进制）；② E8 危险拦截误判（失败 run 的 claude_text 日志恒为 isSafe=false，改为精确匹配「危险操作标记」消息）；③ macOS probe 对绝对路径的 `which` 误报（改 `command -v`，实测在线 274ms）；④ 派发 run 默认 120s 超时对真实远程执行太短（dispatch 补 maxTime: 600）。最终阻塞=目标机 glm-5 凭据过期（401），已在卡片写明处置路径，凭据属用户域
+- **结算互斥锁**：gitTreeMutex（每工作目录 FIFO promise 链）——task-context 自动补、联调 merge、脏工作区提交三处全部持锁，消除并发结算切换分支互相踩踏的隐患
+- **K0 定时触发（主动性最后一环）**：`kickoff_auto_enabled/kickoff_auto_time/kickoff_auto_boards` 三设置项，fleet 定时器内到点自动跑启动流水（当日一次，先标记后异步执行防重触发）
+- **部署审批卡片自动发**：验收通过且审批门开 → createReleaseApproval 自动推飞书审批卡片 + 卡片评论「待审批」+ fleet 事件；执行入口仍为看板按钮（webhook 机器人收不到按钮回调——已知边界，需飞书应用回调服务器才能闭环，已标注）
+- **舰队事件流（自主行为审计）**：fleet_events 表；E8 重试/Watchdog 停滞/就绪门 等待/解除/K0 流水/部署结果/记忆提炼 7 个决策点写入；`GET /api/fleet-events`；发行中心顶部可折叠事件列表（分类着色，30s 自动刷新）
+- 全量 483/483，tsc+build 绿
+
 ## 2026-11-12 — M5 舰队批次：Watchdog/换机重试/真实额度/分角色画像/定时心跳
 
 - **Watchdog 卡死检测（E6）**：watchdogService 每 5min 扫 running runs，无日志增长超 `watchdog_stall_minutes`（默认 15）→ 卡片标「疑似停滞」+ 飞书推送；同一 run 每小时最多提醒一次（通知纪律），绝不自动终止（终止权在人）

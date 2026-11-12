@@ -11,7 +11,7 @@ import {
   listTaskSources, createTaskSource, updateTaskSource, deleteTaskSource, getTaskSource,
   getSetting, getCard, listChecklistItems,
   listAgentNodes, getAgentNode, createAgentNode, updateAgentNode, deleteAgentNode, resetAgentNodeDailyQuota,
-  getNodeRoleStats,
+  getNodeRoleStats, listFleetEvents,
 } from '../db/sqlite';
 import { listAgentExecutors, DISCOVERY_CANDIDATES, detectBinary } from '../integrations/agentExecutors';
 import { checkNodeQuota, probeAgentNode } from '../services/agentFleetService';
@@ -28,6 +28,12 @@ import {
 } from '../integrations/larkEventListener';
 
 const router = express.Router();
+
+// ─── Fleet event stream (自主行为审计) ─────────────────────────────────────
+
+router.get('/fleet-events', (req, res) => {
+  res.json({ events: listFleetEvents(Number(req.query.limit) || 50) });
+});
 
 // ─── Source presets (guided setup: install → auth → create) ───────────────
 

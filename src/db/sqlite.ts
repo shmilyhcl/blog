@@ -523,6 +523,18 @@ export function initDb() {
     db.exec('ALTER TABLE runs ADD COLUMN card_id TEXT');
   } catch (error) { /* already exists */ }
   try {
+    db.exec(`CREATE TABLE IF NOT EXISTS fleet_events (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      detail TEXT,
+      card_id TEXT,
+      board_id TEXT,
+      created_at TEXT NOT NULL
+    )`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_fleet_events_created ON fleet_events(created_at DESC)');
+  } catch (error) { /* already exists */ }
+  try {
     db.exec(`CREATE TABLE IF NOT EXISTS node_role_stats (
       node_id TEXT NOT NULL,
       role TEXT NOT NULL,
@@ -772,6 +784,29 @@ export function getNodeRoleStats(nodeId: string): Record<string, { completed: nu
     };
   }
   return out;
+}
+
+/** 舰队事件流: one row per autonomous system decision (audit trail). */
+export function addFleetEvent(kind: string, title: string, detail?: string, cardId?: string | null, boardId?: string | null): void {
+  try {
+    const localDb = initDb();
+    localDb.prepare(`
+      INSERT INTO fleet_events (id, kind, title, detail, card_id, board_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(`fe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      String(kind).slice(0, 32), String(title).slice(0, 160),
+      detail ? String(detail).slice(0, 500) : null, cardId || null, boardId || null,
+      new Date().toISOString());
+  } catch { /* best effort */ }
+}
+
+export function listFleetEvents(limit = 50): any[] {
+  try {
+    const localDb = initDb();
+    return localDb.prepare('SELECT * FROM fleet_events ORDER BY created_at DESC LIMIT ?').all(Math.min(200, Math.max(1, limit))) as any[];
+  } catch {
+    return [];
+  }
 }
 
 /** E8 换机重试 eligibility: how many failed runs a card already had. */

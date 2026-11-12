@@ -10,6 +10,7 @@
  * improvises merge strategy.
  */
 import { runProjectGitCommand } from '../projectTooling';
+import { withGitTreeLock } from './gitTreeMutex';
 import type { Card } from '../types';
 
 export interface IntegrationMergeOutcome {
@@ -40,6 +41,15 @@ export async function prepareIntegrationBranch(
     return { ok: true, integrationBranch: '', mergedBranches: [], notes: '卡片未设置工作分支，跳过联调合并' };
   }
 
+  return withGitTreeLock(workingDir, () => prepareIntegrationBranchLocked(card, workingDir, upstreamBranches, branch));
+}
+
+async function prepareIntegrationBranchLocked(
+  card: Card,
+  workingDir: string,
+  upstreamBranches: Array<{ title: string; branch: string }>,
+  branch: string
+): Promise<IntegrationMergeOutcome> {
   const run = (cmd: string) => runProjectGitCommand(workingDir, cmd);
   const safeMsg = (m: string) => JSON.stringify(m.replace(/[&|;`$<>]/g, ''));
 

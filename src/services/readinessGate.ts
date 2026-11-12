@@ -13,7 +13,7 @@
  * recorded) — the gate must never become a new single point of failure.
  */
 import { Type } from '@google/genai';
-import { getCard, updateCard, addCardComment, listCardComments } from '../db/sqlite';
+import { getCard, updateCard, addCardComment, listCardComments, addFleetEvent } from '../db/sqlite';
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import type { Card } from '../types';
 
@@ -132,6 +132,9 @@ export function applyClarifyWaiting(card: Card, assessment: ReadinessAssessment)
     agent_status: 'idle',
     agent_summary: `🟡 等待澄清（缺：${assessment.missing.join('、').slice(0, 120) || '实施上下文'}）——补充后可重新评估`,
   });
+  if (newlyWaiting) {
+    try { addFleetEvent('clarify_wait', `等待澄清：${card.title}`, assessment.missing.join('、') || '上下文不足', card.id, card.board_id); } catch { /* best effort */ }
+  }
   if (newlyWaiting && assessment.questions.length > 0) {
     try {
       addCardComment(
@@ -146,7 +149,8 @@ export function applyClarifyWaiting(card: Card, assessment: ReadinessAssessment)
 }
 
 /** Clear the waiting state once a card is judged ready. */
-export function applyClarifyCleared(cardId: string): void {
+export function applyClarifyCleared(cardId: string, boardId?: string): void {
+  try { addFleetEvent('clarify_cleared', '上下文已充分，解除等待', undefined, cardId, boardId); } catch { /* best effort */ }
   updateCard(cardId, {
     clarify_state: 'none',
     clarify_questions: null,

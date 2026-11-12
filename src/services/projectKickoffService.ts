@@ -12,7 +12,7 @@
  * (`kickoff_max_decompose`, default 5), and the node pool is always scoped
  * to the board's enabled_node_ids ("可能是部分节点" is board-level config).
  */
-import { getBoard, listCards, updateCard, getSetting, listCardComments } from '../db/sqlite';
+import { getBoard, listCards, updateCard, getSetting, listCardComments, addFleetEvent } from '../db/sqlite';
 import { syncAllBoardSources } from '../integrations/taskSources';
 import { decomposeCard, decomposeCardToSubCards } from '../integrations/pipeline';
 import { boardDispatchQueue } from './boardDispatchQueue';
@@ -139,7 +139,7 @@ export async function runProjectKickoff(
     }
     // Ready (or gate unavailable): clear any stale waiting state and proceed.
     if (card.clarify_state === 'waiting') {
-      try { applyClarifyCleared(card.id); } catch { /* best effort */ }
+      try { applyClarifyCleared(card.id, boardId); } catch { /* best effort */ }
     }
 
     const text = `${card.title} ${(card.tags || []).join(' ')} ${card.description || ''}`;
@@ -177,6 +177,8 @@ export async function runProjectKickoff(
   if (candidates.length > maxDecompose) {
     notes.push(`待拆分待办共 ${candidates.length} 张，本轮上限 ${maxDecompose} 张（kickoff_max_decompose 可调），其余下轮继续`);
   }
+
+  addFleetEvent('kickoff', `启动流水：拆分 ${items.length - failed.length}/${items.length}，派发 ${dispatchedCardIds.length}，等待澄清 ${waitingItems.length}`, notes.join('；').slice(0, 300), undefined, boardId);
 
   // 5. 汇总推送飞书（结果监督与逐卡回写由既有 watcher/settle 链路接管）。
   const okCount = items.length - failed.length;

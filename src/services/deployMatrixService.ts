@@ -8,7 +8,7 @@
  * after settlement only happens when `deploy_requires_approval` = '0'.
  */
 import { spawn } from 'child_process';
-import { getAgentNode, addCardComment } from '../db/sqlite';
+import { getAgentNode, addCardComment, addFleetEvent } from '../db/sqlite';
 import { notifyFeishu } from '../integrations/notify';
 import type { Card } from '../types';
 
@@ -142,6 +142,7 @@ export async function executeDeployTargets(
       'system'
     );
   } catch { /* best effort */ }
+  addFleetEvent('deploy', `部署矩阵：${card.title}（${okCount}/${results.length} 成功）`, summaryLines.join('\n').slice(0, 400), card.id, card.board_id);
   void notifyFeishu(
     `部署矩阵：${card.title}`,
     [`**卡片:** ${card.title}`, `**结果:** ${okCount}/${results.length} 台成功`, ...summaryLines.map(l => l.replace(/\*\*/g, ''))],

@@ -17,7 +17,7 @@ import {
   getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
   createChecklistItem, replaceChecklistAndDecompose, recordAcceptanceHistory, getLogs, createLog, getRun, listProjects,
   getSetting, createCard, listCards, checkCardDependencies, listAgentNodes,
-  getBoard, addCardComment, createKnowledgeDoc, getCardFailedRunCount, recordAgentNodeRoleStats,
+  getBoard, addCardComment, createKnowledgeDoc, getCardFailedRunCount, recordAgentNodeRoleStats, addFleetEvent,
 } from '../db/sqlite';
 import type { AgentRole, Card } from '../types';
 import { selectBestNodeForCard } from '../services/agentFleetService';
@@ -481,7 +481,8 @@ async function ensureCleanWorktreeCommitted(card: Card, runId: string, workingDi
   if (!workingDir) return;
   try {
     const { runProjectGitCommand } = await import('../projectTooling');
-    const status = await runProjectGitCommand(workingDir, 'status --porcelain');
+    const { withGitTreeLock } = await import('../services/gitTreeMutex');
+    const status = await withGitTreeLock(workingDir, () => runProjectGitCommand(workingDir, 'status --porcelain'));
     if (!status.success || !status.stdout.trim()) return;
 
     const log = (message: string, isSafe = true) => createLog({
@@ -493,19 +494,19 @@ async function ensureCleanWorktreeCommitted(card: Card, runId: string, workingDi
 
     const fileCount = status.stdout.trim().split('\n').length;
     log(`🧹 结算前发现 ${fileCount} 个未提交文件，自动提交并推送，保证跨机接力不丢代码。`);
-    const add = await runProjectGitCommand(workingDir, 'add -A');
+    const add = await withGitTreeLock(workingDir, () => runProjectGitCommand(workingDir, 'add -A'));
     if (!add.success) {
       log(`自动暂存失败: ${(add.stderr || '').slice(0, 200)}`, false);
       return;
     }
     const commitMsg = `chore(${card.id}): ${card.title} — 结算前自动提交工作区改动`.replace(/[&|;`$<>]/g, '');
-    const commit = await runProjectGitCommand(workingDir, `commit -m ${JSON.stringify(commitMsg)}`);
+    const commit = await withGitTreeLock(workingDir, () => runProjectGitCommand(workingDir, `commit -m ${JSON.stringify(commitMsg)}`));
     if (!commit.success) {
       log(`自动提交失败: ${(commit.stderr || '').slice(0, 200)}`, false);
       return;
     }
     if (card.git_branch) {
-      const push = await runProjectGitCommand(workingDir, `push -u origin ${card.git_branch}`);
+      const push = await withGitTreeLock(workingDir, () => runProjectGitCommand(workingDir, `push -u origin ${card.git_branch}`));
       log(push.success
         ? `✅ 已自动推送分支 ${card.git_branch} 到远端。`
         : `⚠️ 分支自动推送失败（远端不可达或无权限），跨机接力可能需要人工 push: ${(push.stderr || push.stdout || '').slice(0, 200)}`,
@@ -537,6 +538,7 @@ async function persistMemoryNotes(card: Card, run: { workingDir?: string | null 
   if (mn.roundSummary) {
     try {
       addCardComment(card.id, '开发助手', `🧠 轮次记忆：${mn.roundSummary}`, 'system');
+      addFleetEvent('memory_extract', `记忆提炼：${card.title}`, mn.roundSummary, card.id, card.board_id);
     } catch { /* best effort */ }
   }
 
@@ -608,6 +610,16 @@ export async function ensureTaskContextOnBranch(
   failedNotes: string[]
 ): Promise<void> {
   if (!card.git_branch || !workingDir) return;
+  const { withGitTreeLock } = await import('../services/gitTreeMutex');
+  await withGitTreeLock(workingDir, () => ensureTaskContextOnBranchLocked(card, workingDir, roundSummary, failedNotes));
+}
+
+async function ensureTaskContextOnBranchLocked(
+  card: Card,
+  workingDir: string,
+  roundSummary: string,
+  failedNotes: string[]
+): Promise<void> {
   let previousBranch = '';
   try {
     const { runProjectGitCommand } = await import('../projectTooling');
@@ -721,9 +733,10 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
       // E8 换机重试（断供场景，上限 1 次）：run 崩溃/超时 ≠ 代码有问题，
       // 换一台节点再试是断供的自愈路径；危险标记拦截的 run 绝不自动重试。
       try {
-        // isSafe is stored as SQLite INTEGER (0/1) — strict `=== false` never
-        // matches a read-back row, which would auto-retry dangerous runs.
-        const dangerInLogs = getLogs(runId).some(l => Number(l.isSafe) === 0);
+        // Precise danger check: the failure-path claude_text log is ALWAYS
+        // marked isSafe=false (review flag), so isSafe alone would block
+        // every retry. Only the explicit danger-marker message counts.
+        const dangerInLogs = getLogs(runId).some(l => String(l.message || '').includes('危险操作标记'));
         const failedCount = getCardFailedRunCount(cardId);
         const firstFailure = failedCount <= 1;
         if (dangerInLogs) {
@@ -748,6 +761,7 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
             executor: selection.node.executor,
             nodeId: selection.node.id,
           });
+          addFleetEvent('e8_retry', `自动换机重试：${card.title}`, `原节点 ${run.node_id || 'auto'} 失败（${run.status}）→ 转移至「${selection.node.name}」`, card.id, card.board_id);
           updateCardAgent(cardId, {
             agent_summary: `🔁 自动换机重试（第 1 次）：运行失败（${run.status}），已从原节点转移至「${selection.node.name}」`,
           });
@@ -897,6 +911,24 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
       // detail "执行部署矩阵" button); auto-run only when the owner has
       // explicitly disabled the gate via `deploy_requires_approval` = '0'.
       const deployTargets = Array.isArray((card as any).deploy_targets) ? (card as any).deploy_targets : [];
+      if (deployTargets.length > 0 && getSetting('deploy_requires_approval', '1') !== '0') {
+        // 审批门开：发飞书审批卡片（含按钮提示）+ 卡片评论，执行入口在看板按钮
+        try {
+          const { createReleaseApproval } = await import('../services/larkApprovalService');
+          await createReleaseApproval({
+            boardId: card.board_id,
+            version: `deploy-${new Date().toISOString().slice(0, 10)}-${card.id.slice(-4)}`,
+            title: `部署审批：${card.title}`.slice(0, 60),
+            description: `验收已通过，${deployTargets.length} 台目标机器待部署。执行入口：看板卡片详情「执行部署矩阵」按钮。`,
+            cardIds: [card.id],
+            cards: [card],
+            applicant: 'Deploy Matrix',
+            workingDir: run.workingDir || '',
+          });
+          addCardComment(card.id, '开发助手', `🔐 部署待审批：${deployTargets.length} 台目标机器（飞书审批卡片已推送）。执行入口：卡片详情「执行部署矩阵」按钮。`, 'system');
+          addFleetEvent('deploy_pending', `部署待审批：${card.title}`, `${deployTargets.length} 台目标机器`, card.id, card.board_id);
+        } catch { /* best effort */ }
+      }
       if (deployTargets.length > 0 && getSetting('deploy_requires_approval', '1') === '0') {
         try {
           const { executeDeployTargets } = await import('../services/deployMatrixService');

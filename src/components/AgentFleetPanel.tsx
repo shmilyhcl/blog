@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import {
   Server, Laptop, Plus, Trash2, RefreshCw, RotateCcw,
   AlertTriangle, Cpu, Terminal, Sparkles, Edit3, Power, FolderKanban, ArrowUpRight,
-  Radar, HelpCircle, CheckCircle2, Wrench, ArrowDownToLine
+  Radar, HelpCircle, CheckCircle2, Wrench, ArrowDownToLine, ScrollText
 } from 'lucide-react';
 import type { AgentNode, AgentRole, AgentNodeTransport, Board } from '../types';
 import { ROLE_META, type AgentNodeWithQuota } from './board/fleetMeta';
@@ -64,6 +64,16 @@ export default function AgentFleetPanel() {
   const [remoteMissing, setRemoteMissing] = useState<DiscoveryCandidate[]>([]);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [showScanHelp, setShowScanHelp] = useState(false);
+  const [events, setEvents] = useState<Array<{ id: string; kind: string; title: string; detail: string | null; created_at: string }> | null>(null);
+  const [showEvents, setShowEvents] = useState(false);
+
+  const loadEvents = useCallback(async () => {
+    try {
+      const r = await fetch('/api/fleet-events?limit=30');
+      const d = await r.json();
+      setEvents(Array.isArray(d.events) ? d.events : []);
+    } catch { setEvents([]); }
+  }, []);
 
   // Static troubleshooting content — every row here was a real incident.
   const SCAN_TROUBLESHOOT: Array<{ err: string; fix: string }> = [
@@ -112,9 +122,11 @@ export default function AgentFleetPanel() {
 
   useEffect(() => {
     void loadData();
+    void loadEvents();
     const timer = setInterval(loadData, 8000);
-    return () => clearInterval(timer);
-  }, [loadData]);
+    const eventTimer = setInterval(() => { void loadEvents(); }, 30000);
+    return () => { clearInterval(timer); clearInterval(eventTimer); };
+  }, [loadData, loadEvents]);
 
   const handleProbe = async (id: string) => {
     setProbingId(id);
@@ -449,6 +461,45 @@ export default function AgentFleetPanel() {
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Fleet event stream (自主行为审计) */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-4">
+        <button
+          type="button"
+          onClick={() => setShowEvents(v => !v)}
+          className="w-full flex items-center justify-between cursor-pointer"
+        >
+          <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+            <ScrollText className="w-4 h-4 text-sky-600" />
+            舰队事件流（系统自主行为审计 · 最近 30 条）
+          </div>
+          <span className="text-[11px] text-slate-400">{showEvents ? '收起 ▲' : '展开 ▼'}</span>
+        </button>
+        {showEvents && (
+          <div className="mt-2.5 space-y-1 max-h-56 overflow-auto">
+            {(events || []).length === 0 ? (
+              <p className="text-[11px] text-slate-400 py-2">暂无事件——启动流水/派发/重试/澄清等自主决策发生时会记录在此。</p>
+            ) : (
+              (events || []).map(ev => (
+                <div key={ev.id} className="flex items-start gap-2 text-[11px] border-b border-slate-50 pb-1">
+                  <span className={`px-1.5 py-0.5 rounded font-medium shrink-0 ${
+                    ev.kind.includes('retry') ? 'bg-amber-100 text-amber-800'
+                    : ev.kind.includes('stall') ? 'bg-rose-100 text-rose-700'
+                    : ev.kind.includes('kickoff') ? 'bg-emerald-100 text-emerald-700'
+                    : ev.kind.includes('deploy') ? 'bg-purple-100 text-purple-700'
+                    : 'bg-slate-100 text-slate-600'
+                  }`}>{ev.kind}</span>
+                  <div className="min-w-0 flex-1">
+                    <span className="text-slate-800 font-medium">{ev.title}</span>
+                    {ev.detail && <span className="text-slate-500"> — {ev.detail.slice(0, 120)}</span>}
+                  </div>
+                  <span className="text-slate-400 shrink-0 font-mono">{ev.created_at.slice(5, 16).replace('T', ' ')}</span>
+                </div>
+              ))
+            )}
+          </div>
+        )}
       </div>
 
       {/* Discovery: unified find & register (本机 / 远程 SSH 扫描) */}

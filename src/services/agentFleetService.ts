@@ -291,7 +291,7 @@ export function probeAgentNode(nodeId: string): NodeProbeResult {
       if (node.ssh_options?.trim()) {
         sshArgs.push(...node.ssh_options.trim().split(/\s+/));
       }
-      sshArgs.push(node.host, `which ${binary} || echo "MISSING_BIN"`);
+      sshArgs.push(node.host, `command -v ${JSON.stringify(binary)} 2>/dev/null || echo "MISSING_BIN"`);
       const out = execSync(`ssh ${sshArgs.map(a => JSON.stringify(a)).join(' ')}`, {
         encoding: 'utf8',
         timeout: 7000,

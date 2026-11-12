@@ -14,7 +14,7 @@
  * All timers are process-internal (started once from server.ts); every
  * action is best-effort — a watchdog failure must never take the app down.
  */
-import { getRun, getLogs, listBoards, listCards, updateCardAgent, listAgentNodes, getSetting, getCard } from '../db/sqlite';
+import { getRun, getLogs, listBoards, listCards, updateCardAgent, listAgentNodes, getSetting, setSetting, getCard, addFleetEvent } from '../db/sqlite';
 import { probeAgentNode } from './agentFleetService';
 import { notifyFeishu } from '../integrations/notify';
 
@@ -51,6 +51,7 @@ export async function watchdogSweep(): Promise<{ stalled: string[] }> {
         if (silentMin === null || silentMin < threshold) continue;
 
         stalled.push(run.id);
+        addFleetEvent('watchdog_stall', `疑似停滞：${card.title}`, `${Math.round(silentMin)} 分钟无日志增长（阈值 ${threshold} 分钟）`, card.id, board.id);
         const lastNotified = stallNotifiedAt.get(run.id) || 0;
         const dueForNotify = Date.now() - lastNotified > STALL_RENOTIFY_MS;
         updateCardAgent(card.id, {
@@ -68,6 +69,33 @@ export async function watchdogSweep(): Promise<{ stalled: string[] }> {
       }
     }
   } catch { /* never take the app down */ }
+
+  // K0 定时触发：到点自动跑一轮启动流水（主动性的最后一块拼图）。
+  try {
+    if (getSetting('kickoff_auto_enabled', '') === '1') {
+      const timeCfg = getSetting('kickoff_auto_time', '09:00');
+      const now = new Date();
+      const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const today = now.toISOString().slice(0, 10);
+      const alreadyToday = getSetting('kickoff_last_run_date', '') === today;
+      if (hhmm >= timeCfg && !alreadyToday) {
+        const boardIds = getSetting('kickoff_auto_boards', '').split(',').map(s => s.trim()).filter(Boolean);
+        if (boardIds.length > 0) {
+          // Mark first, run async — a slow kickoff must not re-trigger every tick.
+          setSetting('kickoff_last_run_date', today);
+          void (async () => {
+            try {
+              const { runProjectKickoff } = await import('./projectKickoffService');
+              addFleetEvent('kickoff_auto', `定时启动流水触发（${boardIds.length} 个项目）`, `配置时间 ${timeCfg}`);
+              for (const bid of boardIds.slice(0, 5)) {
+                try { await runProjectKickoff(bid); } catch { /* per-board best effort */ }
+              }
+            } catch { /* best effort */ }
+          })();
+        }
+      }
+    }
+  } catch { /* best effort */ }
   return { stalled };
 }
 
