@@ -137,7 +137,7 @@ export async function buildTrendingDigestLines(): Promise<string[]> {
   return lines;
 }
 
-export async function sendTrendingDigest(force = false): Promise<TrendingDigestResult> {
+export async function sendTrendingDigest(force = false, now: Date = new Date()): Promise<TrendingDigestResult> {
   if (!force && getSetting('trending_digest_enabled', '') !== '1') {
     return { ok: false, reason: 'disabled' };
   }
@@ -145,7 +145,9 @@ export async function sendTrendingDigest(force = false): Promise<TrendingDigestR
     const lines = await buildTrendingDigestLines();
     if (lines.length === 0) return { ok: false, reason: 'no items' };
     const sent = await notifyFeishu('📰 信息源晨报', lines, { success: true });
-    setSetting('trending_digest_last_sent', localDateKey(new Date()));
+    // Record against the scheduler's tick time, not the wall clock — the
+    // once-per-day gate compares this value with the tick's date.
+    setSetting('trending_digest_last_sent', localDateKey(now));
     return { ok: true, sent, itemCount: lines.length };
   } catch (e: any) {
     return { ok: false, reason: e?.message || String(e) };
@@ -199,7 +201,7 @@ function isDue(timeSettingKey: string, lastSentKey: string, now: Date): boolean 
 export async function checkAndRunDueDigests(now: Date = new Date()): Promise<void> {
   if (getSetting('trending_digest_enabled', '') === '1'
     && isDue('trending_digest_time', 'trending_digest_last_sent', now)) {
-    const r = await sendTrendingDigest(true);
+    const r = await sendTrendingDigest(true, now);
     if (!r.ok) {
       // Record the attempt so a failing source doesn't retry every minute
       // all day; the manual trigger still works for a forced retry.
