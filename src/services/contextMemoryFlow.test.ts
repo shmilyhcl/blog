@@ -1,7 +1,8 @@
 /**
- * Context-memory end-to-end (M-C1/M-C2/M-C5): a completed run settles →
+ * Context-memory end-to-end (M-C1/M-C2/M-C5/M-C6c): a completed run settles →
  * judgeAcceptance's same-call memory_notes land as 轮次记忆 comment +
- * DECISIONS/LESSONS ledger files + RAG doc + learned SOP.
+ * DECISIONS/LESSONS ledger files + RAG doc + learned SOP, and a missing
+ * task-context.md is auto-generated onto the card branch.
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { execSync } from 'child_process';
@@ -60,7 +61,11 @@ describe('settle → memory extraction → ledger/RAG/SOP', () => {
       title: '实现支付对接',
       status: 'in_progress',
       acceptance: ['沙箱支付成功'],
+      git_branch: 'feat/mem-flow',
     });
+    // Ensure the card branch exists in the repo so the auto task-context lands on it
+    execSync('git checkout -b feat/mem-flow', { cwd: workDir, stdio: 'ignore' });
+    execSync('git checkout main', { cwd: workDir, stdio: 'ignore' });
     const runId = 'run-mem-1';
     sqlite.createRun({
       id: runId,
@@ -121,5 +126,16 @@ describe('settle → memory extraction → ledger/RAG/SOP', () => {
     const doc = sqlite.db.prepare('SELECT title, category FROM knowledge_docs WHERE category LIKE ?').get('memory/MemBoard%');
     expect(doc).toBeTruthy();
     expect(doc.title).toContain('记忆提炼');
+
+    // M-C6c: worker skipped task-context.md → settlement auto-generates it ON
+    // the card branch (working tree is restored to its previous branch after).
+    const tc = execSync('git show feat/mem-flow:task-context.md', { cwd: workDir, encoding: 'utf8' });
+    expect(tc).toContain('# 任务记忆：实现支付对接');
+    expect(tc).toContain('## 需求要点');
+    expect(tc).toContain('轮次记忆');
+    expect(tc).toContain('微信支付对接'); // round summary content
+    // committed on the branch
+    const gitLog = execSync('git log feat/mem-flow --oneline -2', { cwd: workDir, encoding: 'utf8' });
+    expect(gitLog).toContain('task-context');
   });
 });

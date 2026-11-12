@@ -22,6 +22,7 @@ import TrendingHubModal from './TrendingHubModal';
 import ArchiveTrashModal from './ArchiveTrashModal';
 import { ROLE_META, type AgentNodeWithQuota } from './fleetMeta';
 import BoardAgentBindingModal from './BoardAgentBindingModal';
+import ProjectMemoryModal from './ProjectMemoryModal';
 import BoardActivityBar from './BoardActivityBar';
 import ErrorBoundary from '../ErrorBoundary';
 import { showToast } from '../feedback';
@@ -59,6 +60,7 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
   const [showArchiveTrash, setShowArchiveTrash] = useState(false);
   const [showAgentFleetModal, setShowAgentFleetModal] = useState(false);
   const [kickoffRunning, setKickoffRunning] = useState(false);
+  const [showMemoryModal, setShowMemoryModal] = useState(false);
   const [agentNodes, setAgentNodes] = useState<AgentNodeWithQuota[]>([]);
   const [devServerStatus, setDevServerStatus] = useState<DevServerStatus | null>(null);
   const newCardInputRef = useRef<HTMLInputElement | null>(null);
@@ -546,6 +548,7 @@ function generateRandomCardTitle(count: number): string {
           onOpenAgentFleet={() => setShowAgentFleetModal(v => !v)}
           onKickoff={() => void handleKickoff()}
           kickoffRunning={kickoffRunning}
+          onOpenMemory={() => setShowMemoryModal(true)}
           showSidebar={showSidebar}
           onToggleSidebar={() => setShowSidebar(v => !v)}
           showTimeline={showTimeline}
@@ -734,6 +737,11 @@ function generateRandomCardTitle(count: number): string {
             void loadAgentNodes();
           }}
         />
+      )}
+      {showMemoryModal && activeBoard && (
+        <ErrorBoundary fallbackTitle="项目记忆面板遇到异常" onReset={() => setShowMemoryModal(false)}>
+          <ProjectMemoryModal board={activeBoard} onClose={() => setShowMemoryModal(false)} />
+        </ErrorBoundary>
       )}
       {showAgentFleetModal && activeBoard && (
         <ErrorBoundary fallbackTitle="项目 Agent 选用与分工配置弹窗遇到异常" onReset={() => setShowAgentFleetModal(false)}>

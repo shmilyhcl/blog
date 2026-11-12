@@ -10,7 +10,7 @@ import {
   activateSprint, completeSprint, getBoardStats,
   createChecklistItem, listChecklistItems, updateChecklistItem, deleteChecklistItem,
   addCronSchedule, getCronSchedules, deleteCronSchedule, listAcceptanceHistory,
-  getRun, getLogs, updateCardAgent, addCardComment,
+  getRun, getLogs, updateCardAgent, addCardComment, setSetting,
 } from '../db/sqlite';
 import { buildTargetGoal, extractErrorMessage } from '../services/boardDispatch';
 import { boardDispatchQueue, QueuedDispatchItem } from '../services/boardDispatchQueue';
@@ -33,6 +33,7 @@ import {
 import { generatePullRequestDetails, createPullRequestViaGh } from '../services/pullRequestService';
 import { isRegisteredExecutor } from '../integrations/agentExecutors';
 import { selectBestNodeForCard } from '../services/agentFleetService';
+import * as contextMemoryShared from '../services/contextMemory';
 import { sendLarkCardBroadcast } from '../services/larkBroadcastService';
 import { getCardComments, addCommentToCard, removeCardComment } from '../services/larkCommentService';
 import { createReleaseApproval, listReleaseApprovals } from '../services/larkApprovalService';
@@ -1437,6 +1438,55 @@ router.delete('/:boardId/cards/:id/comments/:commentId', (req, res) => {
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '删除评论失败' });
   }
+});
+
+// ─── Project Memory (项目记忆查看/整理/全局记忆编辑) ────────────────────────
+
+router.get('/:boardId/memory', (req, res) => {
+  const board = listBoards().find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+  const workingDir = board.working_dir || '';
+  try {
+    const cm = contextMemoryShared;
+    const proj = workingDir ? cm.readProjectMemory(workingDir) : { decisions: '', lessons: '', skillsIndex: [] };
+    const count = (s: string) => s.split('\n').filter((l: string) => l.trim().startsWith('- ')).length;
+    res.json({
+      ok: true,
+      workingDir,
+      user: cm.getUserMemory(),
+      decisions: proj.decisions,
+      lessons: proj.lessons,
+      decisionsCount: count(proj.decisions),
+      lessonsCount: count(proj.lessons),
+      skills: proj.skillsIndex,
+    });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '读取项目记忆失败' });
+  }
+});
+
+router.post('/:boardId/memory/consolidate', async (req, res) => {
+  const board = listBoards().find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+  if (!board.working_dir) {
+    return res.status(400).json({ ok: false, error: '项目未配置工作目录，无账本可整理' });
+  }
+  try {
+    const { consolidateLedgers } = await import('../services/memoryConsolidation');
+    const result = await consolidateLedgers(board.working_dir);
+    res.json({ ok: result.ok, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '整理账本失败' });
+  }
+});
+
+router.put('/:boardId/memory/user', (req, res) => {
+  const content = String(req.body?.content ?? '');
+  if (content.length > 4096) {
+    return res.status(400).json({ ok: false, error: '全局记忆过长（上限 4096 字符）' });
+  }
+  setSetting('memory_user_md', content.trim());
+  res.json({ ok: true });
 });
 
 // ─── K0 Project Kickoff Pipeline: 拉取待办→拆分→派发→Sprint→回写飞书 ────────

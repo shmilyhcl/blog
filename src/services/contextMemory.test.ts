@@ -48,6 +48,34 @@ describe('contextMemory ledgers', () => {
     expect(block).toContain('【全局记忆 · 用户铁律与偏好】');
     expect(block).toContain('不做平台化');
     expect(block).toContain('【踩坑账本 · 最近（不要重犯）】');
+    // M-C6: decisions header carries newest-wins semantics
+    expect(block).toContain('以时间最新的一条为准');
+  });
+
+  it('dedupes near-duplicate entries on append (M-C6)', async () => {
+    const cm = await import('./contextMemory');
+    const dir = workDir; // shared repo dir — use a distinct card ref
+    const first = cm.appendMemoryLedger(dir, 'card-dup', {
+      lessons: ['微信支付沙箱需要单独的商户号配置'],
+    });
+    expect(first.lessons).toBe(1);
+
+    // Paraphrase of the same lesson → skipped
+    const dup = cm.appendMemoryLedger(dir, 'card-dup2', {
+      lessons: ['微信支付沙箱需要单独商户号配置'],
+    });
+    expect(dup.lessons).toBe(0);
+    expect(dup.skippedDuplicates).toBe(1);
+
+    // Genuinely different lesson → appended
+    const other = cm.appendMemoryLedger(dir, 'card-dup3', {
+      lessons: ['ssh BatchMode 下首次连接需要 accept-new 指纹策略'],
+    });
+    expect(other.lessons).toBe(1);
+    expect(other.skippedDuplicates).toBe(0);
+
+    const proj = cm.readProjectMemory(dir);
+    expect(proj.lessons.match(/商户号/g)?.length).toBe(1);
   });
 
   it('tails ledgers within budget, keeping the most recent lines', async () => {

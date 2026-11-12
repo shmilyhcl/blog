@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import {
   Plus, Columns3, LayoutGrid, FolderGit, Terminal, Globe,
-  Rocket, Link2, Layers, Clock, Maximize2, Minimize2,
+  Rocket, Link2, Layers, Clock, Maximize2, Minimize2, Brain,
   HelpCircle, ChevronLeft, ChevronRight, Flame, Cpu
 } from 'lucide-react';
 import type { Board } from '../../types';
@@ -22,6 +22,7 @@ interface Props {
   onOpenAgentFleet?: () => void;
   onKickoff?: () => void;
   kickoffRunning?: boolean;
+  onOpenMemory?: () => void;
   showSidebar: boolean;
   onToggleSidebar: () => void;
   showTimeline: boolean;
@@ -46,6 +47,7 @@ export default function BoardActivityBar({
   onOpenAgentFleet,
   onKickoff,
   kickoffRunning,
+  onOpenMemory,
   showSidebar,
   onToggleSidebar,
   showTimeline,
@@ -193,6 +195,32 @@ export default function BoardActivityBar({
             {!isExpanded && (
               <span className="absolute left-14 hidden group-hover:flex items-center gap-1.5 bg-slate-900 text-white text-xs px-2 py-1 rounded shadow-lg whitespace-nowrap z-50 pointer-events-none">
                 <span>项目启动流水（拉待办→拆分→派发→回写）</span>
+              </span>
+            )}
+          </button>
+        )}
+
+        {/* Project Memory (三层记忆查看与治理) */}
+        {onOpenMemory && (
+          <button
+            type="button"
+            onClick={onOpenMemory}
+            className={`w-full flex items-center gap-2 rounded-lg py-2 transition-colors cursor-pointer group relative ${
+              isExpanded ? 'px-2.5 text-emerald-700 hover:bg-emerald-50' : 'justify-center text-emerald-600 hover:bg-emerald-50'
+            }`}
+            title="项目记忆：决策/踩坑账本、SOP、全局记忆——查看、编辑与整理"
+          >
+            <div className="relative flex items-center justify-center">
+              <Brain className="w-4 h-4" />
+            </div>
+            {isExpanded && (
+              <div className="flex items-center justify-between flex-1 min-w-0">
+                <span className="text-xs font-medium truncate">项目记忆</span>
+              </div>
+            )}
+            {!isExpanded && (
+              <span className="absolute left-14 hidden group-hover:flex items-center gap-1.5 bg-slate-900 text-white text-xs px-2 py-1 rounded shadow-lg whitespace-nowrap z-50 pointer-events-none">
+                <span>项目记忆（账本/SOP/全局记忆）</span>
               </span>
             )}
           </button>

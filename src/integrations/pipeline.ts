@@ -11,6 +11,8 @@
  *       external source.
  */
 import { Type } from '@google/genai';
+import fs from 'fs';
+import path from 'path';
 import {
   getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
   createChecklistItem, replaceChecklistAndDecompose, recordAcceptanceHistory, getLogs, createLog, getRun, listProjects,
@@ -23,7 +25,7 @@ import { boardDispatchQueue } from '../services/boardDispatchQueue';
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
 import { pushCardUpdateToSource } from './taskSources';
-import { runVerification, getRunCommitSha, getRecentCommits } from '../projectTooling';
+import { runVerification, getRunCommitSha, getRecentCommits, runProjectGitCommand } from '../projectTooling';
 import { notifyFeishu } from './notify';
 
 export interface DecomposeResult {
@@ -592,6 +594,106 @@ async function persistMemoryNotes(card: Card, run: { workingDir?: string | null 
 }
 
 /**
+ * M-C6c: the worker's task-context.md protocol is prompt-enforced, but the
+ * worker may skip it — settlement must not depend on model discipline. When
+ * the card branch has no task-context.md, generate a minimal one from the
+ * card + verdict; when it exists, append the round memory if this round's
+ * summary isn't already recorded. Then commit + push (best-effort), so the
+ * cross-machine handoff always finds the memory ON the branch.
+ */
+export async function ensureTaskContextOnBranch(
+  card: Card,
+  workingDir: string,
+  roundSummary: string,
+  failedNotes: string[]
+): Promise<void> {
+  if (!card.git_branch || !workingDir) return;
+  let previousBranch = '';
+  try {
+    const { runProjectGitCommand } = await import('../projectTooling');
+    // The shared working tree may be on ANY branch right now — this commit
+    // must land on the CARD's branch, so check it out first (remote tip
+    // preferred) and restore the previous branch afterwards.
+    const prev = await runProjectGitCommand(workingDir, 'rev-parse --abbrev-ref HEAD');
+    previousBranch = prev.success ? prev.stdout.trim() : '';
+    const atRemote = await runProjectGitCommand(workingDir, `checkout -B ${card.git_branch} origin/${card.git_branch}`);
+    if (!atRemote.success) {
+      const fresh = await runProjectGitCommand(workingDir, `checkout -B ${card.git_branch}`);
+      if (!fresh.success) return;
+    }
+
+    const file = path.join(workingDir, 'task-context.md');
+    const today = new Date().toISOString().slice(0, 10);
+    const exists = fs.existsSync(file);
+    let body = exists ? fs.readFileSync(file, 'utf8') : '';
+    let changed = false;
+
+    if (!exists) {
+      const decisions = readCardDecisions(workingDir, card.id).map(d => `- ${d}`).join('\n');
+      body = [
+        `# 任务记忆：${card.title}`,
+        '',
+        '## 需求要点',
+        (card.description || '见看板卡片').replace(/\s+/g, ' ').slice(0, 300),
+        '',
+        '## 关键决定',
+        decisions || '- （本轮无明确决策）',
+        '',
+        '## 遗留问题',
+        failedNotes.length > 0 ? failedNotes.map(f => `- ${f}`).join('\n') : '- 无',
+        '',
+        '## 验证方式',
+        `- ${(card as any).verify_command || (Array.isArray(card.acceptance) && card.acceptance[0]) || '见卡片验收标准'}`,
+      ].join('\n');
+      changed = true;
+    }
+    if (roundSummary && !body.includes(roundSummary.slice(0, 60))) {
+      body = `${body.replace(/\s*$/, '')}\n\n## 轮次记忆（${today}${exists ? '' : '，结算自动生成'}）\n- ${roundSummary.slice(0, 300)}\n`;
+      changed = true;
+    }
+    if (!changed) return;
+
+    fs.writeFileSync(file, body);
+    const safe = (s: string) => s.replace(/[&|;`$<>]/g, '');
+    await runProjectGitCommand(workingDir, 'add task-context.md');
+    const commit = await runProjectGitCommand(workingDir, `commit -m ${JSON.stringify(`docs(task-context): 结算自动补任务记忆 [${safe(card.id)}]`)}`);
+    if (commit.success) {
+      await runProjectGitCommand(workingDir, `push -u origin ${safe(card.git_branch)}`);
+      createLog({
+        id: Math.random().toString(36).substring(2, 9),
+        runId: (card as any).agent_run_id || 'settle',
+        sender: 'system',
+        message: `📎 任务记忆已自动${exists ? '追加轮次记忆并' : ''}提交到分支 ${card.git_branch}（跨机接力前情就绪）`,
+        isSafe: true, requiresApproval: false, isApproved: true,
+        timestamp: new Date().toISOString(),
+      });
+    }
+  } catch { /* best effort — memory is an enhancement, never breaks settlement */ }
+  finally {
+    // Restore the shared working tree so concurrent runs are not disturbed.
+    try {
+      if (previousBranch) {
+        const { runProjectGitCommand } = await import('../projectTooling');
+        await runProjectGitCommand(workingDir, `checkout -B ${previousBranch}`);
+      }
+    } catch { /* best effort */ }
+  }
+}
+
+/** Pull this card's decision lines from the project ledger (dedupe-safe). */
+function readCardDecisions(workingDir: string, cardId: string): string[] {
+  try {
+    return contextMemory.readProjectMemory(workingDir)
+      .decisions.split('\n')
+      .filter(l => l.includes(`[${cardId}]`))
+      .map(l => l.replace(/^-\s*\d{4}-\d{2}-\d{2}\s*\[[^\]]*\]\s*/, '').trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Settle a dispatched card after its agent run reached a terminal state:
  * acceptance gate (when criteria exist) → card status → push back to the
  * external task source. Best-effort end to end; never throws.
@@ -630,6 +732,17 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
     // M-C2 记忆提炼落地（轮次记忆/账本/RAG/SOP）——成功与失败轮次都提炼。
     try {
       await persistMemoryNotes(card, run, verdict);
+    } catch { /* best effort */ }
+
+    // M-C6c 任务记忆保障：Worker 忘写 task-context.md 时由代码补齐并提交，
+    // 跨机接力与下游联调始终能在分支上找到前情。
+    try {
+      const ctxDir = getBoard(card.board_id)?.working_dir || run.workingDir;
+      await ensureTaskContextOnBranch(
+        card, ctxDir || '',
+        verdict.memoryNotes?.roundSummary || verdict.summary,
+        verdict.failedCriteria.slice(0, 3)
+      );
     } catch { /* best effort */ }
 
     try {

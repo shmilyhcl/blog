@@ -89,36 +89,82 @@ export interface LedgerAppend {
   decisions?: string[];
 }
 
+/** Extract the comparable text of a ledger line (strip "- date [ref] " prefix). */
+function ledgerEntryText(line: string): string {
+  return line.replace(/^-\s*\d{4}-\d{2}-\d{2}\s*\[[^\]]*\]\s*/, '').trim();
+}
+
+/** Bigram Dice similarity (same trick as the digest dedupe) — 0..1. */
+function bigramDice(a: string, b: string): number {
+  const gram = (s: string) => {
+    const set = new Set<string>();
+    const clean = s.replace(/\s+/g, '');
+    for (let i = 0; i < clean.length - 1; i++) set.add(clean.slice(i, i + 2));
+    return set;
+  };
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+  const ga = gram(a); const gb = gram(b);
+  let overlap = 0;
+  for (const g of ga) if (gb.has(g)) overlap++;
+  return (2 * overlap) / (ga.size + gb.size);
+}
+
+const DEDUPE_THRESHOLD = 0.6;
+
+/**
+ * Returns true when `text` is near-duplicate of any entry already in `body`.
+ * Runs before every append so repeated settle-time extractions (the same
+ * lesson week after week) can't bloat the ledger.
+ */
+export function isLedgerDuplicate(body: string, text: string): boolean {
+  const candidate = ledgerEntryText(text);
+  if (!candidate) return true;
+  return body.split('\n').some(line => {
+    const entry = ledgerEntryText(line.trim());
+    return entry && bigramDice(candidate, entry) >= DEDUPE_THRESHOLD;
+  });
+}
+
 /**
  * Append dated, card-referenced entries to the project ledgers. Files are
- * created on demand; entries are append-only (保留 wrong turns) and capped
- * per call — the ledgers are the project's long-term "定了的事/踩过坑" memory.
+ * created on demand; entries are append-only (保留 wrong turns), deduped by
+ * bigram-Dice similarity against existing entries, and capped per call —
+ * the ledgers are the project's long-term "定了的事/踩过坑" memory.
  */
 export function appendMemoryLedger(
   workingDir: string,
   cardRef: string,
   append: LedgerAppend
-): { lessons: number; decisions: number } {
+): { lessons: number; decisions: number; skippedDuplicates: number } {
   let lessons = 0;
   let decisions = 0;
+  let skippedDuplicates = 0;
+  const ledgerPath = (kind: 'lessons' | 'decisions') => path.join(memoryDir(workingDir), kind === 'lessons' ? 'LESSONS.md' : 'DECISIONS.md');
+  const readLedger = (kind: 'lessons' | 'decisions'): string => {
+    try { return fs.readFileSync(ledgerPath(kind), 'utf8'); } catch { return ''; }
+  };
   try {
     fs.mkdirSync(memoryDir(workingDir), { recursive: true });
     for (const lesson of (append.lessons || []).map(s => String(s).trim()).filter(Boolean).slice(0, 2)) {
+      const body = readLedger('lessons');
+      if (isLedgerDuplicate(body, lesson)) { skippedDuplicates++; continue; }
       fs.appendFileSync(
-        path.join(memoryDir(workingDir), 'LESSONS.md'),
+        ledgerPath('lessons'),
         `- ${today()} [${cardRef}] ${lesson.slice(0, 240)}\n`
       );
       lessons++;
     }
     for (const decision of (append.decisions || []).map(s => String(s).trim()).filter(Boolean).slice(0, 1)) {
+      const body = readLedger('decisions');
+      if (isLedgerDuplicate(body, decision)) { skippedDuplicates++; continue; }
       fs.appendFileSync(
-        path.join(memoryDir(workingDir), 'DECISIONS.md'),
+        ledgerPath('decisions'),
         `- ${today()} [${cardRef}] ${decision.slice(0, 240)}\n`
       );
       decisions++;
     }
   } catch { /* best effort */ }
-  return { lessons, decisions };
+  return { lessons, decisions, skippedDuplicates };
 }
 
 /**
@@ -209,7 +255,7 @@ export function formatMemoryInjection(input: {
   const user = memoryTail(input.user || '', USER_MEMORY_BUDGET);
   if (user) parts.push(`【全局记忆 · 用户铁律与偏好】\n${user}`);
   const decisions = memoryTail(input.decisions || '', DECISIONS_TAIL_BUDGET);
-  if (decisions) parts.push(`【决策账本 · 最近（定了的事不问第二遍）】\n${decisions}`);
+  if (decisions) parts.push(`【决策账本 · 最近（定了的事不问第二遍；若新旧条目冲突，以时间最新的一条为准）】\n${decisions}`);
   const lessons = memoryTail(input.lessons || '', LESSONS_TAIL_BUDGET);
   if (lessons) parts.push(`【踩坑账本 · 最近（不要重犯）】\n${lessons}`);
   if (input.skillsIndex?.length) {

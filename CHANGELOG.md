@@ -7,6 +7,7 @@
 
 ## 2026-11-12 — 发行中心提示与排障引导完善
 
+- **M-C6 记忆治理**：①账本追加前 bigram-Dice 去重（阈值 0.6，同类教训不再重复膨胀）；②「整理账本」手动按钮（memoryConsolidation：LLM 合并重复/退役被推翻决策并标注取代来源，代码确定性重建格式，.bak 备份，LLM 失败 fail-closed 原样保留）；③活动栏「🧠 项目记忆」面板（L3 全局记忆编辑 + L2 双账本只读 + SOP 索引；`GET/PUT /api/boards/:id/memory*`、`POST .../memory/consolidate`）；④结算校验卡分支 task-context.md：Worker 忘写时由代码从卡片+提炼自动生成/追加并 commit（先切卡分支完成后恢复工作树），跨机接力前情不再依赖模型自觉；⑤决策注入标注「新旧冲突以最新为准」。测试 +4 例（去重/整理三态/settle 全链含分支自动补），全量 **476/476**
 - 发行中心扫描区新增**「接入新机器？三步接入 + 常见报错排查」折叠指引**：裸机到舰队的标准路径（开 SSH → ssh-copy-id 免密 → 扫描/安装/注册）+ 8 类真实踩坑对照（Connection refused/Permission denied/Host key/timed out/扫描为空/npm not found/EACCES/404）
 - **安装端点失败返回分类建议**（`hint` 字段）：公钥未授权/EACCES npm 权限/目标机无 Node/SSH 未开/指纹冲突/镜像源缺包，UI toast 直接带「建议：…」
 - **probe 消息可行动化**：「本机未检测到可执行文件 X」→ 追加「可到发现区一键安装」；远端缺命令 → 指向扫描远程安装；SSH 连接失败按类别追加处置建议（公钥/服务未开/指纹/网络）

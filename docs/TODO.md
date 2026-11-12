@@ -25,6 +25,7 @@
   - [x] 就绪门「主动但不盲目」（2026-11-11）：批量评估上下文→不清晰置 waiting+问题写评论+飞书、绝不派发；评论渐进积累、下轮自动复核 ready 自动继续；卡片详情「重新评估上下文」；fail-open；`readinessGate` 测试 +6 例
   - [x] 飞书评论自动回流（2026-11-11）：同步后拉取 task-v2 评论 + `POST /api/feishu/comments` 接收端点，author+content 去重，waiting 卡收补充只提示不烧 LLM；`feishuCommentFlow` 测试 +6 例（全量 465/465）
   - [x] 上下文/记忆体系设计成文（docs/context-memory-design.md）：调研 DSH/Manus/Hermes/Letta → 三层记忆（L1 任务记忆放卡分支 / L2 决策+踩坑账本 / L3 USER.md）+ 预算 Spill + 结算提炼；分期 M-C1~C5 待实施
+  - [x] M-C6 记忆治理（2026-11-12）：账本 Dice 去重 / 整理账本（.bak+fail-closed）/ 项目记忆面板 / task-context 结算自动补 / 决策「以最新为准」；测试 476/476
   - [x] M-C1~C5 全量实施（2026-11-11）：task-context.md 上分支+读回注入；DECISIONS/LESSONS 账本+同调用提炼+RAG 入库；memory_user_md 全局记忆；分段预算+onSpill 评论外置；agentRunner 重述目标；SOP 经验习得；测试 +7 例（全量 472/472）
   - [x] 角色分工·生命周期·异常处置矩阵成文（docs/agent-lifecycle-roles.md）：三主体（开发助手/Worker/代码编排层）× 十阶段 × 23 类异常（17 类已实现，E6/E8 等 M5 项待建）；E11 补齐 push 失败飞书提醒（2026-11-11）
   - 调研表（claude/codex/gemini/qwen/dsh/codebuddy/hermes/trae 无头调用与额度读取）见计划文档 §0
