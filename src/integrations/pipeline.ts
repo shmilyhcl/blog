@@ -737,6 +737,9 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         // marked isSafe=false (review flag), so isSafe alone would block
         // every retry. Only the explicit danger-marker message counts.
         const dangerInLogs = getLogs(runId).some(l => String(l.message || '').includes('危险操作标记'));
+        // 凭据/配置类失败换机重试毫无意义（同凭据体系换哪台都 401）——直接升级人工。
+        const credentialInLogs = getLogs(runId).some(l =>
+          /401|invalid access token|token expired|unauthorized|authentication failed/i.test(String(l.message || '')));
         const failedCount = getCardFailedRunCount(cardId);
         const firstFailure = failedCount <= 1;
         if (dangerInLogs) {
@@ -747,6 +750,20 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
             isSafe: true, requiresApproval: false, isApproved: true,
             timestamp: new Date().toISOString(),
           });
+        } else if (credentialInLogs) {
+          addFleetEvent('e8_credential', `凭据/配置类失败，不换机重试：${card.title}`, '同凭据体系换机无意义——更新节点凭据后重新派发', card.id, card.board_id);
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId, sender: 'system',
+            message: '🔑 凭据/配置类失败（401/token/认证）——换机重试无意义，等待人工更新凭据后重新派发。',
+            isSafe: true, requiresApproval: false, isApproved: true,
+            timestamp: new Date().toISOString(),
+          });
+          void notifyFeishu(`🔑 凭据过期需人工处理：${card.title}`, [
+            `**卡片:** ${card.title}`,
+            '**原因:** 认证/凭据类失败（401/token expired）',
+            '换机重试无意义（同凭据体系）——请在节点机器上更新凭据后重新派发。',
+          ], { success: false });
         } else if (firstFailure) {
           const activeMap = boardDispatchQueue.getActiveNodeCountsMap();
           const selection = selectBestNodeForCard(

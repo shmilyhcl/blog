@@ -82,7 +82,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [assignedNodeId, setAssignedNodeId] = useState<string>(card.assigned_node_id || 'auto');
   const [gitBranch, setGitBranch] = useState<string>(card.git_branch || '');
   const [deployCommand, setDeployCommand] = useState<string>(card.deploy_command || '');
-  const [deployTargets, setDeployTargets] = useState<Array<{ node_id: string; working_dir?: string | null; command?: string | null }>>(
+  const [deployTargets, setDeployTargets] = useState<Array<{ node_id: string; working_dir?: string | null; command?: string | null; check?: string | null }>>(
     Array.isArray(card.deploy_targets) ? card.deploy_targets : []
   );
   const [deployRunning, setDeployRunning] = useState(false);
@@ -110,7 +110,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [copiedReport, setCopiedReport] = useState(false);
 
   // Deploy Matrix (部署矩阵): per-machine deploy steps, saved as deploy_targets
-  const saveDeployTargets = async (next: Array<{ node_id: string; working_dir?: string | null; command?: string | null }>) => {
+  const saveDeployTargets = async (next: Array<{ node_id: string; working_dir?: string | null; command?: string | null; check?: string | null }>) => {
     setDeployTargets(next);
     await onSave({ deploy_targets: next.length > 0 ? next : null });
   };
@@ -132,6 +132,41 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
       showToast(`部署请求失败: ${e?.message || e}`, 'error');
     } finally {
       setDeployRunning(false);
+    }
+  };
+
+  // 人工终审驳回：打回 todo + 注入未达标项（进下轮目标提示）+ 记录驳回评论 + 立即重派
+  const [rejecting, setRejecting] = useState(false);
+  const rejectAndRedispatch = async () => {
+    const ok = await confirmDialog({
+      title: '人工终审驳回',
+      message: '卡片将打回 todo，「人工驳回」作为未达标项注入下轮目标提示（优先处理），并记录驳回评论后立即重新派发。',
+      confirmText: '驳回并重派',
+    });
+    if (!ok) return;
+    setRejecting(true);
+    try {
+      await onSave({
+        status: 'todo',
+        agent_status: 'idle',
+        agent_summary: '人工终审驳回：请对照驳回评论修正后重新交付',
+        acceptance_results: [
+          ...(Array.isArray(card.acceptance_results) ? card.acceptance_results : []),
+          { criterion: '人工终审：驳回（原因见驳回评论）', passed: false, reason: '人工终审驳回' },
+        ],
+      });
+      await fetch(`/api/boards/${board.id}/cards/${card.id}/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ author: '用户', content: '人工终审驳回——请在此补充具体驳回原因（将随卡片进入下一轮）。' }),
+      });
+      await dispatch(executor, workingDirDraft || null, assignedNodeId);
+      showToast('已驳回并重新派发；驳回项已注入下轮目标提示', 'success');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`驳回失败: ${e?.message || e}`, 'error');
+    } finally {
+      setRejecting(false);
     }
   };
 
@@ -1687,6 +1722,23 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                 </div>
               )}
 
+              {card.status === 'done' && (
+                <div className="mt-2.5 flex items-center justify-between rounded-lg border border-orange-200 bg-orange-50 px-2.5 py-1.5">
+                  <span className="text-[11px] text-orange-800">
+                    已交付——若不满意可人工终审驳回（打回重派，驳回项自动注入下轮目标提示）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void rejectAndRedispatch()}
+                    disabled={rejecting}
+                    className="shrink-0 text-[11px] px-2 py-0.5 rounded border border-orange-400 text-orange-800 bg-white hover:bg-orange-100 disabled:opacity-50 cursor-pointer flex items-center gap-1 font-medium"
+                  >
+                    {rejecting ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
+                    驳回重派
+                  </button>
+                </div>
+              )}
+
               {/* Deploy Matrix: per-machine deploy targets */}
               <div className="mt-2.5 pt-2.5 border-t border-slate-100">
                 <div className="flex items-center justify-between flex-wrap gap-1.5 mb-1.5">
@@ -1751,6 +1803,14 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                           onBlur={() => void saveDeployTargets(deployTargets)}
                           placeholder="部署命令（空=回退 Deploy Command）"
                           className="flex-1 min-w-0 text-[11px] font-mono border border-slate-300 rounded px-1.5 py-1 bg-white"
+                        />
+                        <input
+                          value={t.check || ''}
+                          onChange={e => setDeployTargets(prev => prev.map((tt, j) => (j === i ? { ...tt, check: e.target.value } : tt)))}
+                          onBlur={() => void saveDeployTargets(deployTargets)}
+                          placeholder="健康检查（可选，如 curl -fsS localhost:3000/api/health）"
+                          className="flex-1 min-w-0 text-[11px] font-mono border border-slate-300 rounded px-1.5 py-1 bg-white"
+                          title="部署命令成功后执行；失败则该目标判失败（防'命令绿了服务挂了'）"
                         />
                         <button
                           type="button"

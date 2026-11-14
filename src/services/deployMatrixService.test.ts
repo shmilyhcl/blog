@@ -64,6 +64,27 @@ describe('deployMatrixService.executeDeployTargets', () => {
     expect(matrixComment.content).toContain('1/2 台成功');
   });
 
+  it('runs post-deploy health check and fails the target when check fails', async () => {
+    const node = sqlite.createAgentNode({
+      id: 'deploy-check', name: 'Check Box', transport: 'local',
+      executor: 'claude', roles: ['deploy'],
+    });
+    const boardId = sqlite.createBoard({ title: 'Check Board', agent_type: 'claude', working_dir: tmpDir });
+    const cardId = sqlite.createCard({
+      board_id: boardId,
+      title: '带健康检查的上限卡',
+      deploy_targets: [
+        { node_id: node.id, working_dir: tmpDir, command: 'echo deployed', check: 'exit 1' },
+        { node_id: node.id, working_dir: tmpDir, command: 'echo deployed-ok', check: 'true' },
+      ],
+    });
+
+    const results = await deployMatrix.executeDeployTargets(sqlite.getCard(cardId), tmpDir);
+    expect(results[0].success).toBe(false); // 命令绿了但健康检查失败
+    expect(results[0].output).toContain('健康检查失败');
+    expect(results[1].success).toBe(true); // 健康检查通过
+  });
+
   it('degrades gracefully when a target references a missing node or has no command', async () => {
     const boardId = sqlite.createBoard({ title: 'Deploy Board 2', agent_type: 'claude', working_dir: tmpDir });
     const cardId = sqlite.createCard({

@@ -25,6 +25,8 @@ export interface DeployTargetInput {
   node_id: string;
   working_dir?: string | null;
   command?: string | null;
+  /** 部署后健康检查：命令成功后执行，失败则整个目标判失败（防"命令绿了服务挂了"）。 */
+  check?: string | null;
 }
 
 interface CommandOutcome {
@@ -124,9 +126,36 @@ export async function executeDeployTargets(
       outcome = await runCommand('sh', ['-c', command], dir, 600);
     }
 
+    let success = outcome.exitCode === 0;
+    let finalOutput = outcome.output;
+
+    // 部署后健康检查：命令成功但服务没起来是经典事故——check 失败即目标失败。
+    const check = (target.check || '').trim();
+    if (success && check) {
+      let checkOutcome: CommandOutcome;
+      if (node.transport === 'ssh') {
+        const dir = (target.working_dir || node.remote_working_dir || '.').trim();
+        const argv: string[] = [
+          '-o', 'BatchMode=yes',
+          '-o', 'ConnectTimeout=10',
+          '-o', 'StrictHostKeyChecking=accept-new',
+          '-p', String(node.ssh_port || 22),
+        ];
+        if (node.ssh_options?.trim()) argv.push(...node.ssh_options.trim().split(/\s+/));
+        argv.push(node.host, `cd ${JSON.stringify(dir)} 2>/dev/null || true; (${check})`);
+        checkOutcome = await runCommand('ssh', argv, process.cwd(), 60);
+      } else {
+        const dir = (target.working_dir || fallbackLocalDir || process.cwd()).trim();
+        checkOutcome = await runCommand('sh', ['-c', check], dir, 60);
+      }
+      if (checkOutcome.exitCode !== 0) {
+        success = false;
+        finalOutput = `${finalOutput}\n[健康检查失败（exit ${checkOutcome.exitCode}）] ${checkOutcome.output.slice(-300)}`;
+      }
+    }
+
     const durationMs = Date.now() - started;
-    const success = outcome.exitCode === 0;
-    results.push({ node_id: node.id, node_name: node.name, command, success, output: outcome.output, durationMs });
+    results.push({ node_id: node.id, node_name: node.name, command, success, output: finalOutput, durationMs });
   }
 
   // Record results on the card (comment — visible without extra schema) + Feishu.

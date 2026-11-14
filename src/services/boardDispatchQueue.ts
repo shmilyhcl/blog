@@ -212,6 +212,19 @@ class BoardDispatchQueueManager {
    */
   public async processNextInQueue(): Promise<void> {
     const maxConcurrency = this.getMaxConcurrency();
+    // 优先级消费：卡片 priority 高者插队（同优先级保持入队 FIFO）。
+    if (this.queue.length > 1) {
+      const originalIndex = new Map(this.queue.map((q, i) => [q.cardId, i]));
+      const prioOf = (cardId: string): number => {
+        try { return getCard(cardId)?.priority ?? 0; } catch { return 0; }
+      };
+      this.queue.sort((x, y) => {
+        const px = prioOf(x.cardId);
+        const py = prioOf(y.cardId);
+        if (px !== py) return py - px;
+        return (originalIndex.get(x.cardId) ?? 0) - (originalIndex.get(y.cardId) ?? 0);
+      });
+    }
     while (this.activeCardIds.size < maxConcurrency && this.queue.length > 0) {
       const nextItem = this.queue.shift();
       if (!nextItem) break;

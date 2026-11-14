@@ -312,7 +312,7 @@ export interface Card {
   git_branch?: string | null;
   deploy_command?: string | null;
   /** Deploy Matrix: per-machine deploy steps executed after acceptance. */
-  deploy_targets?: Array<{ node_id: string; working_dir?: string | null; command?: string | null }> | null;
+  deploy_targets?: Array<{ node_id: string; working_dir?: string | null; command?: string | null; check?: string | null }> | null;
   /** Readiness gate: 'waiting' = context insufficient, questions pending user input. */
   clarify_state?: 'none' | 'waiting' | null;
   /** Concrete questions the dev-assistant needs answered before starting. */

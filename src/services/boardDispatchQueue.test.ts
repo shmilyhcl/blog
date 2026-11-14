@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { boardDispatchQueue, QueuedDispatchItem } from './boardDispatchQueue';
+import * as sqliteMock from '../db/sqlite';
 
 // Mock sqlite
 vi.mock('../db/sqlite', () => {
@@ -113,5 +114,39 @@ describe('B1: Board Dispatch Queue & Concurrency / Budget Gate', () => {
     // Reset settings & cost
     __settings.delete('board_daily_budget_usd');
     __setCost(0);
+  });
+});
+
+describe('priority-first queue consumption (顺手度包①)', () => {
+  it('higher-priority cards jump the queue; FIFO within same priority', async () => {
+    boardDispatchQueue._resetForTest();
+    const store = (sqliteMock as any).__store as Map<string, any>;
+    const settings = (sqliteMock as any).__settings as Map<string, string>;
+    settings.set('board_max_concurrency', '1');
+
+    const order: string[] = [];
+    boardDispatchQueue.setExecutor(async (item) => {
+      order.push(item.cardId);
+      return { runId: `run-${item.cardId}`, executor: item.executor };
+    });
+
+    // seed cards with priorities
+    store.set('c-low', { id: 'c-low', title: 'low', priority: 0, agent_status: 'idle' });
+    store.set('c-mid', { id: 'c-mid', title: 'mid', priority: 2, agent_status: 'idle' });
+    store.set('c-high', { id: 'c-high', title: 'high', priority: 5, agent_status: 'idle' });
+
+    // first dispatch takes the only slot immediately
+    await boardDispatchQueue.enqueueOrDispatch({ boardId: 'b', cardId: 'c-low', executor: 'claude' });
+    expect(order).toEqual(['c-low']);
+
+    // two queued: mid enqueued first, but high jumps ahead
+    await boardDispatchQueue.enqueueOrDispatch({ boardId: 'b', cardId: 'c-mid', executor: 'claude' });
+    await boardDispatchQueue.enqueueOrDispatch({ boardId: 'b', cardId: 'c-high', executor: 'claude' });
+
+    // free the slot → queue processes by priority (high jumps over mid)
+    await boardDispatchQueue.notifyDispatchFinished('c-low');
+    expect(order).toEqual(['c-low', 'c-high']);
+    await boardDispatchQueue.notifyDispatchFinished('c-high');
+    expect(order).toEqual(['c-low', 'c-high', 'c-mid']);
   });
 });

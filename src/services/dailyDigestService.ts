@@ -19,7 +19,7 @@
  * Each digest fires at most once per local day; the scheduler ticks every
  * minute and never throws.
  */
-import { getSetting, setSetting, listBoards, listCards, checkCardDependencies } from '../db/sqlite';
+import { getSetting, setSetting, listBoards, listCards, checkCardDependencies, listAgentNodes, listFleetEvents } from '../db/sqlite';
 import { notifyFeishu } from '../integrations/notify';
 import { getTrendingItems, TRENDING_PLATFORMS, TrendingItem } from './trendingService';
 
@@ -137,12 +137,50 @@ export async function buildTrendingDigestLines(): Promise<string[]> {
   return lines;
 }
 
+/**
+ * 舰队日报（24h）——晨报尾部并入：昨日交付/进行中/等待澄清、异常处理计数、
+ * 各节点额度余量。数据纯 sqlite 查询，不烧 LLM；失败静默（晨报主体不受影响）。
+ */
+async function buildFleetDigestLines(): Promise<string[]> {
+  try {
+    const dayAgo = Date.now() - 24 * 3600 * 1000;
+    let done24 = 0; let running = 0; let waiting = 0;
+    for (const b of listBoards()) {
+      for (const c of listCards(b.id)) {
+        if (c.status === 'done' && c.updated_at && Date.parse(c.updated_at) > dayAgo) done24++;
+        if (c.agent_status === 'running') running++;
+        if (c.clarify_state === 'waiting') waiting++;
+      }
+    }
+    const events = listFleetEvents(30).filter(e => Date.parse(e.created_at) > dayAgo);
+    const retryCount = events.filter(e => e.kind === 'e8_retry').length;
+    const stallCount = events.filter(e => e.kind === 'watchdog_stall').length;
+    const waitCount = events.filter(e => e.kind === 'clarify_wait').length;
+    const quotaLines = listAgentNodes()
+      .filter(n => n.transport === 'ssh' || n.daily_max_cost_usd > 0)
+      .slice(0, 3)
+      .map(n => {
+        const rem = n.daily_max_cost_usd > 0 ? `剩余 $${Math.max(0, n.daily_max_cost_usd - n.used_cost_usd_today).toFixed(2)}` : '额度不限';
+        return `- ${n.name}：${n.status === 'online' ? '🟢' : '⛔'} ${rem}（今日 ${n.used_runs_today} 次派发）`;
+      });
+    if (done24 === 0 && running === 0 && waiting === 0 && events.length === 0) return [];
+    const lines = ['**🚢 舰队日报（24h）**', `- 已交付 ${done24} 张 · 进行中 ${running} · 等待澄清 ${waiting}`];
+    if (retryCount || stallCount || waitCount) lines.push(`- 异常处理：换机重试 ${retryCount} · 停滞告警 ${stallCount} · 新增待澄清 ${waitCount}`);
+    lines.push(...quotaLines);
+    return lines;
+  } catch {
+    return [];
+  }
+}
+
 export async function sendTrendingDigest(force = false, now: Date = new Date()): Promise<TrendingDigestResult> {
   if (!force && getSetting('trending_digest_enabled', '') !== '1') {
     return { ok: false, reason: 'disabled' };
   }
   try {
-    const lines = await buildTrendingDigestLines();
+    const digestLines = await buildTrendingDigestLines();
+    const fleetLines = await buildFleetDigestLines();
+    const lines = [...digestLines, ...(fleetLines.length > 0 ? ['', ...fleetLines] : [])];
     if (lines.length === 0) return { ok: false, reason: 'no items' };
     const sent = await notifyFeishu('📰 信息源晨报', lines, { success: true });
     // Record against the scheduler's tick time, not the wall clock — the

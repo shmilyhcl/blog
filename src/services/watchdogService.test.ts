@@ -214,6 +214,37 @@ describe('E8 one-shot machine-switch retry on run failure (M5)', () => {
     await pipeline.settleDispatchedCard(cardId2, 'run-e8-d');
     expect(dispatched.length).toBe(before);
   });
+
+  it('never machine-switch-retries credential/config failures (401/token)', async () => {
+    const pipeline = await import('../integrations/pipeline');
+    const dispatched: any[] = [];
+    queueMod.boardDispatchQueue.setExecutor(async (task: any) => {
+      dispatched.push(task);
+      return { runId: `run-cred-${dispatched.length}`, executor: task.executor, nodeId: task.nodeId };
+    });
+
+    const a = sqlite.createAgentNode({ id: 'cred-a', name: 'CredA', transport: 'local', executor: 'claude', roles: ['backend'], daily_max_runs: 50 });
+    sqlite.createAgentNode({ id: 'cred-b', name: 'CredB', transport: 'local', executor: 'claude', roles: ['backend'], daily_max_runs: 50 });
+    const boardId = sqlite.createBoard({ title: 'Cred', agent_type: 'claude', working_dir: tmpDir });
+    const cardId = sqlite.createCard({ board_id: boardId, title: '凭据过期卡', status: 'in_progress', agent_role: 'backend' });
+
+    sqlite.createRun({
+      id: 'run-cred-1', agentType: 'claude-developer', targetGoal: 'go', status: 'failed',
+      maxTime: 60, maxTokens: 0, maxChats: 0, currentTokens: 0, currentChats: 1,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      card_id: cardId, node_id: a.id,
+    } as any);
+    sqlite.createLog({
+      id: 'cred-log', runId: 'run-cred-1', sender: 'error',
+      message: 'Failed to authenticate. API Error: 401 invalid access token or token expired',
+      isSafe: true, requiresApproval: false, isApproved: true, timestamp: new Date().toISOString(),
+    });
+
+    await pipeline.settleDispatchedCard(cardId, 'run-cred-1');
+    // 换机重试无意义（同凭据体系）——不应派发，应升级人工
+    expect(dispatched).toHaveLength(0);
+    expect(sqlite.getCard(cardId).agent_summary).not.toContain('换机重试');
+  });
 });
 
 describe('probe db state (temp)', () => {
