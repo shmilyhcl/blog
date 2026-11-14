@@ -1491,6 +1491,22 @@ router.put('/:boardId/memory/user', (req, res) => {
   res.json({ ok: true });
 });
 
+// ─── ⑥ 拆解确认闸：确认后派发就绪子任务 ────────────────────────────────────
+
+router.post('/:boardId/cards/:id/dispatch-children', async (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  try {
+    const { confirmDispatchChildren } = await import('../services/projectKickoffService');
+    const result = await confirmDispatchChildren(req.params.boardId, req.params.id);
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '确认派发失败' });
+  }
+});
+
 // ─── K0 Project Kickoff Pipeline: 拉取待办→拆分→派发→Sprint→回写飞书 ────────
 
 router.post('/:boardId/kickoff', async (req, res) => {

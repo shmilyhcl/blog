@@ -220,6 +220,33 @@ describe('projectKickoffService.runProjectKickoff', () => {
     expect(card.agent_summary).toContain('解除等待');
   });
 
+  it('parks decomposed cards for confirmation when the gate is on (⑥)', async () => {
+    sqlite.createAgentNode({
+      id: 'gate-node', name: 'Gate Worker', transport: 'local',
+      executor: 'claude', roles: ['general'], daily_max_runs: 50,
+    });
+    const boardId = sqlite.createBoard({ title: 'Gate Board', agent_type: 'claude', working_dir: tmpDir });
+    const cardId = sqlite.createCard({ board_id: boardId, title: '修复登录页报错', status: 'todo' });
+
+    sqlite.setSetting && sqlite.setSetting('kickoff_confirm_decompose', '1');
+    llmState.gateRespond = JSON.stringify({ assessments: [{ cardId, ready: true, missing: [], questions: [] }] });
+    llmState.singleRespond = JSON.stringify({ todos: ['修'], acceptance: ['修好'], plan: 'p', verifyCommand: null });
+
+    const result = await kickoff.runProjectKickoff(boardId, { mode: 'single' });
+
+    // 拆解完成但不派发，父卡标「拆解待确认」
+    expect(result.dispatchedCardIds).toHaveLength(0);
+    const card = sqlite.getCard(cardId);
+    expect(card.agent_summary).toContain('拆解待确认');
+    expect(result.items[0].dispatchedCardIds).toHaveLength(0);
+
+    // 确认后派发
+    const { confirmDispatchChildren } = kickoff as any;
+    const confirmed = await confirmDispatchChildren(boardId, cardId);
+    expect(confirmed.dispatchedCardIds).toContain(cardId);
+    expect(sqlite.getCard(cardId).agent_summary).toContain('拆解已确认');
+  });
+
   it('completes the sprint automatically when its last card is done', () => {    const boardId = sqlite.createBoard({ title: 'K0 Sprint Board', agent_type: 'claude', working_dir: tmpDir });
     const { id: sprintId } = sprintService.ensureActiveSprint(boardId);
     // createCard returns the id string directly

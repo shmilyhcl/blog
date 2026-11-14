@@ -12,7 +12,7 @@
  * (`kickoff_max_decompose`, default 5), and the node pool is always scoped
  * to the board's enabled_node_ids ("可能是部分节点" is board-level config).
  */
-import { getBoard, listCards, updateCard, getSetting, listCardComments, addFleetEvent } from '../db/sqlite';
+import { getBoard, getCard, listCards, updateCard, updateCardAgent, getSetting, listCardComments, addFleetEvent, checkCardDependencies, listAgentNodes } from '../db/sqlite';
 import { syncAllBoardSources } from '../integrations/taskSources';
 import { decomposeCard, decomposeCardToSubCards } from '../integrations/pipeline';
 import { boardDispatchQueue } from './boardDispatchQueue';
@@ -147,25 +147,42 @@ export async function runProjectKickoff(
       ? (MULTI_HINT.test(text) ? 'multi' : 'single')
       : opts.mode;
 
+    // M-C6+/⑥ 拆解确认闸：设置开启时，拆完不派发——父卡标「拆解待确认」，
+    // 飞书发预览，用户在看板卡片「确认拆解并派发」后才进队列（不盲目延伸到拆分质量）。
+    const confirmGate = getSetting('kickoff_confirm_decompose', '') === '1';
     try {
       if (mode === 'multi') {
-        const r = await decomposeCardToSubCards(boardId, card.id, { autoDispatchReady: true });
+        const r = await decomposeCardToSubCards(boardId, card.id, { autoDispatchReady: !confirmGate });
+        if (confirmGate) {
+          updateCardAgent(card.id, {
+            agent_summary: `🔬 拆解待确认——已生成 ${r.createdCards.length} 张子卡（${r.createdCards.map(c => c.agent_role).join('/')}），确认后自动派发就绪任务`,
+          });
+          addFleetEvent('kickoff_confirm_gate', `拆解待确认：${card.title}`, `${r.createdCards.length} 张子卡待确认派发`, card.id, boardId);
+        }
         items.push({
           cardId: card.id,
           title: card.title,
           mode,
           subCardIds: r.createdCards.map(c => c.id),
-          dispatchedCardIds: r.autoDispatchedCardIds,
+          dispatchedCardIds: confirmGate ? [] : r.autoDispatchedCardIds,
         });
       } else {
         await decomposeCard(boardId, card.id);
-        await boardDispatchQueue.enqueueOrDispatch({
-          boardId,
-          cardId: card.id,
-          executor: 'claude',
-          nodeId: 'auto',
-        });
-        items.push({ cardId: card.id, title: card.title, mode, dispatchedCardIds: [card.id] });
+        if (confirmGate) {
+          updateCardAgent(card.id, {
+            agent_summary: '🔬 拆解待确认——单卡拆解完成，确认后自动派发',
+          });
+          addFleetEvent('kickoff_confirm_gate', `拆解待确认：${card.title}`, '单卡拆解完成，待确认派发', card.id, boardId);
+          items.push({ cardId: card.id, title: card.title, mode, dispatchedCardIds: [] });
+        } else {
+          await boardDispatchQueue.enqueueOrDispatch({
+            boardId,
+            cardId: card.id,
+            executor: 'claude',
+            nodeId: 'auto',
+          });
+          items.push({ cardId: card.id, title: card.title, mode, dispatchedCardIds: [card.id] });
+        }
       }
     } catch (e: any) {
       items.push({ cardId: card.id, title: card.title, mode, error: String(e?.message || e).slice(0, 200) });
@@ -192,6 +209,9 @@ export async function runProjectKickoff(
     ...(waitingItems.length > 0
       ? [`**等待澄清:** ${waitingItems.length} 张上下文不足未派发（累计），其中新进入等待 ${waitingItems.filter(w => w.newlyWaiting).length} 张：`, ...waitingLines]
       : []),
+    ...(items.some(i => i.mode !== undefined && !i.dispatchedCardIds?.length && !i.error) && getSetting('kickoff_confirm_decompose', '') === '1'
+      ? ['**拆解待确认:** 确认闸开启——到对应卡片详情点「确认拆解并派发」后才开始执行']
+      : []),
     `**Sprint:** ${sprint.created ? '新建并激活' : '沿用活跃'} ${sprint.id}`,
     ...notes.map(n => `- ${n}`),
     ...(waitingItems.length > 0 ? ['——在对应卡片评论区补充信息后，将自动复核并继续。'] : []),
@@ -208,4 +228,49 @@ export async function runProjectKickoff(
     items,
     notes,
   };
+}
+
+/**
+ * ⑥ 确认拆解：dispatch every ready sub-card of a gated parent (or the card
+ * itself when single-card decompose produced no children). Ready = deps all
+ * done + still idle in backlog/todo — qa/deploy children stay parked until
+ * their DAG unlocks them via advanceDependentCards.
+ */
+export async function confirmDispatchChildren(boardId: string, cardId: string): Promise<{
+  dispatchedCardIds: string[]; pendingCardIds: string[];
+}> {
+  const parent = getBoard(boardId) ? getCard(cardId) : undefined;
+  if (!parent) throw new Error('卡片不存在');
+
+  const all = listCards(boardId);
+  const children = all.filter(c => c.parent_card_id === cardId);
+  const targets = children.length > 0 ? children : [parent];
+
+  const dispatchedCardIds: string[] = [];
+  const pendingCardIds: string[] = [];
+
+  for (const t of targets) {
+    if (!['backlog', 'todo'].includes(t.status) || (t.agent_status || 'idle') !== 'idle') continue;
+    const dep = checkCardDependencies(t.id);
+    if (dep.blocked) { pendingCardIds.push(t.id); continue; }
+    let executor = 'claude';
+    try {
+      const { selectBestNodeForCard } = await import('./agentFleetService');
+      const sel = selectBestNodeForCard({ ...t, board_id: boardId }, t.assigned_node_id || 'auto', boardDispatchQueue.getActiveNodeCountsMap());
+      executor = sel.node.executor;
+    } catch { /* fallback executor */ }
+    try {
+      await boardDispatchQueue.enqueueOrDispatch({ boardId, cardId: t.id, executor, nodeId: t.assigned_node_id || 'auto' });
+      dispatchedCardIds.push(t.id);
+    } catch { pendingCardIds.push(t.id); }
+  }
+
+  updateCardAgent(cardId, {
+    agent_summary: dispatchedCardIds.length > 0
+      ? `✅ 拆解已确认：${dispatchedCardIds.length} 张任务派发${pendingCardIds.length > 0 ? `，${pendingCardIds.length} 张等依赖就绪后由 DAG 自动推进` : ''}`
+      : `🔬 拆解已确认：就绪任务均被 DAG 依赖挡住（${pendingCardIds.length} 张），将由事件驱动自动推进`,
+  });
+  addFleetEvent('kickoff_confirmed', `拆解确认：派发 ${dispatchedCardIds.length} 张`, pendingCardIds.length > 0 ? `依赖挡住 ${pendingCardIds.length} 张` : undefined, cardId, boardId);
+
+  return { dispatchedCardIds, pendingCardIds };
 }

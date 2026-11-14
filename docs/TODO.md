@@ -19,6 +19,7 @@
   - [x] M2 发现/注册 vs 使用分层（executor 统一注册表 + 本机/SSH 扫描发现端点 + 发行中心候选区 + 删除项目内死组件 AgentFleetModal）（2026-11-10）
   - [x] M3 联调编排器（integrationOrchestrator：派发前确定性 merge 上游分支，冲突拦截+飞书）（2026-11-10）
   - [x] M4 部署矩阵（deploy_targets 字段 + deployMatrixService 逐机执行 + deploy_requires_approval 审批门 + 卡片详情 UI）（2026-11-10）
+  - [x] 顺手度包+⑥⑦（2026-11-14）：队列优先级消费 / E8 凭据类失败不换机重试 / 部署后健康检查（check 字段）/ 人工终审驳回一键重派 / 晨报舰队日报 / 拆解确认闸（kickoff_confirm_decompose）/ AI 会话转卡片；测试 487/487
   - [x] M5.5 收尾批（2026-11-13）：真环境验证（4 个真问题修复：Node 缺失/E8 误判/probe/超时；阻塞=目标机凭据 401 待用户重登）/ 结算互斥锁 gitTreeMutex / K0 定时触发（kickoff_auto_*）/ 部署审批卡片自动发（回调闭环需飞书应用回调服务器=已知边界）/ 舰队事件流 fleet_events+UI（自主行为审计）
   - [x] M5 心跳/真实额度回流（ccusage+usage-sync 端点+auto 开关）/ 分角色画像 node_role_stats（评分+徽章胜率）/ Watchdog 巡检（停滞检测+换机重试上限1次）（2026-11-12，测试 483/483）
   - [ ] M6 可选：进行中卡片追加消息下轮注入；内网机器轮询接单脚本

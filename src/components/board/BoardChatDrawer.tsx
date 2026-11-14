@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
+import { ArrowUpRight } from 'lucide-react';
 import { MessageSquare, X, Send, Trash2, Loader2, ChevronDown, ChevronUp, Plus, Bot, BookOpen, Save } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -18,12 +19,56 @@ interface ModelMessage {
 
 export default function BoardChatDrawer({ boardId }: Props) {
   const [open, setOpen] = useState(false);
+  const [converting, setConverting] = useState(false);
   const [draft, setDraft] = useState('');
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const stickToBottomRef = useRef(true);
   const { messages, sessionId, isRunning, send, clear, newSession } = useBoardChat(boardId);
+
+  // ⑦ 会话转卡片：把当前对话提炼成待办卡片（标题=最后一条用户消息，描述=对话摘要）
+  const convertLastExchangeToCard = async () => {
+    const conv = messages.filter(m => m.role !== 'divider' && m.status === 'completed' && m.content.trim());
+    if (conv.length === 0) {
+      showToast('当前会话还没有可转换的内容', 'info');
+      return;
+    }
+    const lastUser = [...conv].reverse().find(m => m.role === 'user');
+    if (!lastUser) {
+      showToast('最后一条消息不是需求描述，无法转换', 'info');
+      return;
+    }
+    const title = lastUser.content.trim().split('\n')[0].slice(0, 60) || '来自会话的任务';
+    const digest = conv.slice(-6).map(m =>
+      `**${m.role === 'user' ? '用户' : '助手'}**：${m.content.trim().slice(0, 400)}`
+    ).join('\n\n');
+    const ok = await confirmDialog({
+      title: '转为任务卡片',
+      message: `将创建卡片：\n标题：${title}\n\n描述将携带最近 ${Math.min(6, conv.length)} 条对话摘要（会经过就绪门评估，上下文不足会先要求澄清）。`,
+      confirmText: '创建卡片',
+    });
+    if (!ok) return;
+    setConverting(true);
+    try {
+      const r = await fetch(`/api/boards/${boardId}/cards`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          description: `（来自 AI 会话）\n\n${digest}`,
+          tags: ['from-chat'],
+        }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || '建卡失败');
+      showToast(`✅ 卡片已创建——启动流水会经过就绪门评估后自动拆分派发`, 'success');
+    } catch (e: any) {
+      showToast(`建卡失败: ${e?.message || e}`, 'error');
+    } finally {
+      setConverting(false);
+    }
+  };
   // 'claude' → supervised CLI session; 'model' → stateless model-config chat
   const [mode, setMode] = useState<'claude' | 'model'>('claude');
   const [useKnowledge, setUseKnowledge] = useState(false);
@@ -197,6 +242,16 @@ export default function BoardChatDrawer({ boardId }: Props) {
               )}
             </div>
             <div className="flex items-center gap-1">
+              {mode === 'claude' && messages.length > 0 && (
+                <button
+                  onClick={() => void convertLastExchangeToCard()}
+                  disabled={converting}
+                  className="p-1 hover:bg-white/20 rounded disabled:opacity-40"
+                  title="转任务卡片：把当前对话提炼成待办卡片（经就绪门评估后自动拆分派发）"
+                >
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              )}
               {mode === 'claude' && (
                 <button
                   onClick={() => { if (!isRunning) newSession(); }}

@@ -135,6 +135,23 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
     }
   };
 
+  // ⑥ 拆解确认闸：确认后派发就绪子任务（DAG 依赖挡住的部分由事件驱动自动推进）
+  const [confirmingDispatch, setConfirmingDispatch] = useState(false);
+  const confirmDispatchChildren = async () => {
+    setConfirmingDispatch(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/dispatch-children`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '确认派发失败');
+      showToast(`✅ 拆解已确认：${(d.dispatchedCardIds || []).length} 张任务派发${(d.pendingCardIds || []).length > 0 ? `，${d.pendingCardIds.length} 张等依赖就绪后自动推进` : ''}`, 'success');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`确认派发失败: ${e?.message || e}`, 'error');
+    } finally {
+      setConfirmingDispatch(false);
+    }
+  };
+
   // 人工终审驳回：打回 todo + 注入未达标项（进下轮目标提示）+ 记录驳回评论 + 立即重派
   const [rejecting, setRejecting] = useState(false);
   const rejectAndRedispatch = async () => {
@@ -1719,6 +1736,24 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                   <p className="text-[10px] text-amber-700/80">
                     在下方评论区回答上述问题（或粘贴接口契约/目录/约束/验收方式），然后点「重新评估上下文」；下次启动流水也会自动复核。
                   </p>
+                </div>
+              )}
+
+              {String(card.agent_summary || '').includes('拆解待确认') && (
+                <div className="mt-2.5 flex items-center justify-between rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5">
+                  <span className="text-[11px] text-teal-800 flex items-center gap-1">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    拆解待确认——检查子卡片（角色/分工/验收标准）后，确认即派发就绪任务
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void confirmDispatchChildren()}
+                    disabled={confirmingDispatch}
+                    className="shrink-0 text-[11px] px-2 py-0.5 rounded border border-teal-400 text-teal-800 bg-white hover:bg-teal-100 disabled:opacity-50 cursor-pointer flex items-center gap-1 font-medium"
+                  >
+                    {confirmingDispatch ? <Loader2 className="w-3 h-3 animate-spin" /> : <Rocket className="w-3 h-3" />}
+                    确认拆解并派发
+                  </button>
                 </div>
               )}
 
