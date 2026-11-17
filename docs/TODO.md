@@ -1,10 +1,12 @@
 # 待办与路线图（TODO）
 
-> 最后更新：2026-10-28 · 定位：**单用户、本地优先的个人 AI 开发助手**（不做平台化，见文末「明确不做」）
-> 功能历史见 [CHANGELOG](../CHANGELOG.md)，当前质量基线：440 单测 / tsc 严格通过 / CI 守门
+> 最后更新：2026-11-17 · 定位：**单用户、本地优先的个人 AI 开发助手**（不做平台化，见文末「明确不做」）
+> 功能历史见 [CHANGELOG](../CHANGELOG.md)，当前质量基线：487 单测 / tsc 严格通过 / CI 守门
 
 ## 待验证清单（功能已实现，缺真环境确认）
 
+- [ ] **舰队跨机全链最后一步**（2026-11-13 真环境验证已修 4 个真问题：目标机 Node 缺失 / E8 误判 / probe 误报 / run 超时；现阻塞=目标机 glm-5 凭据 401，重登后重跑）
+- [ ] **飞书数据源真实闭环**（lark-cli 授权 task scope 后按 [verification-runbook §2](verification-runbook.md) 顺序：fetch 字段校准 → 导入 → 增量 → 状态回流 → 回写）
 - [ ] Docker 镜像构建（本机无 docker，等 CI `docker-build` job 首推）
 - [ ] `gh pr create` 真实建 PR（需 gh 登录 + 已推送分支的真实仓库；单测已覆盖全部分支逻辑）
 - [ ] 小说连续性真实生成效果（下次整本导出时检查 `continuity.json` 的 recap/foreshadowing 质量）
@@ -23,6 +25,8 @@
   - [x] M5.5 收尾批（2026-11-13）：真环境验证（4 个真问题修复：Node 缺失/E8 误判/probe/超时；阻塞=目标机凭据 401 待用户重登）/ 结算互斥锁 gitTreeMutex / K0 定时触发（kickoff_auto_*）/ 部署审批卡片自动发（回调闭环需飞书应用回调服务器=已知边界）/ 舰队事件流 fleet_events+UI（自主行为审计）
   - [x] M5 心跳/真实额度回流（ccusage+usage-sync 端点+auto 开关）/ 分角色画像 node_role_stats（评分+徽章胜率）/ Watchdog 巡检（停滞检测+换机重试上限1次）（2026-11-12，测试 483/483）
   - [ ] M6 可选：进行中卡片追加消息下轮注入；内网机器轮询接单脚本
+  - [ ] **飞书应用回调服务器（决策项）**：部署审批卡片按钮回调闭环的前提——webhook 机器人收不到按钮回调（当前已知边界，执行入口仍在看板按钮）；做不做、用长连接还是回调服务器，待拍板
+  - [ ] **非 claude 节点真实额度读取**：usageSync 仅实现 ccusage 形状（claude）；codex/dsh 等用量命令注册表仍标「待验证」，当前额度为估算
   - [x] K0 项目启动流水成链（2026-11-11）：拉飞书待办 → 就绪门 → 拆分（Sprint 归置）→ 派发 → 自动监督 → Sprint 自动完结 → 回写飞书；`projectKickoffService`+`sprintService`+活动栏按钮，护栏=串行拆分+每轮上限
   - [x] 就绪门「主动但不盲目」（2026-11-11）：批量评估上下文→不清晰置 waiting+问题写评论+飞书、绝不派发；评论渐进积累、下轮自动复核 ready 自动继续；卡片详情「重新评估上下文」；fail-open；`readinessGate` 测试 +6 例
   - [x] 飞书评论自动回流（2026-11-11）：同步后拉取 task-v2 评论 + `POST /api/feishu/comments` 接收端点，author+content 去重，waiting 卡收补充只提示不烧 LLM；`feishuCommentFlow` 测试 +6 例（全量 465/465）
@@ -34,6 +38,7 @@
 
 ## P1 体验增强（低成本、日常感知强）
 
+- [ ] **`.env.example` 补 `FEISHU_APP_TOKEN` / `LARK_ACCESS_TOKEN`**：飞书评论回流通道①的配置入口（代码已用、example 未列，一行改动）
 - [ ] **review 场景主动节流**：免费档 ~1 RPM 下「拆解 + 验收 + 评审」连环调用仍会排队等 429 退避；给 review 类调用加每分钟 ≤N 次的主动限速（预防优于退避）
 - [ ] **卡片模板**：同类任务（修 bug / 加小功能）反复建卡；把 E1 验收模板库推广为卡片级模板（描述 + checklist + verify_command 一键套用）
 - [ ] **晨报附加写作统计**：看板/热点晨报尾部加「本周写作 X 字」（小说章节字数统计已有落点）
@@ -46,14 +51,16 @@
 - [ ] **GitHub preset 数据源**：复用 sourcePreset 机制 + gh CLI（list/create issues 映射连接器约定），补齐唯一还明显弱于 vibe-kanban 的点（按需，个人优先级低）
 - [ ] **命令面收口**：MCP `execute_bash_command`、dev-server 命令复用 `buildGenericAgentCommand` 的容器包裹思路（有需要再动，个人单机风险可控）
 - [ ] Claude 子进程成本纳入指标仪表盘（P2 治理批未覆盖项，影响成本观测完整性）
+- [ ] **记忆命中统计回路**（[context-memory-design.md](context-memory-design.md) M-C6 未做项）：注入指纹 → 结算标注实际用到 → 零命中降权
 
 ## P3 工程质量（自审 roadmap 残留，**只在要改对应区域时顺手做，不为拆而拆**）
 
 - [ ] agentRunner 三条监督循环模式统一（限流/重试/超时/SIGKILL 升级路径一致性）
 - [ ] server.ts 内联端点迁移到 `src/routes/`（51 → 剩余部分）
 - [ ] sqlite.ts 拆分 + 迁移版本表（`PRAGMA user_version`，替代 try/catch ALTER 探测）
-- [ ] CardDetailModal（~1.6k 行）按日志/清单/评审/PR/广播/评论拆子组件
+- [ ] CardDetailModal（~2.2k 行）按日志/清单/评审/PR/广播/评论拆子组件
 - [ ] 前端全局状态层（仅当轮询治理再次吃力时引入 react-query 级方案）
+- [ ] 仓库根卫生：删 `.env.example_副本`（6 月残留）、清理根目录 `data-*-test.db-*` 测试残留文件、删空 `test/` 目录（e2e 实际在 `src/e2e.test.ts`）
 
 ## 明确不做（定位决定，评估时不再列为缺口）
 
@@ -67,3 +74,8 @@
 | 2026-10 上旬 | P0/P1/P2 三批治理（安全止血 → 正确性事务化 → 渲染/轮询/成本） |
 | 2026-10-27 | 对标补齐：Docker/CI/双语 README、执行器配置化、gh PR、派发容器隔离 |
 | 2026-10-28 | 个人场景三连：定时晨报、小说连续性账本、验收自动 PR |
+| 2026-11-10 | 多机舰队立项：M1-M4 落地（跨机交接协议 / 发现注册分层 / 联调编排器 / 部署矩阵）+ CLI 调研表 |
+| 2026-11-11 | K0 启动流水 + 就绪门「主动但不盲目」+ 飞书评论回流 + 三层记忆 M-C1~C5 |
+| 2026-11-12 | M5 心跳 / 真实额度回流 / 分角色画像 / Watchdog + M-C6 记忆治理 + 接入排障引导 |
+| 2026-11-13 | 真环境验证修复 4 真问题 + 结算互斥锁 + K0 定时触发 + 部署审批卡片 + 舰队事件流（M5.5） |
+| 2026-11-14 | 顺手度包 + 拆解确认闸⑥ + 会话转卡片⑦ |

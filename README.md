@@ -51,6 +51,19 @@ The board is a **connection layer**: pull external todos in, decompose them with
 - **Real PR creation** — the PR modal can call `gh pr create` directly (falls back to a prefilled web compare URL when gh is unavailable); with `auto_pr_on_acceptance=1` a passed acceptance gate pushes the branch and opens the PR automatically, PR link included in the Feishu notify
 - **Trending hub + scheduled morning digest** — 9+ platform trending aggregation (import to board / dispatch research agent / save to knowledge base); a daily digest dedupes across sources, filters by keywords and pushes a grouped Feishu summary (bell icon in the trending hub)
 
+### Multi-machine agent fleet (2026-11)
+
+A personal compute pool across machines: several computers, several agent CLIs, a different daily quota each — unified discovery / registration / dispatch / integration / deployment. Layering rule: **discovery, registration and profiling live only in the global "Agent Fleet Center"; projects only consume**.
+
+- **Agent Fleet Center** — scans local PATH and `~/.claude`-style config dirs for candidate CLIs; SSH remote scan + one-click install (whitelisted official commands); the single place for quotas, profiles and liveness; a fleet event stream audits autonomous actions
+- **Projects only consume** — read-only node cards + enable checkboxes + role→node binding matrix (auto matches by per-role win rate + remaining quota, automatic failover when quota runs out)
+- **Cross-machine handoff protocol** — the branch is the context: SSH runs start from the remote branch tip, agents must commit/push before finishing, and settlement auto-commits dirty worktrees — switching machines mid-card loses no code
+- **Integration orchestrator** — before qa/deploy cards dispatch, upstream card branches are merged into the integration branch with plain git; conflicts block dispatch + Feishu notify; the model only validates on the merged tree
+- **Deploy matrix + approval gate** — cards can carry per-machine deploy targets (node + dir + command), executed over SSH one by one after acceptance, results posted as card comments + Feishu summary
+- **Watchdog / heartbeat / real quota** — stall detection + Feishu alert (never auto-kills), 5-min SSH liveness probes, ccusage-based real quota overwrite, per-role win-rate profiles
+- **K0 project kickoff pipeline** — one click chains "pull Feishu todos → readiness gate (unclear cards wait, never blind-dispatch) → decomposition → dispatch → Sprint auto-completion → Feishu summary", with scheduled triggering
+- **Three-layer memory** — task memory rides the card branch across machines / project decision & lessons ledgers (auto-extracted at settlement, deduped) / global user memory; prompt sections are budgeted and spill outward with zero loss
+
 ### MCP tool layer (agent-callable)
 
 | Tool | Notes |
@@ -140,6 +153,9 @@ Extra flags (e.g. `-e OPENAI_API_KEY` or `--network=none`) go in `dispatch_docke
 | [docs/deployment.md](docs/deployment.md) | Deployment (local / Docker, env vars, backup, security checklist, CI) — Chinese |
 | [docs/usage.md](docs/usage.md) | Usage handbook per scenario (dev / data / writing) + settings reference — Chinese |
 | [docs/key-flows.md](docs/key-flows.md) | Key flow walkthroughs (dispatch loop, acceptance gate, auto-PR, digest, ingest, novel export, failover) — Chinese |
+| [docs/fleet-orchestration-plan.md](docs/fleet-orchestration-plan.md) | Multi-machine fleet plan (CLI survey, layering, M1-M6 milestones) — Chinese |
+| [docs/agent-lifecycle-roles.md](docs/agent-lifecycle-roles.md) | Agent roles, project lifecycle & exception handling matrix — Chinese |
+| [docs/context-memory-design.md](docs/context-memory-design.md) | Context organization & three-layer memory design — Chinese |
 | [docs/TODO.md](docs/TODO.md) | Roadmap & pending verifications — Chinese |
 | [docs/verification-runbook.md](docs/verification-runbook.md) | Feature verification runbook — Chinese |
 
@@ -147,7 +163,7 @@ Extra flags (e.g. `-e OPENAI_API_KEY` or `--network=none`) go in `dispatch_docke
 
 ```bash
 npm run lint        # tsc --noEmit
-npm test            # 426 unit tests
+npm test            # 487 unit tests
 npm run test:e2e    # end-to-end (needs a running server + LLM keys)
 npm run build       # vite build + esbuild server bundle
 ```

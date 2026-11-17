@@ -83,4 +83,6 @@
 | M5 | 心跳额度 / 画像 / Watchdog | 1~1.5d | M2（注册表） |
 | M6 | P2 可选 | 按需 | — |
 
+> **执行状态（2026-11-17）**：M1-M4（11-10）、M5+M5.5（11-12/13）、顺手度包与⑥⑦（11-14）已全部落地；M6 仍按需。完成态明细以 [TODO.md](TODO.md) 多机舰队专项与 [CHANGELOG](../CHANGELOG.md) 为准，本文档保留计划与 CLI 调研原貌。一处实施偏差：计划的独立 `executorRegistry.ts` 落位为 `agentExecutors.ts` 内的 `DISCOVERY_CANDIDATES` 注册表。
+
 每阶段交付：代码 + vitest 单测 + 文档同步（usage.md / key-flows.md / TODO.md 勾选）。

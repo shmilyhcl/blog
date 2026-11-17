@@ -91,6 +91,19 @@
 - **热点中心与每日晨报** — 9+ 平台热榜聚合（可导入看板 / 派发调研 / 入库知识库）；🔔 可设每日定时晨报：跨源去重 + 关键词过滤后按平台分组推送飞书
 - **画布实时化 / AI 会话 / 快捷键** — 卡片 5s 静默轮询；聊天抽屉双模式（Claude CLI 连续会话 / 模型直聊），回答可一键存为卡片；`n` 新卡片、`/` 搜索、`s` 侧栏、`t` 时间线、`?` 帮助
 
+### 多机 Agent 舰队（2026-11）
+
+个人多机算力池：多台电脑、多个 Agent CLI、每机每日额度不同——统一发现 / 注册 / 派发 / 联调 / 部署。分层原则：**发现注册画像只在全局「Agent 发行中心」，项目下纯使用**。
+
+- **Agent 发行中心** — 自动扫描本机 PATH 与 `~/.claude` 等配置目录发现候选 CLI，SSH 远端扫描 + 一键安装（官方安装命令白名单）；额度/画像/探活唯一维护点；舰队事件流可审计自主行为
+- **项目侧只做选用** — 只读节点卡 + 启用勾选 + 角色→节点绑定矩阵（auto 按分角色胜率+剩余额度智能匹配，额度耗尽自动故障转移）
+- **跨机接力协议** — 分支即上下文：SSH 开跑拉远端分支最新，结束前硬性 commit/push，结算发现脏工作区自动补提交——额度耗尽换机不丢代码
+- **联调编排器** — qa/deploy 卡派发前用纯 git 把上游卡分支合并进联调分支，冲突拦截 + 飞书通知；模型只负责在合并好的树上跑验证
+- **部署矩阵 + 审批门** — 卡片可配多机部署目标（节点+目录+命令），验收后逐台 SSH 执行，结果写卡片评论 + 推飞书
+- **Watchdog / 心跳 / 真实额度** — 运行停滞检测 + 飞书提醒（绝不自动终止）、SSH 节点 5min 探活、ccusage 真实额度回流覆盖估算、分角色胜率画像
+- **K0 项目启动流水** — 一键串起「拉飞书待办 → 就绪门（上下文不足置等待、绝不盲目派发）→ 拆分 → 派发 → Sprint 自动完结 → 飞书汇总」，支持定时触发
+- **三层记忆** — 任务记忆随卡分支跨机携带 / 项目决策·踩坑账本（结算自动提炼去重）/ 全局用户记忆；上下文分段预算，超限外置零丢失
+
 外部知识库（MetaRag）：在「知识库 → 设置」配置 `metarag_base_url` 后，RAG 问答与卡片拆解将检索外部知识库。
 
 **验证指南**：各环节（LLM 拆解/验收、真实飞书、MetaRag、通知）的前置条件、操作步骤与预期结果见 [`docs/verification-runbook.md`](docs/verification-runbook.md)。
@@ -166,6 +179,9 @@ docker run --rm -i --user <uid>:<gid> -v <卡片worktree>:/workspace -w /workspa
 | [docs/deployment.md](docs/deployment.md) | 部署说明（本地 / Docker / 环境变量 / 备份 / 安全清单 / CI） |
 | [docs/usage.md](docs/usage.md) | 使用说明（开发 / 数据获取 / 写作三场景手册 + 设置项速查） |
 | [docs/key-flows.md](docs/key-flows.md) | 关键流程时序（派发闭环 / 验收门 / 自动 PR / 晨报 / 入库 / 小说生成 / failover） |
+| [docs/fleet-orchestration-plan.md](docs/fleet-orchestration-plan.md) | 多机舰队编排（CLI 调研表 / 分层原则 / M1-M6 实施计划） |
+| [docs/agent-lifecycle-roles.md](docs/agent-lifecycle-roles.md) | Agent 角色分工 · 项目生命周期 · 异常处置矩阵 |
+| [docs/context-memory-design.md](docs/context-memory-design.md) | 上下文组织与三层记忆体系设计 |
 | [docs/TODO.md](docs/TODO.md) | 待办与路线图（待验证清单 / P1-P3 / 明确不做） |
 | [docs/verification-runbook.md](docs/verification-runbook.md) | 功能验证手册（前置条件 / 步骤 / 预期） |
 
@@ -173,7 +189,7 @@ docker run --rm -i --user <uid>:<gid> -v <卡片worktree>:/workspace -w /workspa
 
 ```bash
 npm run lint        # TypeScript 类型检查（tsc --noEmit）
-npm run test        # 426 个单元测试
+npm run test        # 487 个单元测试
 npm run test:e2e    # 端到端测试（需先启动服务器并配置 LLM Key）
 npm run build       # 前端 vite build + 后端 esbuild 打包 dist/server.cjs
 ```
@@ -188,7 +204,8 @@ src/
 ├── mcpserver.ts          # MCP 工具层（抓取 / 搜索 / 读写文件 / Shell，读写均带路径围栏）
 ├── safetyRules.ts        # 确定性安全规则
 ├── llm.ts                # 多供应商统一 LLM 适配（5 家 + 熔断 + 指标埋点）
-├── integrations/         # 看板连接层：任务源、执行器（含自定义注册与 Docker 隔离）、拆解与验收管道、飞书
+├── integrations/         # 看板连接层：任务源、执行器注册表（发现/安装/用量）、拆解与验收管道、飞书
+├── services/             # 舰队编排（跨机接力/联调/部署矩阵/Watchdog/K0/就绪门）、派发队列、三层记忆、晨报、PR
 ├── routes/               # 拆分路由：knowledge / story / board / integrations
 ├── rag/                  # 分块、批量嵌入（内容去重缓存）、向量检索
 └── components/           # React UI（board/ 为看板模块，console/ 为控制台）

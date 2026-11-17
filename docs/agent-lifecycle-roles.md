@@ -1,6 +1,6 @@
 # Agent 角色分工 · 项目生命周期 · 异常处置矩阵
 
-> 最后更新：2026-11-11 · 上游计划：[fleet-orchestration-plan.md](fleet-orchestration-plan.md)
+> 最后更新：2026-11-17 · 上游计划：[fleet-orchestration-plan.md](fleet-orchestration-plan.md)
 > 三条铁律：**① 能用代码判断的不交给模型**（调度/合并/部署/记账全是代码，Agent 只做判断与修复）；**② 一事一 Worker、上下文隔离**（Worker 不对外说话、不做跨卡决策）；**③ 单一事实源是看板卡片状态机**，飞书只是推送通道，所有异常最终都收敛到卡片 review/failed 状态。
 
 ## 1. 三个主体
@@ -42,8 +42,8 @@ Worker 通用约束：只在自己卡片/分支的范围内动文件；不重复
 | L6 | 联调 | **代码**（merge） | 冲突升级→architect Worker 或人 | 全自动 | E13/E14 |
 | L7 | 验收 | 代码客观门（verify_command）先行 + LLM 验收员 | 开发助手终审（可选） | 全自动+人工可复核 | E15/E16 |
 | L8 | 部署 | **代码**（deployMatrix 逐机执行） | 人审批（默认）/deploy 角色 Worker 修障 | 审批门+全自动执行 | E17-E19 |
-| L9 | 运行监控与异常处置 | watcher（代码）+ 🔜 M5 Watchdog | 开发助手做处置决策 | 半自动 | 本文档第 3 节 |
-| L10 | 复盘与沉淀 | 开发助手 | 🔜 M5 node_role_stats 画像数据回流 | 手动→自动 | — |
+| L9 | 运行监控与异常处置 | watcher（代码）+ ✅ Watchdog（fleetTimers 5min 巡检） | 开发助手做处置决策 | 半自动 | 本文档第 3 节 |
+| L10 | 复盘与沉淀 | 开发助手 | ✅ node_role_stats 画像数据回流（结算自动累计） | 自动 | — |
 
 ## 2.5 K0 项目启动流水（一键把 L1→L8 串起来）
 
@@ -69,7 +69,7 @@ Worker 通用约束：只在自己卡片/分支的范围内动文件；不重复
 
 ## 3. 异常处置矩阵（核心）
 
-> 状态：✅ 已实现 · 🔜 M5 待建。升级阶梯见第 4 节。
+> 状态：✅ 全部实现（E6/E8 于 2026-11-12 M5 批次落地）。升级阶梯见第 4 节。
 
 ### A. 派发前
 
@@ -85,9 +85,9 @@ Worker 通用约束：只在自己卡片/分支的范围内动文件；不重复
 
 | # | 异常 | 检测者 | 自动首响 | 升级路径 | 状态 |
 |---|---|---|---|---|---|
-| E6 | run 卡死（无日志增长） | 🔜 M5 Watchdog（当前仅 6h watcher 粗兜底） | 🔜 标 stalled+飞书；可选 kill | 人决定 resume/放弃 | 🔜 |
+| E6 | run 卡死（无日志增长） | ✅ WatchdogService（fleetTimers 每 5min 扫描，`watchdog_stall_minutes` 默认 15） | 标「疑似停滞」+ 飞书（同 run 每小时最多提醒 1 次）；**绝不自动终止**（终止权在人） | 人决定 resume/放弃 | ✅ |
 | E7 | 进程超时 | 节点执行器（SIGTERM→SIGKILL） | run failed→settle→飞书，卡片 review | 人改 maxTime 重派 | ✅ |
-| E8 | 中途断供（限流/额度/API 故障） | 执行器（退出码≠0） | run failed→飞书；🔜 M5：剩额度允许时**自动换机重试 1 次** | 重试仍败→人工 | ✅/🔜 |
+| E8 | 中途断供（限流/额度/API 故障） | 执行器（退出码≠0） | run failed→飞书；**首次失败且非危险拦截 → 自动换机重试 1 次**（excludeNodeIds 排除失败节点） | 重试仍败→人工（每卡自动重试上限 1 次） | ✅ |
 | E9 | 危险操作输出 | findDangerousMarkers 拦截 | run failed + isSafe=false 挂起等复核→飞书 | 人复核放行或否决 | ✅ |
 | E10 | 服务器重启（孤儿 run） | 启动自检（server.ts） | 全部标 interrupted→watcher re-arm→卡片 failed+**飞书**→可 resume | 人一键 resume | ✅ |
 
@@ -143,6 +143,6 @@ L3 人工接管   连续失败 / 预算爆 / 需要新凭据                  �
 
 ## 5. 落地差距（本文档 → 待办）
 
-- ✅ 已齐：A/B/C/D/E 组共 20 类异常中的 17 类；生命周期 L1-L8、L10 的主链路。
-- 🔜 M5（唯一流程缺口批次）：E6 Watchdog 停滞检测、E8 换机重试、远端真实额度回流（ccusage）、`node_role_stats` 分角色画像（回答"哪个 Agent 适合做哪些"的数据底座）。
-- ✅ 本轮顺手补：E11 的 push 失败现在也推飞书（原仅写 run 日志）。
+- ✅ 已齐（2026-11-12 M5 落地后）：A/B/C/D/E/F 组共 25 类异常全部实现；生命周期 L1-L10 主链路全通。
+- 剩余非矩阵缺口：**飞书审批卡片按钮回调闭环需飞书应用回调服务器**（webhook 机器人收不到按钮回调——已知边界，执行入口仍在看板按钮；决策项见 [TODO.md](TODO.md) 舰队专项）。
+- 历史备注：E11 的 push 失败自 2026-11-11 起也推飞书（原仅写 run 日志）。

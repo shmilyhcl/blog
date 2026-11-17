@@ -1,6 +1,6 @@
 # 使用说明（场景手册）
 
-> 最后更新：2026-10-28 · 面向日常操作，按场景组织；原理见 [architecture.md](architecture.md)，流程细节见 [key-flows.md](key-flows.md)
+> 最后更新：2026-11-17 · 面向日常操作，按场景组织；原理见 [architecture.md](architecture.md)，流程细节见 [key-flows.md](key-flows.md)
 
 ## 0. 首次启动
 
@@ -83,6 +83,14 @@
 | `agentExecArgs_<id>` | 空 | 覆盖某执行器参数 |
 | `dispatch_docker_image` / `_extra_args` | 空 | 派发容器隔离 |
 | `metarag_base_url` 等 | 空 | 外部知识库 |
+| `deploy_requires_approval` | `1` | `0`=验收通过自动执行部署矩阵（默认 `1` 需手动点「执行部署矩阵」） |
+| `kickoff_max_decompose` | 5 | 项目启动流水（K0）每轮拆分上限 |
+| `kickoff_confirm_decompose` | 空 | `1` 拆解后不自动派发——卡片详情点「确认拆解并派发」 |
+| `kickoff_auto_enabled` / `kickoff_auto_time` / `kickoff_auto_boards` | 空 / 09:00 / 空 | K0 流水定时触发：开关 / 时间 / 看板 id 逗号列表 |
+| `watchdog_interval_sec` / `heartbeat_interval_sec` | 300 | Watchdog 停滞巡检 / SSH 节点心跳周期（fleetTimers） |
+| `watchdog_stall_minutes` | 15 | 判定 run 停滞的日志静默阈值 |
+| `usage_sync_auto` | 空 | `1` 心跳期自动回流真实额度（ccusage） |
+| `memory_user_md` | 空 | L3 全局记忆（用户铁律/偏好，注入所有派发与拆解 prompt 最前缀） |
 
 ## 10. 免费额度下的实用建议
 

@@ -1,6 +1,6 @@
 # 部署说明
 
-> 最后更新：2026-10-28 · 面向个人单机使用（本地直跑或 Docker 任选）
+> 最后更新：2026-11-17 · 面向个人单机使用（本地直跑或 Docker 任选）
 
 ## 1. 本地运行（推荐日常使用方式）
 
@@ -27,6 +27,8 @@ node dist/server.cjs
 | `uploads/` | 上传文件暂存 |
 | `agent-projects/` | Agent 生成的项目与卡片 worktrees（可用 `ASSETS_DIR` 改址） |
 | `assets/` | 小说导出工程（chapters/、continuity.json、novel.md） |
+
+多机舰队（SSH 节点派发）的目标机前置：开 SSH → 免密（`ssh-copy-id`）→ Node ≥ 20（Agent CLI 运行时）；三步接入与 8 类常见报错对照见 [usage.md §12](usage.md)。
 
 ## 2. Docker 部署
 
@@ -55,6 +57,7 @@ docker compose up -d        # http://127.0.0.1:3000
 | `ASSETS_DIR` | ./agent-projects | Agent 生成项目根目录 |
 | `DISPATCH_DOCKER_IMAGE` / `DISPATCH_DOCKER_EXTRA_ARGS` | 空 | 通用执行器派发的容器隔离（见 usage.md §6） |
 | `FEISHU_WEBHOOK` | — | 飞书群机器人 webhook（也可在设置页配 `feishu_webhook_url`，二者取其一） |
+| `FEISHU_APP_TOKEN` / `LARK_ACCESS_TOKEN` | 空 | 飞书**评论回流通道①**（任务源同步后拉取 task-v2 讨论区评论进卡片评论）；无则静默跳过，通道② `POST /api/feishu/comments` 接收端点不依赖 |
 | `DB_PATH` | ./data.db | 数据库路径（测试用） |
 
 > 运行时可调的配置（模型选择、晨报、自动 PR、自定义执行器等）都在**系统设置**里（见 [usage.md](usage.md) §9 设置速查），不在环境变量。

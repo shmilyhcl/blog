@@ -1,6 +1,6 @@
 # 关键流程说明
 
-> 最后更新：2026-10-28 · 按执行顺序描述各核心链路，标注关键源码入口，便于排障与改动
+> 最后更新：2026-11-17 · 按执行顺序描述各核心链路，标注关键源码入口，便于排障与改动
 
 ## 1. 卡片派发闭环（board → agent → 结算）
 
@@ -135,4 +135,31 @@ qa/deploy 卡 + 有上游分支 → fetch → 检出 int/* 分支（远端 tip �
 cards.deploy_targets = [{node_id, working_dir, command}]（UI: 卡片详情）
 手动: POST /api/boards/:b/cards/:id/deploy ｜ 自动: 验收通过且 deploy_requires_approval=0
 → 逐台执行（SSH: cd <目录>; (<命令>)；本机: sh -c）→ 结果写卡片评论 + 飞书汇总
+```
+
+## 10. K0 项目启动流水（projectKickoffService + readinessGate + sprintService）
+
+```
+活动栏「🚀 项目启动流水」/ POST /api/boards/:id/kickoff ｜ 定时: fleetTimers 内 kickoff_auto_*
+  ├─ ① syncAllBoardSources（拉飞书待办，失败不阻塞本地待办）
+  ├─ ② ensureActiveSprint（活跃 → 激活最早 planned → 新建日期 Sprint）
+  ├─ ③ readinessGate（就绪门，主动但不盲目）：
+  │      一次批量 LLM 调用评估全部候选卡「上下文是否足够开工」
+  │      ├─ 不清晰 → clarify_state='waiting' + 问题写卡片评论 + 飞书汇总【绝不派发】
+  │      ├─ 上下文随评论渐进积累（飞书讨论区回复自动回流），下轮流水自动复核
+  │      └─ 门禁自身失败 → fail-open 原样执行（不成为新单点故障）
+  ├─ ④ 逐卡拆分（串行防 429；每轮上限 kickoff_max_decompose；跨端信号 → 多角色 DAG，否则单卡拆解）
+  ├─ ⑤ 就绪子卡派发（kickoff_confirm_decompose=1 → 改标「🔬 拆解待确认」，卡片详情人工点「确认拆解并派发」）
+  └─ ⑥⑦⑧ 监督结算全自动 → 结算钩 maybeCompleteSprint（Sprint 全 done 自动完结+播报）→ 流水汇总推飞书
+```
+
+## 11. E8 换机重试与结算互斥（pipeline.ts settle 路径）
+
+```
+run failed（且非危险标记拦截）
+  ├─ 按 runs.card_id 统计失败次数
+  │    ├─ 首次 → selectBestNodeForCard(excludeNodeIds=[失败节点]) 自动换机重派
+  │    └─ 二次 / 危险拦截 run → 等人工（通知纪律：每卡自动重试上限 1 次，宁可等人不烧额度）
+  └─ 整条结算链持 gitTreeMutex（每工作目录 FIFO promise 链）
+       └─ task-context 自动补写 / 联调 merge / 脏工作区补提交 串行化，消除并发结算切换分支互踩
 ```
