@@ -45,8 +45,8 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 - ⏸️ **成功闭环（run 完成 → judgeAcceptance → npm test 真实执行 → 验收 x/y 达标 → done）未达成**：agnes 免费配额对监督循环的大 prompt 持续 429，claude 子进程从未启动。**待配额恢复或换付费 key 后重试**（卡片与拆解结果已就绪，弹窗点「重试」即可）。
 - 🐛 **新发现 bug A（高优）**：`llm.ts` 供应商 failover 把 openai-api（429×3）自动切到 `google-gemini`，而 genai 客户端复用 `.env.local` 的 `API_BASE_URL`（agnes OpenAI 网关，带 /v1）+ `selectedModel=agnes-2.0-flash`，拼出 `/v1/v1beta/models/agnes-2.0-flash:generateContent` → **404，且 provider 被持久切换后不再自愈**（需手动改回 settings）。跨协议 failover 应校验目标供应商配置自洽（key/协议/模型名匹配），否则宁可不切。
   **✅ 已修复（2026-09-30 三轮）**：failover 限制在同协议家族内且仅选已配置备选，无备选不切换；含 3 个死锁场景单测。见 CHANGELOG「2026-09-30（三）」。
-- 🐛 **新发现 bug B（低优，UI）**：`BoardCard.tsx:213` 验收未执行（acceptance_results 为空）时徽标显示 `✓ 5`（标准总数），视觉上像"5 条全过"，run 失败场景有误导；应显示如 `● 5 条待验收`。（2026-11-17 复核：仍未修复，实际位置已移至 BoardCard.tsx:356）
-- 🐛 **新发现 bug C（低优，UI）**：详情弹窗内点「AI 拆解」后，子任务计数与清单不即时刷新（显示 0/0），关闭重开才显示 0/6；拆解成功后应 refetch 或本地合并。（2026-11-17 复核：仍未修复——`handleDecompose` 成功路径未调 `onRefreshBoard()`，多角色拆解路径已修、单卡路径漏了）
+- 🐛 **新发现 bug B（低优，UI）**：`BoardCard.tsx` 验收未执行（acceptance_results 为空）时徽标显示 `✓ 5`（标准总数），视觉上像"5 条全过"，run 失败场景有误导；应显示如 `● 5 条待验收`。**✅ 已修复（2026-11-17）**：改为灰底「● N 条待验收」+ title 注明「尚未执行验收」。
+- 🐛 **新发现 bug C（低优，UI）**：详情弹窗内点「AI 拆解」后，子任务计数与清单不即时刷新（显示 0/0），关闭重开才显示 0/6；拆解成功后应 refetch 或本地合并。**✅ 已修复（2026-11-17）**：`handleDecompose` 成功路径补 `onRefreshBoard()`（多角色拆解路径此前已有）。
 
 ## 2. 真实飞书闭环（最大待验证项）
 
@@ -150,4 +150,4 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 
 **复跑步骤（凭据重登后）**：① 发行中心 probe 节点确认在线 → ② 建卡（带验收标准 + verify_command）→ SSH 派发 → ③ 确认 run 日志在目标机执行、分支协议 commit/push 生效 → ④ 结算验收 → 飞书通知 → ⑤ Watchdog/心跳在 fleet_events 留痕 → ⑥ 节点操作栏「⟳↓ 同步真实额度」回填 ccusage 数据。
 
-**复核记录（2026-11-17）**：§1 的 bug B（验收未执行徽标 `✓ N`）与 bug C（单卡拆解后子任务计数不刷新）经代码核实**仍未修复**——与 §8 复跑一并处理即可。
+**复核记录（2026-11-17）**：§1 的 bug B 与 bug C 已当日修复（见各条 ✅ 标注），487/487 测试全绿；§8 复跑仍待目标机凭据重登。

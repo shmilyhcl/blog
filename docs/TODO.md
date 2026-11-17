@@ -38,7 +38,7 @@
 
 ## P1 体验增强（低成本、日常感知强）
 
-- [ ] **`.env.example` 补 `FEISHU_APP_TOKEN` / `LARK_ACCESS_TOKEN`**：飞书评论回流通道①的配置入口（代码已用、example 未列，一行改动）
+- [x] **`.env.example` 补 `FEISHU_APP_TOKEN` / `LARK_ACCESS_TOKEN`**（2026-11-17）：飞书评论回流通道①的配置入口已入示例
 - [ ] **review 场景主动节流**：免费档 ~1 RPM 下「拆解 + 验收 + 评审」连环调用仍会排队等 429 退避；给 review 类调用加每分钟 ≤N 次的主动限速（预防优于退避）
 - [ ] **卡片模板**：同类任务（修 bug / 加小功能）反复建卡；把 E1 验收模板库推广为卡片级模板（描述 + checklist + verify_command 一键套用）
 - [ ] **晨报附加写作统计**：看板/热点晨报尾部加「本周写作 X 字」（小说章节字数统计已有落点）
@@ -60,7 +60,7 @@
 - [ ] sqlite.ts 拆分 + 迁移版本表（`PRAGMA user_version`，替代 try/catch ALTER 探测）
 - [ ] CardDetailModal（~2.2k 行）按日志/清单/评审/PR/广播/评论拆子组件
 - [ ] 前端全局状态层（仅当轮询治理再次吃力时引入 react-query 级方案）
-- [ ] 仓库根卫生：删 `.env.example_副本`（6 月残留）、清理根目录 `data-*-test.db-*` 测试残留文件、删空 `test/` 目录（e2e 实际在 `src/e2e.test.ts`）
+- [x] 仓库根卫生（2026-11-17）：已删 `.env.example_副本`、根目录 `data-*-test.db-*` 测试残留、空 `test/` 目录
 
 ## 明确不做（定位决定，评估时不再列为缺口）
 

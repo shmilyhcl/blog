@@ -566,6 +566,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || '拆解失败');
       setDecomposePlan(`实现思路：${d.plan}\n待办 ${d.todos.length} 项 / 验收标准 ${d.acceptance.length} 条（已写入子任务清单）`);
+      onRefreshBoard?.(); // 拆解写入了子任务清单/验收标准——立即刷新，子任务计数不再等关闭重开
       showToast('拆解完成，已写入待办清单', 'success');
     } catch (e: any) {
       // Keep the error visible in the plan box — toasts disappear.

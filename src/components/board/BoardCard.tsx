@@ -347,13 +347,15 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
                   ? card.acceptance_results.every(r => r.passed)
                     ? 'bg-emerald-50 text-emerald-700'
                     : 'bg-amber-50 text-amber-700'
-                  : 'bg-teal-50 text-teal-700'
+                  : 'bg-slate-100 text-slate-600'
               }`}
-              title="验收标准达标情况"
+              title={card.acceptance_results && card.acceptance_results.length > 0
+                ? '验收标准达标情况'
+                : `验收标准 ${card.acceptance.length} 条（尚未执行验收）`}
             >
               {card.acceptance_results && card.acceptance_results.length > 0
                 ? `✓ ${card.acceptance_results.filter(r => r.passed).length}/${card.acceptance.length}`
-                : `✓ ${card.acceptance.length}`}
+                : `● ${card.acceptance.length} 条待验收`}
             </span>
           )}
           {(card.depends_on?.length ?? 0) > 0 && (
