@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { estimateCostUsd, extractUsageTokens, extractJsonFromLlm, handleLlmFailure, getFallbackProvider, __resetLlmFailureStateForTests } from './llm';
+import { estimateCostUsd, extractUsageTokens, extractJsonFromLlm, handleLlmFailure, getFallbackProvider, selectModelForTask, __resetLlmFailureStateForTests } from './llm';
 import { getSetting, setSetting } from './db/sqlite';
 
 vi.mock('./db/sqlite', () => ({
@@ -158,5 +158,32 @@ describe('provider failover (handleLlmFailure / getFallbackProvider)', () => {
       return '';
     });
     expect(getFallbackProvider()).toBeNull();
+  });
+});
+
+describe('selectModelForTask', () => {
+  it('returns selectedModel for review tasks — never a foreign provider model name', () => {
+    mockGetSetting.mockImplementation((key: string) => {
+      if (key === 'selectedModel') return 'gemini-2.0-flash';
+      return '';
+    });
+    expect(selectModelForTask('review')).toBe('gemini-2.0-flash');
+    expect(selectModelForTask('research')).toBe('gemini-2.0-flash');
+    expect(selectModelForTask('coding')).toBe('gemini-2.0-flash');
+  });
+
+  it('per-task overrides win over selectedModel', () => {
+    mockGetSetting.mockImplementation((key: string) => {
+      if (key === 'reviewModel') return 'cheap-review-model';
+      if (key === 'selectedModel') return 'main-model';
+      return '';
+    });
+    expect(selectModelForTask('review')).toBe('cheap-review-model');
+    expect(selectModelForTask('coding')).toBe('main-model');
+  });
+
+  it('falls back to the legacy agnes default when selectedModel is unset', () => {
+    mockGetSetting.mockImplementation((_key: string, dflt?: string) => dflt ?? '');
+    expect(selectModelForTask('review')).toBe('agnes-2.0-flash');
   });
 });

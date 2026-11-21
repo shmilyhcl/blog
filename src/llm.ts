@@ -6,9 +6,15 @@ export { Type };
 
 export function getGenAi(): GoogleGenAI {
   const key = getSetting('google_api_key', '') || process.env.GEMINI_API_KEY || 'MOCK_KEY_IF_UNDEFINED';
+  // API_BASE_URL is an OpenAI-protocol gateway override (agnes etc.). Feeding
+  // it to the Google GenAI SDK builds /v1/v1beta/... URLs that 404 forever
+  // (bug A family — provider/model/config must stay self-consistent), so only
+  // reuse it when it clearly targets Google's API shape.
   const baseUrl = process.env.API_BASE_URL || '';
   const httpOptions: any = { headers: { 'User-Agent': 'aistudio-build' } };
-  if (baseUrl) httpOptions.baseUrl = baseUrl;
+  if (baseUrl && /generativelanguage\.googleapis\.com|\/v1beta/.test(baseUrl)) {
+    httpOptions.baseUrl = baseUrl;
+  }
   return new GoogleGenAI({ apiKey: key, httpOptions });
 }
 
@@ -24,8 +30,10 @@ export function selectModelForTask(taskType: 'coding' | 'review' | 'research'): 
     research: getSetting('researchModel', '') || '',
   };
   if (overrides[taskType]) return overrides[taskType];
-  const mainModel = getSetting('selectedModel', 'agnes-2.0-flash');
-  return taskType === 'coding' ? mainModel : 'agnes-2.0-flash';
+  // Provider-consistent default: review/research used to hardcode the agnes
+  // model name, which broke the moment selectedProvider changed (bug A family
+  // — a provider and its model name must switch together).
+  return getSetting('selectedModel', 'agnes-2.0-flash');
 }
 
 const PROVIDER_CONFIG: Record<string, { defaultUrl: string; keySetting: string; urlSetting: string }> = {
