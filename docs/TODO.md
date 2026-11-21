@@ -5,7 +5,8 @@
 
 ## 待验证清单（功能已实现，缺真环境确认）
 
-- [ ] **舰队跨机全链最后一步**（2026-11-13 真环境验证已修 4 个真问题：目标机 Node 缺失 / E8 误判 / probe 误报 / run 超时；现阻塞=目标机 glm-5 凭据 401，重登后重跑）
+- [x] **目标机凭据 401**（2026-11-21 实测恢复：跨机派发 → 远程 claude 3 个 run 真实产出系统报告，见 [verification-runbook §8](verification-runbook.md)）
+- [ ] **舰队结算验收闭环（剩余最后一步）**：远程执行已 ✓；验收员 LLM 双双不可用——agnes 免费档对 judge 大 prompt 429、env `GEMINI_API_KEY` 失效（`google_api_key` 设置为空走 env 回落）；配任一有效 key 后重派 `card_mwdvuuyg_m26qn` 即闭环
 - [ ] **飞书数据源真实闭环**（lark-cli 授权 task scope 后按 [verification-runbook §2](verification-runbook.md) 顺序：fetch 字段校准 → 导入 → 增量 → 状态回流 → 回写）
 - [ ] Docker 镜像构建（本机无 docker，等 CI `docker-build` job 首推）
 - [ ] `gh pr create` 真实建 PR（需 gh 登录 + 已推送分支的真实仓库；单测已覆盖全部分支逻辑）
@@ -26,7 +27,7 @@
   - [x] M5 心跳/真实额度回流（ccusage+usage-sync 端点+auto 开关）/ 分角色画像 node_role_stats（评分+徽章胜率）/ Watchdog 巡检（停滞检测+换机重试上限1次）（2026-11-12，测试 483/483）
   - [ ] M6 可选：进行中卡片追加消息下轮注入；内网机器轮询接单脚本
   - [ ] **飞书应用回调服务器（决策项）**：部署审批卡片按钮回调闭环的前提——webhook 机器人收不到按钮回调（当前已知边界，执行入口仍在看板按钮）；做不做、用长连接还是回调服务器，待拍板
-  - [ ] **非 claude 节点真实额度读取**：usageSync 仅实现 ccusage 形状（claude）；codex/dsh 等用量命令注册表仍标「待验证」，当前额度为估算
+  - [ ] **非 claude 节点真实额度读取**：usageSync 仅实现 ccusage 形状（claude）；codex/dsh 等用量命令注册表仍标「待验证」，当前额度为估算；另 **ccusage 需远端 Node**——2026-11-21 实测 137 机无 Node（11-13 有意用 claude 自包含安装器替代），usage-sync 报 `npx: command not found`，可选出路：远端装 Node 或本地解析远端 `~/.claude` JSONL
   - [x] K0 项目启动流水成链（2026-11-11）：拉飞书待办 → 就绪门 → 拆分（Sprint 归置）→ 派发 → 自动监督 → Sprint 自动完结 → 回写飞书；`projectKickoffService`+`sprintService`+活动栏按钮，护栏=串行拆分+每轮上限
   - [x] 就绪门「主动但不盲目」（2026-11-11）：批量评估上下文→不清晰置 waiting+问题写评论+飞书、绝不派发；评论渐进积累、下轮自动复核 ready 自动继续；卡片详情「重新评估上下文」；fail-open；`readinessGate` 测试 +6 例
   - [x] 飞书评论自动回流（2026-11-11）：同步后拉取 task-v2 评论 + `POST /api/feishu/comments` 接收端点，author+content 去重，waiting 卡收补充只提示不烧 LLM；`feishuCommentFlow` 测试 +6 例（全量 465/465）

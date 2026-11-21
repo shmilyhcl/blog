@@ -150,4 +150,15 @@ PORT=3992 node dist/server.cjs        # 或 npm run dev（tsx 热跑）
 
 **复跑步骤（凭据重登后）**：① 发行中心 probe 节点确认在线 → ② 建卡（带验收标准 + verify_command）→ SSH 派发 → ③ 确认 run 日志在目标机执行、分支协议 commit/push 生效 → ④ 结算验收 → 飞书通知 → ⑤ Watchdog/心跳在 fleet_events 留痕 → ⑥ 节点操作栏「⟳↓ 同步真实额度」回填 ccusage 数据。
 
-**复核记录（2026-11-17）**：§1 的 bug B 与 bug C 已当日修复（见各条 ✅ 标注），487/487 测试全绿；§8 复跑仍待目标机凭据重登。
+**复核记录（2026-11-17）**：§1 的 bug B 与 bug C 已当日修复（见各条 ✅ 标注），487/487 测试全绿。
+
+**复跑结果（2026-11-21，目标机凭据恢复后）**：
+- ✅ **① probe**：SSH 节点在线（348ms，`/Users/shmily/.local/bin/claude` 绝对路径锚定）。
+- ✅ **②③ 派发 → 远程执行（核心验证项）**：4 次派发、3 个 run（`i4tc7d2`/`g4upvs3`/`prfnpzx`）**远程 claude 全部真实执行成功**——完整返回系统报告（Darwin 22.6.0 内核 / 主机名 / df / claude 版本），**glm-5 凭据 401 确认解除**；L3 全局记忆注入 targetGoal 实证（「不做平台化；能用代码判断的不交给模型」出现在派发提示最前缀）。
+- ✅ **⑤ fleet 定时器**：日志 `[watchdog] fleet timers started: watchdog 300s, heartbeat 300s`；节点心跳在线态正常刷新；fleet_events 为空 = **正确**（本轮无停滞/重试/门禁触发，7 个决策点本就不含普通派发）。
+- 🐛 **抓到并修复 2 个 bug A 家族残留**（`llm.ts`，+3 回归测试，490/490）：
+  1. `selectModelForTask` 对 review/research 硬编码 `'agnes-2.0-flash'`——换供应商后模型名不跟随（改为回落 `selectedModel`，`reviewModel` 等 per-task override 仍优先）；
+  2. `getGenAi` 盲目把 `API_BASE_URL`（agnes OpenAI 网关，带 /v1）塞给 Google SDK → 拼出 `/v1/v1beta/models/...` 恒 404（bug A 同款 URL 形态；改为仅当 URL 明确指向 Google API 形态时才复用）。
+- ⏸️ **④ 结算验收仍未闭环——本地 LLM 双双不可用（用户域凭据）**：验收员对 judge 大 prompt 在 agnes 免费档持续 429（§1 同款边界）；临时切 `google-gemini` 后发现 env `GEMINI_API_KEY` 已失效（`API key not valid`，settings `google_api_key` 为空走 env 回落）。**配任一有效 key（付费 agnes / 有效 gemini）后重按派发即可闭环**——卡 `card_mwdvuuyg_m26qn` 与 4 条验收标准已就绪。
+- ⛔ **⑥ usage-sync 新已知边界**：ccusage 需要 Node 运行时，而目标机 11-13 有意不装 Node（claude 原生安装器自包含）→ SSH PATH 仅系统 4 目录、无 node/npm/npx，`usage-sync` 报 `npx: command not found`。要么目标机装 Node（顺带解锁 ccusage），要么未来做「本地解析远端 `~/.claude` JSONL」变体。
+- 验证后已恢复日常设置（openai-api / agnes-2.0-flash）并停止验证服务。
