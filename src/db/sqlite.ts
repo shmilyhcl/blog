@@ -1716,10 +1716,38 @@ export function createCard(input: {
 
 export function getCard(id: string): any | undefined {
   const localDb = initDb();
-  const r = localDb.prepare('SELECT * FROM cards WHERE id = ?').get(id) as any;
+  const r = localDb.prepare(`
+    SELECT c.*,
+           r.status as run_status,
+           r.agentType as run_agent_type,
+           r.currentChats as run_current_chats,
+           r.maxChats as run_max_chats,
+           r.currentTokens as run_current_tokens,
+           r.maxTokens as run_max_tokens,
+           r.executor as run_executor,
+           r.workingDir as run_working_dir,
+           r.planDoc as run_plan_doc
+    FROM cards c
+    LEFT JOIN runs r ON c.agent_run_id = r.id
+    WHERE c.id = ?
+  `).get(id) as any;
   if (!r) return undefined;
+  let runBlockedReason: string | null = null;
+  if (r.run_status === 'awaiting_approval' && r.agent_run_id) {
+    try {
+      const blockedLog = localDb.prepare('SELECT message FROM logs WHERE runId = ? AND requiresApproval = 1 AND isApproved = 0 ORDER BY timestamp DESC LIMIT 1').get(r.agent_run_id) as any;
+      if (blockedLog) runBlockedReason = blockedLog.message;
+    } catch {}
+  }
+  const effectiveAgentStatus = (r.run_status === 'awaiting_approval')
+    ? 'awaiting_approval'
+    : (r.run_status === 'interrupted' && r.agent_status === 'running')
+    ? 'interrupted'
+    : r.agent_status;
   return {
     ...r,
+    agent_status: effectiveAgentStatus,
+    run_blocked_reason: runBlockedReason,
     tags: (() => { try { return JSON.parse(r.tags || '[]'); } catch { return []; } })(),
     acceptance: (() => { try { return r.acceptance ? JSON.parse(r.acceptance) : null; } catch { return null; } })(),
     acceptance_results: (() => { try { return r.acceptance_results ? JSON.parse(r.acceptance_results) : null; } catch { return null; } })(),
@@ -1739,39 +1767,69 @@ export function getCard(id: string): any | undefined {
 
 export function listCards(boardId: string, filter?: { archived?: boolean; trash?: boolean }): any[] {
   const localDb = initDb();
-  let sql = 'SELECT * FROM cards WHERE board_id = ?';
+  let sql = `
+    SELECT c.*,
+           r.status as run_status,
+           r.agentType as run_agent_type,
+           r.currentChats as run_current_chats,
+           r.maxChats as run_max_chats,
+           r.currentTokens as run_current_tokens,
+           r.maxTokens as run_max_tokens,
+           r.executor as run_executor,
+           r.workingDir as run_working_dir,
+           r.planDoc as run_plan_doc
+    FROM cards c
+    LEFT JOIN runs r ON c.agent_run_id = r.id
+    WHERE c.board_id = ?
+  `;
   if (filter?.trash) {
-    sql += ' AND deleted_at IS NOT NULL';
+    sql += ' AND c.deleted_at IS NOT NULL';
   } else {
-    sql += ' AND deleted_at IS NULL';
+    sql += ' AND c.deleted_at IS NULL';
     if (filter?.archived) {
-      sql += ' AND archived_at IS NOT NULL';
+      sql += ' AND c.archived_at IS NOT NULL';
     } else {
-      sql += ' AND archived_at IS NULL';
+      sql += ' AND c.archived_at IS NULL';
     }
   }
-  sql += ' ORDER BY order_index ASC, created_at ASC';
+  sql += ' ORDER BY c.order_index ASC, c.created_at ASC';
 
   const rows = localDb.prepare(sql).all(boardId) as any[];
-  return rows.map(r => ({
-    ...r,
-    tags: parseTags(r.tags),
-    acceptance: r.acceptance ? (() => { try { return JSON.parse(r.acceptance); } catch { return null; } })() : null,
-    acceptance_results: r.acceptance_results ? (() => { try { return JSON.parse(r.acceptance_results); } catch { return null; } })() : null,
-    verify_command: r.verify_command || null,
-    due_date: r.due_date || null,
-    depends_on: (() => { try { return JSON.parse(r.depends_on || '[]'); } catch { return []; } })(),
-    agent_role: r.agent_role || null,
-    assigned_node_id: r.assigned_node_id || null,
-    parent_card_id: r.parent_card_id || null,
-    git_branch: r.git_branch || null,
-    deploy_command: r.deploy_command || null,
-    deploy_targets: (() => { try { return r.deploy_targets ? JSON.parse(r.deploy_targets) : null; } catch { return null; } })(),
-    clarify_state: r.clarify_state || 'none',
-    clarify_questions: (() => { try { return r.clarify_questions ? JSON.parse(r.clarify_questions) : null; } catch { return null; } })(),
-    archived_at: r.archived_at || null,
-    deleted_at: r.deleted_at || null,
-  }));
+  return rows.map(r => {
+    let runBlockedReason: string | null = null;
+    if (r.run_status === 'awaiting_approval' && r.agent_run_id) {
+      try {
+        const blockedLog = localDb.prepare('SELECT message FROM logs WHERE runId = ? AND requiresApproval = 1 AND isApproved = 0 ORDER BY timestamp DESC LIMIT 1').get(r.agent_run_id) as any;
+        if (blockedLog) runBlockedReason = blockedLog.message;
+      } catch {}
+    }
+    const effectiveAgentStatus = (r.run_status === 'awaiting_approval')
+      ? 'awaiting_approval'
+      : (r.run_status === 'interrupted' && r.agent_status === 'running')
+      ? 'interrupted'
+      : r.agent_status;
+    return {
+      ...r,
+      agent_status: effectiveAgentStatus,
+      run_blocked_reason: runBlockedReason,
+      tags: parseTags(r.tags),
+      acceptance: r.acceptance ? (() => { try { return JSON.parse(r.acceptance); } catch { return null; } })() : null,
+      acceptance_results: r.acceptance_results ? (() => { try { return JSON.parse(r.acceptance_results); } catch { return null; } })() : null,
+      verify_command: r.verify_command || null,
+      due_date: r.due_date || null,
+      depends_on: (() => { try { return JSON.parse(r.depends_on || '[]'); } catch { return []; } })(),
+      agent_role: r.agent_role || null,
+      assigned_node_id: r.assigned_node_id || null,
+      parent_card_id: r.parent_card_id || null,
+      git_branch: r.git_branch || null,
+      deploy_command: r.deploy_command || null,
+      deploy_targets: (() => { try { return r.deploy_targets ? JSON.parse(r.deploy_targets) : null; } catch { return null; } })(),
+      clarify_state: r.clarify_state || 'none',
+      clarify_questions: (() => { try { return r.clarify_questions ? JSON.parse(r.clarify_questions) : null; } catch { return null; } })(),
+      archived_at: r.archived_at || null,
+      deleted_at: r.deleted_at || null,
+    };
+  });
 }
 
 export function archiveCard(id: string): void {

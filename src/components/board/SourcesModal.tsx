@@ -22,6 +22,7 @@ interface PresetInfo {
   hint?: string;
   installed: boolean;
   authed: boolean;
+  error?: string;
   fetchCommandTemplate: string;
   updateCommandTemplate: string;
 }
@@ -469,18 +470,34 @@ export default function SourcesModal({ boardId, onClose, onImported }: Props) {
                   <span className={`w-4 h-4 rounded-full flex-shrink-0 flex items-center justify-center text-[9px] font-bold ${p.authed ? 'bg-emerald-500 text-white' : p.installed ? 'bg-indigo-500 text-white' : 'bg-slate-300 text-white'}`}>2</span>
                   <span className={`w-16 flex-shrink-0 ${p.authed ? 'text-slate-400' : 'text-slate-700'}`}>授权登录</span>
                   {p.authed ? (
-                    <span className="text-emerald-700 flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> 已授权</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-emerald-700 flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> 已授权</span>
+                      <button
+                        onClick={() => handleStartAuth(p)}
+                        className="px-2 py-0.5 rounded text-[11px] border border-slate-300 text-slate-600 hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50 flex items-center gap-1 cursor-pointer transition-colors"
+                        title="重新登录授权或更新 token"
+                      >
+                        <RefreshCw className="w-3 h-3" /> 重新绑定
+                      </button>
+                    </div>
                   ) : !p.installed ? (
                     <span className="text-slate-400">先安装 CLI</span>
                   ) : auth && auth.status === 'pending' ? (
                     <span className="text-indigo-700 flex items-center gap-1"><Loader2 className="w-3.5 h-3.5 animate-spin" /> 等待扫码确认…</span>
                   ) : (
-                    <button
-                      onClick={() => handleStartAuth(p)}
-                      className="px-2 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 flex items-center gap-1"
-                    >
-                      <QrCode className="w-3.5 h-3.5" /> 扫码授权
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => handleStartAuth(p)}
+                        className="px-2.5 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 flex items-center gap-1 font-medium shadow-xs cursor-pointer"
+                      >
+                        <QrCode className="w-3.5 h-3.5" /> 扫码授权 / 重新绑定
+                      </button>
+                      {p.error && (
+                        <span className="text-rose-600 text-[11px] truncate max-w-[200px]" title={p.error}>
+                          ({p.error})
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
 

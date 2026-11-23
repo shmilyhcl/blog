@@ -93,6 +93,16 @@ function startDispatchWatcher(runId: string, cardId: string) {
       void settleDispatchedCard(cardId, runId).finally(() => {
         void boardDispatchQueue.notifyDispatchFinished(cardId);
       });
+    } else if (run.status === 'awaiting_approval') {
+      const currentCard = getCard(cardId);
+      if (currentCard && currentCard.agent_status !== 'awaiting_approval') {
+        updateCardAgent(cardId, { agent_status: 'awaiting_approval' });
+      }
+    } else if (run.status === 'running') {
+      const currentCard = getCard(cardId);
+      if (currentCard && currentCard.agent_status === 'awaiting_approval') {
+        updateCardAgent(cardId, { agent_status: 'running' });
+      }
     } else if (run.status === 'interrupted') {
       clearInterval(timer);
       watchers.delete(runId);
@@ -118,7 +128,7 @@ export function recoverDispatchWatchers() {
   try {
     for (const board of listBoards()) {
       for (const card of listCards(board.id)) {
-        if (card.agent_status === 'running' && card.agent_run_id) {
+        if ((card.agent_status === 'running' || card.agent_status === 'awaiting_approval') && card.agent_run_id) {
           const run = getRun(card.agent_run_id);
           if (!run || run.status === 'interrupted' || run.status === 'failed') {
             // Already interrupted by recoverAfterRestart() or run missing — settle immediately without 6h timer!

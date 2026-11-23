@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Pencil, Trash2, GripHorizontal, Rocket, Loader2, ExternalLink, Code2, Calendar, Clock, AlertCircle, GitFork, GitBranch, Cpu } from 'lucide-react';
+import { Pencil, Trash2, GripHorizontal, Rocket, Loader2, ExternalLink, Code2, Calendar, Clock, AlertCircle, GitFork, GitBranch, Cpu, Bot, ShieldAlert } from 'lucide-react';
 import type { Card, CardStatus, Sprint } from '../../types';
 import AgentStatusChip from './AgentStatusChip';
 import { ROLE_META } from './fleetMeta';
@@ -280,6 +280,63 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
             </p>
           )
         )}
+        {/* Agent live progress & approval callout */}
+        {card.agent_run_id && card.agent_status === 'awaiting_approval' && (
+          <div
+            onClick={(e) => { e.stopPropagation(); onEdit(card, { openLogs: true }); }}
+            className="p-1.5 bg-amber-50 border border-amber-300 rounded text-[11px] text-amber-900 flex items-start gap-1.5 cursor-pointer hover:bg-amber-100 transition-colors shadow-xs my-0.5"
+            title="触发安全规则拦截，点击立即审查并放行"
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-600 flex-shrink-0 mt-0.5 animate-pulse" />
+            <div className="flex-1 min-w-0">
+              <div className="font-semibold flex items-center justify-between">
+                <span className="flex items-center gap-1">
+                  <span>需人工审批</span>
+                  <span className="text-[9px] bg-amber-200/90 text-amber-800 px-1 py-0.2 rounded font-mono">
+                    第 {card.run_current_chats ?? 0} 轮
+                  </span>
+                </span>
+                <span className="text-[10px] bg-amber-600 hover:bg-amber-700 text-white px-1.5 py-0.2 rounded font-medium shadow-xs">
+                  去放行
+                </span>
+              </div>
+              {card.run_blocked_reason && (
+                <p className="text-[10px] text-amber-700 truncate mt-0.5" title={card.run_blocked_reason}>
+                  {card.run_blocked_reason.split('\n')[0]}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {card.agent_run_id && card.agent_status === 'running' && (
+          <div
+            onClick={(e) => { e.stopPropagation(); onEdit(card, { openLogs: true }); }}
+            className="p-1.5 bg-blue-50/80 border border-blue-200 rounded text-[10px] text-blue-900 space-y-1 cursor-pointer hover:bg-blue-100/80 transition-colors my-0.5"
+            title="点击查看执行中日志与进度"
+          >
+            <div className="flex items-center justify-between font-medium">
+              <span className="flex items-center gap-1 text-blue-800">
+                <Bot className="w-3 h-3 text-blue-600" />
+                <span className="font-semibold">{card.run_agent_type === 'claude-developer' ? 'Claude 开发助手' : 'Agent 执行中'}</span>
+              </span>
+              <span className="font-mono text-blue-700 text-[10px]">
+                第 {card.run_current_chats ?? 0}/{card.run_max_chats ?? 10} 轮
+              </span>
+            </div>
+            <div className="w-full bg-blue-100 rounded-full h-1 overflow-hidden">
+              <div
+                className="bg-blue-600 h-1 rounded-full transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(5, Math.round(((card.run_current_chats ?? 0) / (card.run_max_chats ?? 10)) * 100)))}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[9px] text-blue-600 font-mono">
+              <span>消耗 {((card.run_current_tokens || 0) / 1000).toFixed(1)}k tokens</span>
+              <span className="underline">实时日志 &rarr;</span>
+            </div>
+          </div>
+        )}
+
         <div className="mt-auto flex items-center gap-1 flex-wrap">
           <button
             onClick={(e) => {

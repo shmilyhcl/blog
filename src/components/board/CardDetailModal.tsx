@@ -5,7 +5,7 @@ import {
   X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square,
   Sparkles, ExternalLink, Send, FileText, Maximize2, Minimize2, Copy, Check,
   GitCompare, GitBranch, RefreshCw, Code2, Calendar, Clock, AlertCircle, GitCommit, ShieldCheck,
-  GitPullRequest, BellRing, Box, GitFork, PauseCircle, Cpu, Layers
+  GitPullRequest, BellRing, Box, GitFork, PauseCircle, Cpu, Layers, ShieldAlert
 } from 'lucide-react';
 import type { Board, Card, Sprint, AgentRole } from '../../types';
 import { ROLE_META, type AgentNodeWithQuota } from './fleetMeta';
@@ -93,7 +93,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [newItem, setNewItem] = useState('');
   const [logs, setLogs] = useState<Array<{ sender?: string; message?: string; timestamp?: string }> | null>(null);
   const [logsLoading, setLogsLoading] = useState(false);
-  const { dispatch, resume, cancelQueue, agentStatus, agentSummary, fetchLogs } = useCardDispatch(board.id, card);
+  const { dispatch, resume, cancelQueue, agentStatus, agentSummary, fetchLogs, approveRun } = useCardDispatch(board.id, card);
   const { items, addItem, toggleItem, updateItem, deleteItem } = useCardChecklist(board.id, card.id);
   const [agents, setAgents] = useState<AgentInfo[]>([{ id: 'claude', name: 'Claude Code', available: true, deep: true, description: '' }]);
   const [executor, setExecutor] = useState('claude');
@@ -2066,6 +2066,65 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                 {liveLogs && liveLogs.length > 0 && (
                   <LogList logs={liveLogs} autoScroll />
                 )}
+              </div>
+            )}
+            {agentStatus === 'awaiting_approval' && (
+              <div className="text-xs p-3 bg-amber-50 border border-amber-300 rounded-lg space-y-2.5 animate-fadeIn">
+                <div className="flex items-start gap-2 text-amber-900">
+                  <ShieldAlert className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5 animate-pulse" />
+                  <div className="space-y-0.5">
+                    <h4 className="font-semibold text-xs text-amber-900">待人工审批授权 (Safety Interception)</h4>
+                    <p className="text-[11px] text-amber-700 leading-normal">
+                      智能体执行了受保护的敏感操作（如文件写入或配置修改），已被安全规则挂起。请评估后决策是否放行继续执行。
+                    </p>
+                  </div>
+                </div>
+                {card.run_blocked_reason && (
+                  <div className="p-2 bg-white/90 border border-amber-200 rounded font-mono text-[11px] text-amber-900 whitespace-pre-wrap leading-relaxed">
+                    {card.run_blocked_reason}
+                  </div>
+                )}
+                {liveLogs && liveLogs.length > 0 && (
+                  <details className="group text-[11px]">
+                    <summary className="cursor-pointer text-amber-800 font-medium select-none">
+                      查看最新实时日志 ({liveLogs.length} 条)
+                    </summary>
+                    <div className="mt-1">
+                      <LogList logs={liveLogs} autoScroll />
+                    </div>
+                  </details>
+                )}
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await approveRun(true);
+                      if (ok) {
+                        showToast('已批准放行，Agent 正在继续执行...', 'success');
+                        onRefreshBoard?.();
+                      } else {
+                        showToast('操作失败', 'error');
+                      }
+                    }}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-medium text-xs flex items-center gap-1 shadow-xs cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>批准放行 (Approve)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await approveRun(false);
+                      if (ok) {
+                        showToast('已阻断终止执行', 'info');
+                        onRefreshBoard?.();
+                      }
+                    }}
+                    className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-medium text-xs cursor-pointer"
+                  >
+                    阻断终止
+                  </button>
+                </div>
               </div>
             )}
             {agentStatus === 'completed' && (

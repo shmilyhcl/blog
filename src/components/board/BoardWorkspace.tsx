@@ -1,5 +1,5 @@
 import React, { useCallback, useState, useMemo, useEffect, useRef } from 'react';
-import { Cpu, Server, ShieldAlert, Settings2, ArrowUpRight } from 'lucide-react';
+import { Cpu, Server, ShieldAlert, Settings2, ArrowUpRight, QrCode } from 'lucide-react';
 import { useBoards } from './hooks/useBoards';
 import { useCards } from './hooks/useCards';
 import { useSprints } from './hooks/useSprints';
@@ -76,6 +76,12 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
     hint: string | null;
   } | null>(null);
 
+  const [sourcesAlert, setSourcesAlert] = useState<{
+    hasError: boolean;
+    feishuAuthed: boolean;
+    message: string | null;
+  }>({ hasError: false, feishuAuthed: true, message: null });
+
   const loadAgentNodes = useCallback(async () => {
     try {
       const r = await fetch('/api/agent-nodes');
@@ -96,6 +102,37 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
     } catch { /* best effort */ }
   }, []);
 
+  const checkSourcesHealth = useCallback(async () => {
+    if (!activeBoardId) return;
+    try {
+      const [srcRes, preRes] = await Promise.all([
+        fetch(`/api/sources?boardId=${encodeURIComponent(activeBoardId)}`).then(r => r.json()).catch(() => ({ sources: [] })),
+        fetch('/api/sources/presets').then(r => r.json()).catch(() => ({ presets: [] })),
+      ]);
+      const feishuPreset = (preRes.presets || []).find((p: any) => p.id === 'feishu');
+      const feishuSource = (srcRes.sources || []).find((s: any) => s.config?.preset === 'feishu' || s.name.includes('飞书'));
+
+      const isAuthed = feishuPreset ? Boolean(feishuPreset.authed) : true;
+      const syncError = (srcRes.sources || []).find((s: any) => s.active && s.last_sync_status?.startsWith('error'));
+
+      if (!isAuthed) {
+        setSourcesAlert({
+          hasError: true,
+          feishuAuthed: false,
+          message: feishuPreset?.error || '飞书 CLI 用户凭证已过期或未授权',
+        });
+      } else if (syncError) {
+        setSourcesAlert({
+          hasError: true,
+          feishuAuthed: true,
+          message: syncError.last_sync_status?.replace(/^error：/, '') || '数据源同步异常',
+        });
+      } else {
+        setSourcesAlert({ hasError: false, feishuAuthed: true, message: null });
+      }
+    } catch { /* best effort */ }
+  }, [activeBoardId]);
+
   const loadDevServerStatus = useCallback(async () => {
     if (!activeBoardId) return;
     try {
@@ -111,15 +148,18 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
     loadLarkStatus();
     loadDevServerStatus();
     loadAgentNodes();
+    checkSourcesHealth();
     const t = setInterval(loadLarkStatus, 15000);
     const dt = setInterval(loadDevServerStatus, 5000);
     const nt = setInterval(loadAgentNodes, 8000);
+    const st = setInterval(checkSourcesHealth, 10000);
     return () => {
       clearInterval(t);
       clearInterval(dt);
       clearInterval(nt);
+      clearInterval(st);
     };
-  }, [loadLarkStatus, loadDevServerStatus, loadAgentNodes]);
+  }, [loadLarkStatus, loadDevServerStatus, loadAgentNodes, checkSourcesHealth]);
 
   useEffect(() => {
     if (!activeBoardId) return;
@@ -524,6 +564,8 @@ function generateRandomCardTitle(count: number): string {
         isSyncingSources={isSyncingSources}
         lastSyncedText={lastSyncedText}
         larkListenerStatus={larkListenerStatus}
+        onOpenSources={() => setShowSources(true)}
+        sourcesAlert={sourcesAlert}
         isImmersive={isImmersive}
         onToggleImmersive={onToggleImmersive}
         onOpenArchiveTrash={() => setShowArchiveTrash(true)}
@@ -532,6 +574,26 @@ function generateRandomCardTitle(count: number): string {
           refresh();
         }}
       />
+      {/* Feishu / Sources Alert Banner */}
+      {sourcesAlert.hasError && (
+        <div className="bg-amber-50/95 border-b border-amber-200 px-4 py-2 flex items-center justify-between text-xs text-amber-900 shadow-xs z-10">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="flex h-2 w-2 relative flex-shrink-0">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+            </span>
+            <span className="font-semibold flex-shrink-0">飞书数据源提示：</span>
+            <span className="truncate">{sourcesAlert.message || '飞书 CLI 凭证失效或未绑定，将无法正常拉取飞书待办任务。'}</span>
+          </div>
+          <button
+            onClick={() => setShowSources(true)}
+            className="ml-3 px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded font-medium text-xs flex items-center gap-1.5 transition-colors cursor-pointer flex-shrink-0 shadow-xs"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            <span>重新扫码绑定</span>
+          </button>
+        </div>
+      )}
       <div className="flex-1 flex min-h-0">
         <BoardActivityBar
           board={activeBoard}
@@ -765,7 +827,17 @@ function generateRandomCardTitle(count: number): string {
         />
       )}
       {showSources && activeBoard && (
-        <SourcesModal boardId={activeBoard.id} onClose={() => setShowSources(false)} onImported={() => refresh()} />
+        <SourcesModal
+          boardId={activeBoard.id}
+          onClose={() => {
+            setShowSources(false);
+            checkSourcesHealth();
+          }}
+          onImported={() => {
+            refresh();
+            checkSourcesHealth();
+          }}
+        />
       )}
       {showRepoModal && activeBoard && (
         <ErrorBoundary fallbackTitle="项目代码仓弹窗加载遇到异常" onReset={() => setShowRepoModal(false)}>

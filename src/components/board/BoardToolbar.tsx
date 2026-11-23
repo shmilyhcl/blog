@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown, Archive, Download, Upload } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown, Archive, Download, Upload, Link2 } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
 import { showToast } from '../feedback';
 
@@ -29,6 +29,8 @@ interface Props {
   isSyncingSources?: boolean;
   lastSyncedText?: string | null;
   larkListenerStatus?: { running: boolean; ready: boolean; eventCount: number; error: string | null; hint: string | null } | null;
+  onOpenSources?: () => void;
+  sourcesAlert?: { hasError?: boolean; feishuAuthed?: boolean; message?: string | null };
   isImmersive?: boolean;
   onToggleImmersive?: () => void;
   onOpenArchiveTrash?: () => void;
@@ -45,6 +47,7 @@ export default function BoardToolbar({
   board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange,
   newCardInputRef, newCardButtonRef, searchInputRef, resultCount,
   onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus,
+  onOpenSources, sourcesAlert,
   isImmersive, onToggleImmersive, onOpenArchiveTrash, onImportBoard
 }: Props) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -182,6 +185,30 @@ export default function BoardToolbar({
 
       {/* ── Right Section: Sync, Views & Actions ───────────────────────── */}
       <div className="flex items-center gap-1.5 flex-shrink-0">
+        {/* Feishu & Data Sources binding button / status */}
+        {onOpenSources && (
+          <button
+            onClick={onOpenSources}
+            className={`h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border font-medium text-xs whitespace-nowrap cursor-pointer transition-all ${
+              sourcesAlert?.hasError
+                ? 'border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 shadow-xs'
+                : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700 shadow-xs'
+            }`}
+            title={sourcesAlert?.hasError ? `${sourcesAlert.message || '飞书未绑定或凭证过期'} - 点击重新绑定` : '管理外部数据源与飞书绑定'}
+          >
+            <Link2 className={`w-3.5 h-3.5 ${sourcesAlert?.hasError ? 'text-amber-600' : 'text-emerald-600'}`} />
+            {sourcesAlert?.hasError ? (
+              <span className="flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                <span>飞书未绑定/已过期</span>
+                <span className="underline ml-0.5 text-amber-700">重新绑定</span>
+              </span>
+            ) : (
+              <span>数据源 / 飞书</span>
+            )}
+          </button>
+        )}
+
         {/* Sync Tasks */}
         <button
           onClick={() => onSyncSources?.()}

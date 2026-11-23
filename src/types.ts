@@ -295,8 +295,17 @@ export interface Card {
   grid_w: number;
   grid_h: number;
   agent_run_id: string | null;
-  agent_status: 'idle' | 'running' | 'completed' | 'failed' | 'queued';
+  agent_status: 'idle' | 'running' | 'completed' | 'failed' | 'queued' | 'awaiting_approval' | 'interrupted';
   agent_summary: string | null;
+  run_status?: 'running' | 'completed' | 'failed' | 'awaiting_approval' | 'interrupted' | 'queued' | null;
+  run_agent_type?: string | null;
+  run_current_chats?: number | null;
+  run_max_chats?: number | null;
+  run_current_tokens?: number | null;
+  run_max_tokens?: number | null;
+  run_executor?: string | null;
+  run_working_dir?: string | null;
+  run_blocked_reason?: string | null;
   source?: string | null;          // 'local' or a task-source id (external import)
   external_ref?: string | null;    // stable id in the external source
   external_url?: string | null;    // link back to the external task

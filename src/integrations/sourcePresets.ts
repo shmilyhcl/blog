@@ -105,8 +105,25 @@ export function getPresetStatus(presetId: string, force = false): PresetStatus {
     } else {
       status = { installed: true, authed: false };
       try {
-        execSync(preset.authStatusCommand, { encoding: 'utf8', timeout: 15_000, stdio: 'pipe' });
-        status.authed = true;
+        const out = execSync(preset.authStatusCommand, { encoding: 'utf8', timeout: 15_000, stdio: 'pipe' });
+        try {
+          const parsed = JSON.parse(out);
+          if (parsed && typeof parsed === 'object' && parsed.identities) {
+            if (parsed.identities.user) {
+              const userAvailable = Boolean(parsed.identities.user.available);
+              status.authed = userAvailable;
+              if (!userAvailable) {
+                status.error = parsed.identities.user.message || '飞书用户凭证已过期，请重新登录授权';
+              }
+            } else {
+              status.authed = true;
+            }
+          } else {
+            status.authed = true;
+          }
+        } catch {
+          status.authed = true;
+        }
       } catch (e: any) {
         // Non-zero exit = not authorized (normal); other failures surface the message.
         const msg = String(e?.message || '');

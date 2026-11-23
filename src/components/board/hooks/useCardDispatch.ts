@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import type { Card } from '../../../types';
 
 export function useCardDispatch(boardId: string | null, card: Card | null) {
-  const [agentStatus, setAgentStatus] = useState<'idle' | 'running' | 'completed' | 'failed' | 'interrupted' | 'queued'>('idle');
+  const [agentStatus, setAgentStatus] = useState<'idle' | 'running' | 'completed' | 'failed' | 'interrupted' | 'queued' | 'awaiting_approval'>('idle');
   const [agentSummary, setAgentSummary] = useState<string | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -14,9 +14,9 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     setRunId(card?.agent_run_id ?? null);
   }, [card?.agent_status, card?.agent_summary, card?.agent_run_id, card?.id]);
 
-  // While running or queued, periodically re-fetch the card to pick up server-side updates
+  // While running, queued, or awaiting_approval, periodically re-fetch the card to pick up server-side updates
   useEffect(() => {
-    if ((agentStatus !== 'running' && agentStatus !== 'queued') || !card || !boardId) return;
+    if ((agentStatus !== 'running' && agentStatus !== 'queued' && agentStatus !== 'awaiting_approval') || !card || !boardId) return;
     refreshTimerRef.current = setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       try {
@@ -34,7 +34,7 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
             fresh = (listData.cards as Card[]).find(c => c.id === card.id);
           }
         }
-        if (fresh && (fresh.agent_status !== 'running' && fresh.agent_status !== 'queued')) {
+        if (fresh && (fresh.agent_status !== 'running' && fresh.agent_status !== 'queued' && fresh.agent_status !== 'awaiting_approval')) {
           setAgentStatus(fresh.agent_status);
           setAgentSummary(fresh.agent_summary);
           setRunId(fresh.agent_run_id);
@@ -138,5 +138,23 @@ export function useCardDispatch(boardId: string | null, card: Card | null) {
     }
   }, [runId]);
 
-  return { dispatch, resume, cancelQueue, agentStatus, agentSummary, runId, fetchLogs };
+  const approveRun = useCallback(async (isApproved: boolean, feedback?: string): Promise<boolean> => {
+    if (!runId) return false;
+    try {
+      const r = await fetch(`/api/agent/runs/${runId}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isApproved, feedback }),
+      });
+      if (r.ok) {
+        setAgentStatus(isApproved ? 'running' : 'failed');
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [runId]);
+
+  return { dispatch, resume, cancelQueue, agentStatus, agentSummary, runId, fetchLogs, approveRun };
 }

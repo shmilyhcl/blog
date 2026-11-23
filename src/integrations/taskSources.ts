@@ -85,17 +85,20 @@ function parseDueDate(t: any): string | undefined {
 }
 
 function normalizeTasks(raw: any): ExternalTask[] {
-  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.tasks) ? raw.tasks : [];
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.tasks) ? raw.tasks : Array.isArray(raw?.data?.items) ? raw.data.items : [];
   return list
-    .map((t: any) => ({
-      ref: String(t?.ref ?? t?.id ?? ''),
-      title: String(t?.title ?? t?.name ?? '').trim(),
-      description: t?.description || t?.content || undefined,
-      url: t?.url || undefined,
-      status: t?.status ? String(t.status).toLowerCase() : undefined,
-      tags: Array.isArray(t?.tags) ? t.tags.map(String) : undefined,
-      due_date: parseDueDate(t),
-    }))
+    .map((t: any) => {
+      const rawRef = t?.ref || t?.guid || t?.id || t?.task_id || '';
+      return {
+        ref: String(rawRef === 'null' || rawRef === 'undefined' ? (t?.guid || t?.id || '') : rawRef).trim(),
+        title: String(t?.summary || t?.title || t?.name || '').trim(),
+        description: t?.description || t?.content || undefined,
+        url: t?.url || undefined,
+        status: t?.status ? String(t.status).toLowerCase() : (t?.completed ? 'completed' : 'in_progress'),
+        tags: Array.isArray(t?.tags) ? t.tags.map(String) : undefined,
+        due_date: parseDueDate(t),
+      };
+    })
     .filter(t => t.ref && t.title);
 }
 

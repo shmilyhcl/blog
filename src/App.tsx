@@ -15,9 +15,9 @@ const KnowledgePanel = lazy(() => import('./components/KnowledgePanel'));
 const BoardWorkspace = lazy(() => import('./components/board/BoardWorkspace'));
 const AgentFleetPanel = lazy(() => import('./components/AgentFleetPanel'));
 
-type TabKey = 'developer' | 'tasker' | 'story' | 'board' | 'fleet' | 'knowledge' | 'projects' | 'templates' | 'console';
+type TabKey = 'board' | 'projects' | 'developer' | 'fleet' | 'knowledge' | 'templates' | 'console' | 'tasker' | 'story';
 
-const TAB_KEYS: TabKey[] = ['developer', 'tasker', 'story', 'board', 'fleet', 'knowledge', 'projects', 'templates', 'console'];
+const TAB_KEYS: TabKey[] = ['board', 'projects', 'developer', 'fleet', 'knowledge', 'templates', 'console', 'tasker', 'story'];
 
 function tabFromHash(): TabKey | null {
   const hash = window.location.hash.replace(/^#/, '');
@@ -47,8 +47,8 @@ function HeaderClock() {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>(() => tabFromHash() ?? 'developer');
-  const [visitedTabs, setVisitedTabs] = useState<Set<TabKey>>(() => new Set([tabFromHash() ?? 'developer']));
+  const [activeTab, setActiveTab] = useState<TabKey>(() => tabFromHash() ?? 'board');
+  const [visitedTabs, setVisitedTabs] = useState<Set<TabKey>>(() => new Set([tabFromHash() ?? 'board']));
 
   const [isImmersive, setIsImmersive] = useState<boolean>(() => {
     try {
@@ -153,6 +153,34 @@ export default function App() {
           {/* Tab Navigation */}
           <div className="flex items-center gap-1 p-1 bg-slate-100/60 rounded-xl overflow-x-auto max-w-full">
             <button
+              onClick={() => openTab('board')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
+                activeTab === 'board'
+                  ? 'text-white bg-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>工作看板</span>
+              </div>
+            </button>
+
+            <button
+              onClick={() => openTab('projects')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
+                activeTab === 'projects'
+                  ? 'text-white bg-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>项目检视</span>
+              </div>
+            </button>
+
+            <button
               onClick={() => openTab('developer')}
               className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'developer'
@@ -166,51 +194,6 @@ export default function App() {
                 {status.awaitingClaudeDev > 0 && (
                   <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse ml-0.5" title={`${status.awaitingClaudeDev} 个运行等待审批`} />
                 )}
-              </div>
-            </button>
-
-            <button
-              onClick={() => openTab('tasker')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
-                activeTab === 'tasker'
-                  ? 'text-white bg-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
-              }`}
-            >
-              <div className="flex items-center gap-1.5">
-                <Cpu className="w-3.5 h-3.5" />
-                <span>数据抓取</span>
-                {status.awaitingTasker > 0 && (
-                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse ml-0.5" title={`${status.awaitingTasker} 个运行等待审批`} />
-                )}
-              </div>
-            </button>
-
-            <button
-              onClick={() => openTab('story')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
-                activeTab === 'story'
-                  ? 'text-white bg-rose-600 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
-              }`}
-            >
-              <div className="flex items-center gap-1.5">
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>小说创作</span>
-              </div>
-            </button>
-
-            <button
-              onClick={() => openTab('board')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
-                activeTab === 'board'
-                  ? 'text-white bg-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
-              }`}
-            >
-              <div className="flex items-center gap-1.5">
-                <LayoutGrid className="w-3.5 h-3.5" />
-                <span>工作看板</span>
               </div>
             </button>
 
@@ -244,20 +227,6 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => openTab('projects')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
-                activeTab === 'projects'
-                  ? 'text-white bg-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
-              }`}
-            >
-              <div className="flex items-center gap-1.5">
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>项目检视</span>
-              </div>
-            </button>
-
-            <button
               onClick={() => openTab('templates')}
               className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
                 activeTab === 'templates'
@@ -282,6 +251,37 @@ export default function App() {
               <div className="flex items-center gap-1.5">
                 <Server className="w-3.5 h-3.5" />
                 <span>控制台</span>
+              </div>
+            </button>
+
+            <button
+              onClick={() => openTab('tasker')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
+                activeTab === 'tasker'
+                  ? 'text-white bg-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5" />
+                <span>数据抓取</span>
+                {status.awaitingTasker > 0 && (
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse ml-0.5" title={`${status.awaitingTasker} 个运行等待审批`} />
+                )}
+              </div>
+            </button>
+
+            <button
+              onClick={() => openTab('story')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer flex-shrink-0 whitespace-nowrap ${
+                activeTab === 'story'
+                  ? 'text-white bg-rose-600 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>小说创作</span>
               </div>
             </button>
           </div>
@@ -347,33 +347,6 @@ export default function App() {
             preserves each panel's local state — active run, form inputs,
             selected docs, canvas edits. Lazy chunks load on first visit. */}
         <div>
-          {visitedTabs.has('developer') && (
-            <div className={activeTab === 'developer' ? '' : 'hidden'}>
-              <ErrorBoundary fallbackTitle="Agent 开发面板遇到渲染错误">
-                <Suspense fallback={<PanelFallback />}>
-                  <Agent1Panel onRefreshStatus={fetchStatus} />
-                </Suspense>
-              </ErrorBoundary>
-            </div>
-          )}
-          {visitedTabs.has('tasker') && (
-            <div className={activeTab === 'tasker' ? '' : 'hidden'}>
-              <ErrorBoundary fallbackTitle="任务编排面板遇到渲染错误">
-                <Suspense fallback={<PanelFallback />}>
-                  <Agent2Panel onRefreshStatus={fetchStatus} />
-                </Suspense>
-              </ErrorBoundary>
-            </div>
-          )}
-          {visitedTabs.has('story') && (
-            <div className={activeTab === 'story' ? '' : 'hidden'}>
-              <ErrorBoundary fallbackTitle="故事流面板遇到渲染错误">
-                <Suspense fallback={<PanelFallback />}>
-                  <Agent3Panel />
-                </Suspense>
-              </ErrorBoundary>
-            </div>
-          )}
           {visitedTabs.has('board') && (
             <div className={activeTab === 'board' ? (isImmersive ? 'flex-1 flex flex-col min-h-screen' : '') : 'hidden'}>
               <ErrorBoundary fallbackTitle="工作看板遇到渲染错误">
@@ -381,6 +354,24 @@ export default function App() {
                   <div className={isImmersive ? 'flex-1 flex flex-col min-h-[calc(100vh-20px)]' : 'flex-1 flex flex-col min-h-[calc(100vh-120px)]'}>
                     <BoardWorkspace isImmersive={isImmersive} onToggleImmersive={toggleImmersive} />
                   </div>
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.has('projects') && (
+            <div className={activeTab === 'projects' ? '' : 'hidden'}>
+              <ErrorBoundary fallbackTitle="项目管理面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <ProjectsPanel onRefreshStatus={fetchStatus} />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.has('developer') && (
+            <div className={activeTab === 'developer' ? '' : 'hidden'}>
+              <ErrorBoundary fallbackTitle="Agent 开发面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <Agent1Panel onRefreshStatus={fetchStatus} />
                 </Suspense>
               </ErrorBoundary>
             </div>
@@ -403,15 +394,6 @@ export default function App() {
               </ErrorBoundary>
             </div>
           )}
-          {visitedTabs.has('projects') && (
-            <div className={activeTab === 'projects' ? '' : 'hidden'}>
-              <ErrorBoundary fallbackTitle="项目管理面板遇到渲染错误">
-                <Suspense fallback={<PanelFallback />}>
-                  <ProjectsPanel onRefreshStatus={fetchStatus} />
-                </Suspense>
-              </ErrorBoundary>
-            </div>
-          )}
           {visitedTabs.has('templates') && (
             <div className={activeTab === 'templates' ? '' : 'hidden'}>
               <ErrorBoundary fallbackTitle="技术模板面板遇到渲染错误">
@@ -426,6 +408,24 @@ export default function App() {
               <ErrorBoundary fallbackTitle="系统控制台遇到渲染错误">
                 <Suspense fallback={<PanelFallback />}>
                   <Console status={status} onRefreshStatus={fetchStatus} />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.has('tasker') && (
+            <div className={activeTab === 'tasker' ? '' : 'hidden'}>
+              <ErrorBoundary fallbackTitle="任务编排面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <Agent2Panel onRefreshStatus={fetchStatus} />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.has('story') && (
+            <div className={activeTab === 'story' ? '' : 'hidden'}>
+              <ErrorBoundary fallbackTitle="故事流面板遇到渲染错误">
+                <Suspense fallback={<PanelFallback />}>
+                  <Agent3Panel />
                 </Suspense>
               </ErrorBoundary>
             </div>
