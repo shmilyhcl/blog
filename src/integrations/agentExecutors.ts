@@ -26,9 +26,11 @@
 import { execSync, spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
-import { getRun, updateRun, createLog, getSetting } from '../db/sqlite';
+import os from 'os';
+import { getRun, updateRun, createLog, getSetting, recordAgentNodeUsage } from '../db/sqlite';
 import { trackRunOutcome } from '../agent/metrics';
 import { findDangerousMarkers } from '../safetyRules';
+import { classifyAgentError, isSoftFailureOutput } from '../services/agentDiagnostics';
 
 export type KnownExecutorId = 'claude' | 'codex' | 'pi';
 export type ExecutorId = string;
@@ -44,11 +46,25 @@ interface ExecutorSpec {
   custom?: boolean;
 }
 
+const ZCODE_APP_CLI = '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs';
+const ZCODE_APP_PROVIDER_CFG = '/Applications/ZCode.app/Contents/Resources/config/provider/zcode-builtin.json';
+const CODEARTS_LOCAL_CLI = path.join(os.homedir(), '.codeartsdoer', 'installers', 'codearts');
+
 const BUILTIN_SPECS: ExecutorSpec[] = [
   { id: 'claude', name: 'Claude Code', binary: 'claude', defaultArgs: '--print', description: '深度监督流水线（流式安全评审 + 轮次评估 + 交付门）' },
+  { id: 'antigravity', name: 'Antigravity CLI', binary: 'agy', defaultArgs: '-p', description: 'Google Antigravity 终端 Agent（agy -p 无头模式）' },
+  { id: 'codearts', name: 'CodeArts CLI', binary: fs.existsSync(CODEARTS_LOCAL_CLI) ? CODEARTS_LOCAL_CLI : 'codearts', defaultArgs: 'run --auto', description: '华为云 CodeArts Doer 终端 Agent（codearts run --auto 无头模式；需配置 CODEARTS_CLI_AK/SK 并信任工作目录）' },
+  { id: 'zcode', name: 'ZCode CLI', binary: fs.existsSync(ZCODE_APP_CLI) ? ZCODE_APP_CLI : 'zcode', defaultArgs: '-p', description: 'ZCode 终端 Agent（自动注入 ZCode.app 内置 provider 配置）' },
   { id: 'codex', name: 'OpenAI Codex CLI', binary: 'codex', defaultArgs: 'exec -', description: '通用执行器：stdin 提示词，stdout 结果' },
   { id: 'pi', name: 'PI Agent', binary: 'pi', defaultArgs: '', description: '通用执行器：stdin 提示词，stdout 结果' },
 ];
+
+/** Resolve the executable path/name for a known executor id (handles non-PATH installers like ~/.codeartsdoer). */
+export function resolveExecutorBinary(executorId: string): string {
+  const spec = listExecutorSpecs().find(s => s.id === executorId);
+  if (spec) return spec.binary;
+  return DISCOVERY_CANDIDATES.find(c => c.id === executorId)?.binary || executorId || 'claude';
+}
 
 export interface CustomExecutorConfig {
   id: string;
@@ -187,6 +203,7 @@ export const DISCOVERY_CANDIDATES: AgentDiscoveryCandidate[] = [
   { id: 'gemini', name: 'Gemini CLI', binary: 'gemini', configDirs: ['.gemini'], headlessArgs: '-p', note: 'Google 账号免费档', install: { command: 'npm install -g @google/gemini-cli' } },
   { id: 'qwen', name: 'Qwen Code', binary: 'qwen', configDirs: ['.qwen'], headlessArgs: '-p', note: '阿里 Qwen OAuth 免费额度', install: { command: 'npm install -g @qwen-code/qwen-code' } },
   { id: 'antigravity', name: 'Antigravity CLI', binary: 'agy', aliases: ['antigravity'], configDirs: ['.antigravity'], headlessArgs: '-p', note: 'Google 官方终端 Agent（agy -p 无头模式，本机已装 v1.1.25）', install: { command: 'npm install -g @google/antigravity-cli', docsUrl: 'https://antigravity.google/docs/install' } },
+  { id: 'codearts', name: 'CodeArts CLI', binary: fs.existsSync(CODEARTS_LOCAL_CLI) ? CODEARTS_LOCAL_CLI : 'codearts', aliases: ['codearts-cli'], configDirs: ['.codeartsdoer'], headlessArgs: 'run --auto', note: '华为云 CodeArts Doer 终端 Agent（codearts run --auto；无头运行需配置 CODEARTS_CLI_AK / CODEARTS_CLI_SK 并信任工作目录）' },
   { id: 'dsh', name: 'DeepSeek Harness', binary: 'dsh', configDirs: ['.dsh'], headlessArgs: '--profile headless', note: '一次性任务；stdout 静默，日志在 ~/.dsh/sessions', install: { command: 'npm install -g @deepseek-ai/dsh', docsUrl: 'https://github.com/deepseek-ai/deepseek-harness' } },
   { id: 'codebuddy', name: 'CodeBuddy (Work Buddy)', binary: 'codebuddy', aliases: ['workbuddy'], configDirs: ['.codebuddy'], headlessArgs: '-p -y', note: '腾讯 WorkBuddy 生态 CLI', install: { command: 'npm install -g @tencent-ai/codebuddy-code', docsUrl: 'https://www.npmjs.com/package/@tencent-ai/codebuddy-code' } },
   { id: 'zcode', name: 'ZCode', binary: 'zcode', configDirs: ['.zcode'], headlessArgs: '-p', note: 'claude 系范式，以实测为准' },
@@ -281,7 +298,11 @@ export function runGenericAgentCli(
   const spec = listExecutorSpecs().find(s => s.id === executorId) || BUILTIN_SPECS[0];
   const override = getSetting(`agentExecArgs_${spec.id}`, '').trim();
   const args = (override || spec.defaultArgs).split(/\s+/).filter(Boolean);
-  const cmd = buildGenericAgentCommand(spec.binary, args, {
+  const passPromptAsArg =
+    ((spec.binary === 'agy' || spec.id === 'zcode') && args[args.length - 1] === '-p') ||
+    (spec.id === 'codearts' && args[0] === 'run');
+  const finalArgs = passPromptAsArg ? [...args, prompt] : args;
+  const cmd = buildGenericAgentCommand(spec.binary, finalArgs, {
     workingDir,
     docker: resolveDockerIsolation(),
   });
@@ -294,6 +315,9 @@ export function runGenericAgentCli(
       if (v === undefined) continue;
       if (/API_KEY|APIKEY|_TOKEN|_SECRET|_PASSWORD|PRIVATE_KEY/i.test(k)) continue;
       env[k] = v;
+    }
+    if (spec.id === 'zcode' && fs.existsSync(ZCODE_APP_PROVIDER_CFG) && !env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE) {
+      env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = ZCODE_APP_PROVIDER_CFG;
     }
   }
 
@@ -343,7 +367,9 @@ export function runGenericAgentCli(
     });
     child.on('exit', (code) => settle(code));
 
-    child.stdin.write(prompt);
+    if (!passPromptAsArg) {
+      child.stdin.write(prompt);
+    }
     child.stdin.end();
   });
 }
@@ -387,7 +413,12 @@ export async function runGenericAgentStep(runId: string): Promise<void> {
   updateRun({ id: runId, currentChats: 1 });
   const result = await runGenericAgentCli(executorId, run.targetGoal, run.workingDir, run.maxTime);
 
-  if (result.exitCode === 0 && !result.timedOut) {
+  const isSoftFailure = isSoftFailureOutput(spec.id, result.output);
+  const assignedNodeId = (run as any).node_id || (run as any).nodeId;
+  const estimatedTokens = Math.max(100, Math.round((run.targetGoal.length + result.output.length) / 4));
+  const estimatedCostUsd = Number((estimatedTokens * 0.000003).toFixed(4));
+
+  if (result.exitCode === 0 && !result.timedOut && !isSoftFailure) {
     log('claude_text', `📥 ${spec.name} 输出:\n${result.output.slice(0, 8000) || '(无输出)'}`);
     // Heuristic post-hoc safety net: generic executors are not supervised
     // in-flight, so dangerous markers in a "successful" output send the run
@@ -395,20 +426,63 @@ export async function runGenericAgentStep(runId: string): Promise<void> {
     const dangerHits = findDangerousMarkers(result.output);
     if (dangerHits.length > 0) {
       log('error', `🚨 ${spec.name} 输出中发现危险操作标记（${dangerHits.slice(0, 3).join('、')}），已标记为失败等待人工复核。`, { isSafe: false });
-      updateRun({ id: runId, status: 'failed' });
+      updateRun({ id: runId, status: 'failed', currentTokens: estimatedTokens });
+      if (assignedNodeId) {
+        try { recordAgentNodeUsage(assignedNodeId, { tokens: estimatedTokens, costUsd: estimatedCostUsd, success: false }); } catch {}
+      }
       trackRunOutcome(false);
       return;
     }
     log('result', result.output.slice(0, 400) || `${spec.name} 执行完成（无输出）`);
-    updateRun({ id: runId, status: 'completed', currentTokens: Math.round(result.output.length / 4) });
+    updateRun({ id: runId, status: 'completed', currentTokens: estimatedTokens });
+    if (assignedNodeId) {
+      try {
+        recordAgentNodeUsage(assignedNodeId, { tokens: estimatedTokens, costUsd: estimatedCostUsd, success: true });
+        const { updateAgentNode } = await import('../db/sqlite');
+        updateAgentNode(assignedNodeId, { last_error: null });
+      } catch {}
+    }
     trackRunOutcome(true);
   } else {
+    const diag = classifyAgentError(
+      result.timedOut ? `执行超时（限制 ${run.maxTime}s）` : result.output,
+      spec.id,
+      { workingDir: run.workingDir, exitCode: result.exitCode }
+    );
     const reason = result.timedOut
       ? `执行超时（限制 ${run.maxTime}s）`
-      : `${spec.name} 退出码 ${result.exitCode ?? '信号终止'}`;
+      : isSoftFailure
+        ? `${spec.name} ${diag.title}`
+        : `${spec.name} 退出码 ${result.exitCode ?? '信号终止'}`;
     log('claude_text', `📥 ${spec.name} 输出:\n${result.output.slice(0, 4000) || '(无输出)'}`, { isSafe: false });
     log('error', `${reason}\n${result.output.slice(-1500)}`);
-    updateRun({ id: runId, status: 'failed' });
+    log('system', `💡 故障诊断 [${diag.badge}]：${diag.hint}`);
+
+    if (assignedNodeId) {
+      try {
+        recordAgentNodeUsage(assignedNodeId, { tokens: estimatedTokens, costUsd: estimatedCostUsd, success: false });
+        const { updateAgentNode, addFleetEvent } = await import('../db/sqlite');
+        const errText = `${diag.badge} ${diag.title}：${diag.hint}`;
+        if (diag.recommendedStatus === 'offline' || diag.recommendedStatus === 'quota_exhausted') {
+          updateAgentNode(assignedNodeId, {
+            status: diag.recommendedStatus,
+            last_error: errText,
+          });
+          addFleetEvent(
+            diag.recommendedStatus === 'quota_exhausted' ? 'quota_exhausted' : 'node_offline',
+            `${diag.badge}：${spec.name}`,
+            diag.hint,
+            undefined,
+            (run as any).card_id || undefined,
+            assignedNodeId
+          );
+        } else {
+          updateAgentNode(assignedNodeId, { last_error: errText });
+        }
+      } catch { /* best effort */ }
+    }
+
+    updateRun({ id: runId, status: 'failed', currentTokens: estimatedTokens });
     trackRunOutcome(false);
   }
 }

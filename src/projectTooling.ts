@@ -946,5 +946,208 @@ export async function listCardWorktrees(
   }
 }
 
+/**
+ * Generate a clean semantic git branch name from card metadata (title, role, tags, id).
+ */
+export function generateSemanticBranchName(card: {
+  id: string;
+  title: string;
+  agent_role?: string | null;
+  tags?: string[];
+}): string {
+  const title = (card.title || '').trim();
+  const lower = title.toLowerCase();
+
+  let prefix = 'feat';
+  if (/修复|fix|bug|解决|异常|报错/i.test(lower)) prefix = 'fix';
+  else if (/重构|refactor|优化|optimize/i.test(lower)) prefix = 'refactor';
+  else if (/文档|doc/i.test(lower)) prefix = 'docs';
+  else if (card.agent_role === 'qa') prefix = 'qa';
+  else if (card.agent_role === 'deploy') prefix = 'deploy';
+
+  const keywordMap: Array<[RegExp, string]> = [
+    [/博客|blog/i, 'blog'],
+    [/登录|认证|鉴权|auth|login/i, 'auth'],
+    [/草稿|draft/i, 'draft'],
+    [/分类|category/i, 'category'],
+    [/点赞|like/i, 'like'],
+    [/日间|夜间|主题|theme|dark|light/i, 'theme'],
+    [/标签|tag/i, 'tag'],
+    [/后台|管理|admin/i, 'admin'],
+    [/系统|平台|system/i, 'system'],
+    [/前端|界面|玻璃|ui|glass/i, 'ui'],
+    [/后端|接口|服务|api|backend/i, 'api'],
+    [/数据库|存储|sqlite|db/i, 'db'],
+    [/测试|用例|test/i, 'test'],
+    [/部署|deploy/i, 'deploy'],
+  ];
+
+  const slugs: string[] = [];
+  for (const [re, token] of keywordMap) {
+    if (re.test(title) && !slugs.includes(token)) {
+      slugs.push(token);
+      if (slugs.length >= 3) break;
+    }
+  }
+
+  // Fallback to ASCII words from title if no Chinese/mapped keywords matched
+  if (slugs.length === 0) {
+    const asciiWords = title
+      .replace(/[^a-zA-Z0-9\s-]/g, ' ')
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(w => w.length >= 2)
+      .slice(0, 3);
+    slugs.push(...asciiWords);
+  }
+
+  const shortId = card.id.replace(/^card_/, '').split('_').pop()?.slice(0, 6) || card.id.slice(-6);
+  const slugPart = slugs.length > 0 ? `${slugs.join('-')}-${shortId}` : `task-${shortId}`;
+  return `${prefix}/${slugPart}`.replace(/[^a-z0-9/_-]/g, '-').replace(/-+/g, '-');
+}
+
+/**
+ * Bind a remote Git URL (e.g. https://github.com/shmilyhcl/blog.git) to a working directory.
+ * Initializes git if needed and configures `origin` remote.
+ */
+export async function bindGitRemoteRepo(
+  workingDir: string,
+  remoteUrl: string
+): Promise<{ success: boolean; workingDir: string; remoteUrl: string; message: string }> {
+  const resolved = path.resolve(workingDir);
+  const trimmedUrl = remoteUrl.trim();
+  if (!trimmedUrl) {
+    return { success: false, workingDir: resolved, remoteUrl: '', message: 'Git 仓库地址不能为空' };
+  }
+
+  if (!fs.existsSync(resolved)) {
+    fs.mkdirSync(resolved, { recursive: true });
+  }
+
+  let isGit = false;
+  try {
+    const out = await spawnGit(resolved, ['rev-parse', '--is-inside-work-tree']);
+    isGit = out.trim() === 'true';
+  } catch {
+    isGit = false;
+  }
+
+  try {
+    if (!isGit) {
+      // If directory is empty, we can try cloning directly; otherwise git init + remote add
+      const entries = fs.readdirSync(resolved).filter(f => f !== '.DS_Store');
+      if (entries.length === 0) {
+        try {
+          await spawnGit(path.dirname(resolved), ['clone', trimmedUrl, path.basename(resolved)]);
+          return { success: true, workingDir: resolved, remoteUrl: trimmedUrl, message: `已从远端仓库克隆至 ${resolved}` };
+        } catch {
+          // Remote might be empty or unreachable; fall back to git init
+        }
+      }
+      await spawnGit(resolved, ['init']);
+    }
+
+    // Set or add origin remote
+    let hasOrigin = false;
+    try {
+      await spawnGit(resolved, ['remote', 'get-url', 'origin']);
+      hasOrigin = true;
+    } catch {
+      hasOrigin = false;
+    }
+
+    if (hasOrigin) {
+      await spawnGit(resolved, ['remote', 'set-url', 'origin', trimmedUrl]);
+    } else {
+      await spawnGit(resolved, ['remote', 'add', 'origin', trimmedUrl]);
+    }
+
+    // Best-effort fetch (never fail if offline or repo is empty)
+    try {
+      await spawnGit(resolved, ['fetch', 'origin']);
+    } catch { /* ignore */ }
+
+    return {
+      success: true,
+      workingDir: resolved,
+      remoteUrl: trimmedUrl,
+      message: `已绑定远端仓库 origin -> ${trimmedUrl}`,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      workingDir: resolved,
+      remoteUrl: trimmedUrl,
+      message: `绑定远端仓库失败: ${err?.message || String(err)}`,
+    };
+  }
+}
+
+/**
+ * Ensure a card has a semantic Git branch created and checked out in workingDir.
+ */
+export async function ensureCardGitBranch(
+  workingDir: string,
+  card: { id: string; title: string; git_branch?: string | null; agent_role?: string | null; tags?: string[] },
+  remoteUrl?: string | null
+): Promise<{ success: boolean; branch: string; created: boolean; message: string }> {
+  const resolved = path.resolve(workingDir);
+  const branch = card.git_branch?.trim() || generateSemanticBranchName(card);
+  const created = !card.git_branch?.trim();
+
+  if (!fs.existsSync(resolved)) {
+    fs.mkdirSync(resolved, { recursive: true });
+  }
+
+  if (remoteUrl && remoteUrl.trim()) {
+    await bindGitRemoteRepo(resolved, remoteUrl.trim());
+  }
+
+  let isGit = false;
+  try {
+    const out = await spawnGit(resolved, ['rev-parse', '--is-inside-work-tree']);
+    isGit = out.trim() === 'true';
+  } catch {
+    isGit = false;
+  }
+
+  try {
+    if (!isGit) {
+      await spawnGit(resolved, ['init']);
+    }
+
+    // Check if repository has at least one commit (HEAD exists)
+    let hasHead = false;
+    try {
+      await spawnGit(resolved, ['rev-parse', '--verify', 'HEAD']);
+      hasHead = true;
+    } catch {
+      hasHead = false;
+    }
+
+    if (!hasHead) {
+      // Create initial commit or switch orphan branch
+      await spawnGit(resolved, ['checkout', '-B', branch]);
+    } else {
+      await spawnGit(resolved, ['checkout', '-B', branch]);
+    }
+
+    return {
+      success: true,
+      branch,
+      created,
+      message: `已${created ? '自动创建并' : ''}切换至分支 ${branch}`,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      branch,
+      created: false,
+      message: `创建/切换分支失败: ${err?.message || String(err)}`,
+    };
+  }
+}
+
 // Re-export types consumed by the caller
 export type { AgentRun } from './types';

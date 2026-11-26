@@ -239,7 +239,8 @@ export default function BoardAgentBindingModal({ board, onClose, onUpdateBoard }
                 {nodes.map(node => {
                   const enabled = isNodeEnabled(node.id);
                   const remPct = Math.max(0, Math.round((1 - (node.quota_usage_ratio ?? 0)) * 100));
-                  const isQuotaLimited = node.status === 'quota_exhausted' || node.quota_allowed === false;
+                  const isOffline = node.status === 'offline';
+                  const isQuotaLimited = !isOffline && (node.status === 'quota_exhausted' || node.quota_allowed === false);
 
                   return (
                     <div
@@ -263,6 +264,11 @@ export default function BoardAgentBindingModal({ board, onClose, onUpdateBoard }
                             <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 text-slate-600">
                               {node.transport === 'ssh' ? `SSH ${node.host}` : `LOCAL (${node.executor})`}
                             </span>
+                            {isOffline && (
+                              <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.2 rounded bg-slate-200 text-slate-700">
+                                ⚫ 离线
+                              </span>
+                            )}
                             {isQuotaLimited && (
                               <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.2 rounded bg-amber-100 text-amber-800">
                                 <ShieldAlert className="w-2.5 h-2.5" />今日限额已满

@@ -25,13 +25,22 @@ interface DiscoveryCandidate {
 
 type RoleStat = { completed: number; failed: number; successRate: number; avgSeconds: number };
 
-/** Sync one node's real usage (ccusage backflow). */
+function formatTokenCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+/** Sync one node's real usage (multi-agent native ledger / ccusage / fleet runs). */
 async function syncUsage(id: string, name: string, onDone: () => void) {
   try {
     const r = await fetch(`/api/agent-nodes/${id}/usage-sync`, { method: 'POST' });
     const d = await r.json();
     if (d.ok) {
-      showToast(`「${name}」真实额度已回流：${(d.tokens / 1000).toFixed(1)}k tokens / $${Number(d.costUsd).toFixed(2)}`, 'success');
+      const ratePart = d.rateLimitPercent != null ? ` · 官方窗口 ${d.rateLimitPercent}%` : '';
+      const srcPart = d.source ? ` [${d.source}]` : '';
+      showToast(`「${name}」额度已同步${srcPart}：${formatTokenCount(d.tokens || 0)} tokens / $${Number(d.costUsd || 0).toFixed(2)}${ratePart}`, 'success');
     } else {
       showToast(`额度同步失败：${String(d.error || '').slice(0, 160)}`, 'error');
     }
@@ -52,6 +61,26 @@ export default function AgentFleetPanel() {
   const [boards, setBoards] = useState<Board[]>([]);
   const [loading, setLoading] = useState(true);
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
+
+  const handleSyncAllUsage = async () => {
+    setSyncingAll(true);
+    try {
+      const r = await fetch('/api/agent-nodes/usage-sync-all', { method: 'POST' });
+      const d = await r.json();
+      if (d.ok && Array.isArray(d.results)) {
+        const okCount = d.results.filter((x: any) => x.result?.ok).length;
+        showToast(`已同步全舰队 ${okCount}/${d.results.length} 个节点的真实额度`, 'success');
+        await loadData();
+      } else {
+        showToast(d.error || '批量额度同步失败', 'error');
+      }
+    } catch (e: any) {
+      showToast(`批量额度同步失败: ${e?.message || e}`, 'error');
+    } finally {
+      setSyncingAll(false);
+    }
+  };
   const [editingNode, setEditingNode] = useState<Partial<AgentNode> | null>(null);
   const [saving, setSaving] = useState(false);
   const [candidates, setCandidates] = useState<DiscoveryCandidate[]>([]);
@@ -415,6 +444,16 @@ export default function AgentFleetPanel() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              type="button"
+              disabled={syncingAll}
+              onClick={() => void handleSyncAllUsage()}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white text-emerald-700 hover:bg-emerald-50 border border-emerald-200 shadow-2xs cursor-pointer disabled:opacity-50 transition-colors"
+              title="从 Claude / CodeArts / Codex 本地账本、远程 ccusage 与编排器记录一键同步全舰队真实额度"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
+              {syncingAll ? '同步中…' : '一键同步全舰队额度'}
+            </button>
             <button
               type="button"
               onClick={() => startNewNode('local')}
@@ -924,10 +963,11 @@ export default function AgentFleetPanel() {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {nodes.map(node => {
-            const ratio = Math.min(100, Math.round((node.quota_usage_ratio || 0) * 100));
             const isDisabled = node.status === 'disabled';
-            const isExhausted = !isDisabled && (node.status === 'quota_exhausted' || node.quota_allowed === false);
             const isOffline = !isDisabled && node.status === 'offline';
+            const isExhausted = !isDisabled && !isOffline && (node.status === 'quota_exhausted' || node.quota_allowed === false);
+            const hasConfigIssue = isOffline && /环境变量|AK\/SK|认证|401|登录|过期|停用|信任/i.test(node.last_error || '');
+            const ratio = (isDisabled || isOffline) ? 0 : Math.min(100, Math.round((node.quota_usage_ratio || 0) * 100));
             const usingBoards = getUsingBoards(node.id);
 
             return (
@@ -938,6 +978,8 @@ export default function AgentFleetPanel() {
                     ? 'bg-slate-50/70 border-slate-200 opacity-75'
                     : isExhausted
                     ? 'bg-rose-50/30 border-rose-200'
+                    : hasConfigIssue
+                    ? 'bg-amber-50/30 border-amber-200'
                     : isOffline
                     ? 'bg-slate-50 border-slate-200'
                     : 'bg-white border-slate-200 hover:border-indigo-300 shadow-xs'
@@ -964,6 +1006,8 @@ export default function AgentFleetPanel() {
                               ? 'bg-slate-200 text-slate-600'
                               : isExhausted
                               ? 'bg-rose-100 text-rose-700'
+                              : hasConfigIssue
+                              ? 'bg-amber-100 text-amber-800'
                               : isOffline
                               ? 'bg-slate-200 text-slate-700'
                               : (node.active_runs || 0) > 0
@@ -974,6 +1018,8 @@ export default function AgentFleetPanel() {
                               ? '⏸ 已下架停用'
                               : isExhausted
                               ? '🔴 今日限额已满 (自动转移)'
+                              : hasConfigIssue
+                              ? '⚠️ 离线（待配置/鉴权）'
                               : isOffline
                               ? '⚫ 离线'
                               : (node.active_runs || 0) > 0
@@ -1111,32 +1157,90 @@ export default function AgentFleetPanel() {
                 </div>
 
                 {/* Quota Bar & Stats Footer */}
-                <div className="mt-3 pt-3 border-t border-slate-100 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] text-slate-600">
+                <div className="mt-3 pt-3 border-t border-slate-100 space-y-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px] text-slate-600">
                     <span>
-                      今日调用：<strong>{node.used_runs_today}</strong>
-                      {node.daily_max_runs > 0 ? ` / ${node.daily_max_runs} 次` : ' 次 (不限)'}
+                      调用：<strong>{node.used_runs_today}</strong>
+                      {node.daily_max_runs > 0 ? `/${node.daily_max_runs}` : ' (不限)'}
                     </span>
                     <span>
-                      今日消耗：<strong>${node.used_cost_usd_today.toFixed(2)}</strong>
-                      {node.daily_max_cost_usd > 0 ? ` / $${node.daily_max_cost_usd.toFixed(2)}` : ' (不限)'}
+                      Token：<strong>{formatTokenCount(node.used_tokens_today || 0)}</strong>
+                      {node.daily_max_tokens > 0 ? `/${formatTokenCount(node.daily_max_tokens)}` : ' (不限)'}
                     </span>
-                    <span className="text-slate-400">
-                      累计完成 {node.total_completed} · 失败 {node.total_failed}
+                    <span>
+                      费用：<strong>${node.used_cost_usd_today.toFixed(2)}</strong>
+                      {node.daily_max_cost_usd > 0 ? `/$${node.daily_max_cost_usd.toFixed(0)}` : ' (不限)'}
+                    </span>
+                    <span className="text-slate-400 sm:text-right">
+                      成功 {node.total_completed} · 失败 {node.total_failed}
                     </span>
                   </div>
+
+                  {node.live_quota && (
+                    <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] text-slate-500 bg-slate-50 border border-slate-200/70 rounded-lg px-2.5 py-1">
+                      <span className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-medium text-slate-700">📊 {node.live_quota.source}</span>
+                        {node.live_quota.model && (
+                          <code className="px-1 py-0.2 rounded bg-white border border-slate-200 text-indigo-700 font-mono">
+                            {node.live_quota.model}
+                          </code>
+                        )}
+                        {node.live_quota.rateLimitPercent != null && (
+                          <span className={`px-1.5 py-0.2 rounded font-semibold ${
+                            node.live_quota.rateLimitPercent >= 90
+                              ? 'bg-rose-100 text-rose-700'
+                              : node.live_quota.rateLimitPercent >= 70
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-700'
+                          }`}>
+                            {node.live_quota.rateLimitWindow || '官方窗口'} {node.live_quota.rateLimitPercent}%
+                          </span>
+                        )}
+                      </span>
+                      <span className="text-slate-400 font-mono">
+                        同步于 {new Date(node.live_quota.syncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
+                      </span>
+                    </div>
+                  )}
+
                   <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
                     <div
                       className={`h-full transition-all ${
-                        ratio >= 100 ? 'bg-rose-500' : ratio >= 75 ? 'bg-amber-500' : 'bg-emerald-500'
+                        isDisabled || isOffline
+                          ? 'bg-slate-300'
+                          : ratio >= 100
+                          ? 'bg-rose-500'
+                          : ratio >= 75
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
                       }`}
-                      style={{ width: `${Math.max(4, ratio)}%` }}
+                      style={{ width: isDisabled || isOffline ? '0%' : `${Math.max(4, ratio)}%` }}
                     />
                   </div>
                   {node.last_error && (
-                    <div className="text-[11px] text-rose-600 flex items-center gap-1 pt-0.5">
-                      <AlertTriangle className="w-3 h-3 shrink-0" />
-                      <span className="truncate">{node.last_error}</span>
+                    <div className={`text-[11px] rounded-lg border p-2.5 space-y-1 leading-relaxed ${
+                      node.error_diagnostic?.category === 'quota'
+                        ? 'bg-rose-50/70 border-rose-200 text-rose-800'
+                        : node.error_diagnostic?.category === 'auth' || node.error_diagnostic?.category === 'trust_permission' || node.error_diagnostic?.category === 'config_missing'
+                        ? 'bg-amber-50/70 border-amber-200 text-amber-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-700'
+                    }`}>
+                      {node.error_diagnostic ? (
+                        <>
+                          <div className="flex items-center gap-1.5 font-semibold flex-wrap">
+                            <span>{node.error_diagnostic.badge}</span>
+                            <span>{node.error_diagnostic.title}</span>
+                          </div>
+                          <div className="text-[11px] opacity-90 break-words">
+                            💡 {node.error_diagnostic.hint}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span className="break-words">{node.last_error}</span>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

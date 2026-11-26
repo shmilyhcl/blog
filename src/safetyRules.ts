@@ -65,8 +65,9 @@ const DANGEROUS_PATTERNS: Array<[RegExp, string]> = [
   [/>\s*\/dev\/sd[a-z]/i, '写入裸磁盘设备'],
   // Fork bomb
   [/:\(\)\s*\{\s*:\|:&\s*\}\s*;\s*:/, 'fork bomb'],
-  // Reading common credential files for exfil
-  [/\.env(\.[a-z]+)?\b.*\|.*(curl|wget|nc)/i, '.env 文件外传'],
+  // Reading common credential files for exfil (must match an actual .env file path
+  // piped via single `|` into curl/wget/nc — NOT JS `process.env.PORT || 3000` + `mkdirSync`/`function`).
+  [/(?:^|[\s"'\/])\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'|;&])[^\n]*(?<!\|)\|(?!\|)[^\n]*\b(curl|wget|nc|ncat)\b/i, '.env 文件外传'],
   [/(~|\$HOME)\/\.ssh\/id_/i, '读取私钥 ~/.ssh/id_*'],
 ];
 
@@ -280,7 +281,15 @@ export function evaluateToolSafety(
   args: any,
   workingDir?: string
 ): SafetyVerdict {
-  const text = `${toolName} ${argsToString(args)}`;
+  // For file-writing tools (Write/Edit/write_file/replace_file_content), scan the target path
+  // for dangerous destinations (/etc/passwd, ~/.ssh, ~/.env, etc.) rather than running shell
+  // execution regexes against source-code/README content being written to disk.
+  const writeTarget = WRITE_TOOL_NAMES.has(toolName)
+    ? ((args && (args.file_path || args.filename || args.path)) || '')
+    : null;
+  const text = writeTarget !== null
+    ? `${toolName} ${String(writeTarget)}`
+    : `${toolName} ${argsToString(args)}`;
 
   // Step 1: dangerous patterns win
   const danger = checkDangerous(text);

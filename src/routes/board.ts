@@ -31,7 +31,7 @@ import {
   runAiCodeReview, getLatestCodeReviewReport, adoptReviewIssueToChecklist,
 } from '../services/codeReviewService';
 import { generatePullRequestDetails, createPullRequestViaGh } from '../services/pullRequestService';
-import { isRegisteredExecutor } from '../integrations/agentExecutors';
+import { isRegisteredExecutor, listAgentExecutors } from '../integrations/agentExecutors';
 import { selectBestNodeForCard } from '../services/agentFleetService';
 import * as contextMemoryShared from '../services/contextMemory';
 import { sendLarkCardBroadcast } from '../services/larkBroadcastService';
@@ -161,16 +161,20 @@ router.get('/', (_req, res) => {
 });
 
 router.post('/', (req, res) => {
-  const { title, agent_type, description, working_dir, enabled_node_ids, role_node_bindings } = req.body || {};
+  const { title, agent_type, description, working_dir, git_remote_url, enabled_node_ids, role_node_bindings } = req.body || {};
   if (!title || typeof title !== 'string') {
     return res.status(400).json({ error: 'title is required' });
   }
   if (!VALID_AGENT_TYPES.includes(agent_type)) {
     return res.status(400).json({ error: `agent_type must be one of: ${VALID_AGENT_TYPES.join(', ')}` });
   }
-  const id = createBoard({ title, agent_type, description, working_dir, enabled_node_ids, role_node_bindings });
+  const id = createBoard({ title, agent_type, description, working_dir, git_remote_url, enabled_node_ids, role_node_bindings });
   const boards = listBoards();
   const board = boards.find(b => b.id === id);
+  // Auto-initialize default local knowledge base (.knowledge/) for the new project
+  import('../services/projectKnowledgeService').then(({ ensureProjectKnowledgeBase }) => {
+    void ensureProjectKnowledgeBase(id, working_dir).catch(() => {});
+  }).catch(() => {});
   res.status(201).json({ board });
 });
 
@@ -181,15 +185,32 @@ router.post('/reorder', (req, res) => {
   res.json({ ok: true });
 });
 
-router.patch('/:id', (req, res) => {
-  const { title, description, agent_type, working_dir, layout_mode, enabled_node_ids, role_node_bindings } = req.body || {};
+router.patch('/:id', async (req, res) => {
+  const { title, description, agent_type, working_dir, git_remote_url, layout_mode, enabled_node_ids, role_node_bindings } = req.body || {};
   if (agent_type !== undefined && !VALID_AGENT_TYPES.includes(agent_type)) {
     return res.status(400).json({ error: `agent_type must be one of: ${VALID_AGENT_TYPES.join(', ')}` });
   }
   if (layout_mode !== undefined && !['free', 'columns'].includes(layout_mode)) {
     return res.status(400).json({ error: 'layout_mode must be "free" or "columns"' });
   }
-  updateBoard(req.params.id, { title, description, agent_type, working_dir, layout_mode, enabled_node_ids, role_node_bindings });
+  updateBoard(req.params.id, { title, description, agent_type, working_dir, git_remote_url, layout_mode, enabled_node_ids, role_node_bindings });
+
+  // If git_remote_url is configured, try setting origin in workingDir if it's a git repo
+  if (git_remote_url && typeof git_remote_url === 'string' && git_remote_url.trim()) {
+    try {
+      const targetDir = resolveBoardWorkingDir(req.params.id);
+      if (targetDir) {
+        const { runProjectGitCommand } = await import('../projectTooling');
+        const check = await runProjectGitCommand(targetDir, 'remote get-url origin');
+        if (check.success) {
+          await runProjectGitCommand(targetDir, `remote set-url origin ${git_remote_url.trim()}`);
+        } else {
+          await runProjectGitCommand(targetDir, `remote add origin ${git_remote_url.trim()}`);
+        }
+      }
+    } catch { /* best effort */ }
+  }
+
   const boards = listBoards();
   const board = boards.find(b => b.id === req.params.id);
   if (!board) return res.status(404).json({ error: 'Not found' });
@@ -297,7 +318,7 @@ router.delete('/:boardId/cards/:id', (req, res) => {
   res.status(204).end();
 });
 
-router.post('/:boardId/cards', (req, res) => {
+router.post('/:boardId/cards', async (req, res) => {
   const {
     title, description, sprint_id, status, due_date, priority, tags,
     depends_on, verify_command, agent_role, assigned_node_id,
@@ -312,8 +333,35 @@ router.post('/:boardId/cards', (req, res) => {
     depends_on, verify_command, agent_role, assigned_node_id,
     parent_card_id, git_branch, deploy_command, deploy_targets,
   });
+
+  // Auto-generate & create semantic Git branch when a new task arrives
+  if (!git_branch) {
+    try {
+      const board = listBoards().find(b => b.id === req.params.boardId);
+      const { generateSemanticBranchName, ensureCardGitBranch } = await import('../projectTooling');
+      const autoBranch = generateSemanticBranchName({ id, title, agent_role, tags });
+      if (board?.working_dir || board?.git_remote_url) {
+        const targetDir = resolveBoardWorkingDir(req.params.boardId);
+        const branchRes = await ensureCardGitBranch(targetDir, { id, title, git_branch: autoBranch, agent_role, tags }, board.git_remote_url);
+        if (branchRes.success) {
+          updateCard(id, { git_branch: branchRes.branch });
+        }
+      } else {
+        updateCard(id, { git_branch: autoBranch });
+      }
+    } catch { /* best effort */ }
+  }
+
   const cards = listCards(req.params.boardId);
   const card = cards.find(c => c.id === id);
+
+  // Auto-decompose & start pipeline for new tasks (unless explicitly disabled or sub-card)
+  if (req.body?.autoStart !== false && !parent_card_id && (!status || ['backlog', 'todo'].includes(status))) {
+    import('../services/projectKickoffService').then(({ runProjectKickoff }) => {
+      void runProjectKickoff(req.params.boardId, { mode: 'auto' }).catch(() => {});
+    }).catch(() => {});
+  }
+
   res.status(201).json({ card });
 });
 
@@ -544,6 +592,18 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
     : path.resolve(process.cwd(), 'agent-projects');
   const workingDir = item.workingDir || board.working_dir || assetsRoot;
 
+  // Auto-create a semantic Git branch when a task starts without a branch
+  if (!card.git_branch && workingDir) {
+    try {
+      const { ensureCardGitBranch } = await import('../projectTooling');
+      const branchRes = await ensureCardGitBranch(workingDir, card, (board as any).git_remote_url);
+      if (branchRes.success && branchRes.branch) {
+        updateCard(card.id, { git_branch: branchRes.branch });
+        card.git_branch = branchRes.branch;
+      }
+    } catch { /* best effort — never block dispatch */ }
+  }
+
   // Memory injection (L3 user rules + L2 project ledgers) and L1 task memory
   // read back from the card branch (resume/failover continuation). All
   // best-effort — a missing memory layer never blocks dispatch.
@@ -553,12 +613,15 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
   try {
     const cm = await import('../services/contextMemory');
     const proj = cm.readProjectMemory(workingDir);
-    memoryBlock = cm.formatMemoryInjection({
+    const { readProjectKnowledgeSummary } = await import('../services/projectKnowledgeService');
+    const kbSummary = readProjectKnowledgeSummary(workingDir);
+    const injectedMem = cm.formatMemoryInjection({
       user: cm.getUserMemory(),
       decisions: proj.decisions,
       lessons: proj.lessons,
       skillsIndex: proj.skillsIndex,
-    }) || null;
+    });
+    memoryBlock = [injectedMem, kbSummary].filter(Boolean).join('\n\n') || null;
   } catch { /* memory layer optional */ }
   if (card.git_branch && workingDir) {
     try {
@@ -648,16 +711,32 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
     headers['Authorization'] = `Bearer ${process.env.AUTH_TOKEN}`;
   }
 
+  // Local claude executor should run real Claude Code CLI (`claude-real`) whenever installed,
+  // instead of silently degrading into single-step `simulated` MCP mode.
+  const localClaudeAvailable =
+    resolvedExecutor === 'claude' &&
+    listAgentExecutors().some(e => e.id === 'claude' && e.available);
+  let hasExistingProjectFiles = false;
+  try {
+    if (workingDir && fs.existsSync(workingDir)) {
+      hasExistingProjectFiles = fs.readdirSync(workingDir).some(f => !f.startsWith('.'));
+    }
+  } catch { /* ignore */ }
+
   const r = await fetch(`http://127.0.0.1:${port}/api/agent/runs`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
       agentType: board.agent_type,
+      ...(localClaudeAvailable ? { agentMode: 'claude-real' } : {}),
+      ...(hasExistingProjectFiles ? { existingProject: true } : {}),
       targetGoal,
       executor: resolvedExecutor,
       workingDir,
       cardId: card.id,
-      maxTime: 600,
+      maxTokens: 2_000_000,
+      maxChats: 30,
+      maxTime: 1800,
       ...(selectedNodeId ? { nodeId: selectedNodeId } : {}),
       ...(card.git_branch ? { gitBranch: card.git_branch } : {}),
       ...(card.deploy_command ? { deployCommand: card.deploy_command } : {}),
@@ -940,6 +1019,12 @@ router.post('/:boardId/cards/:id/decompose-multi', async (req, res) => {
 router.post('/:boardId/sources/sync-all', async (req, res) => {
   try {
     const result = await syncAllBoardSources(req.params.boardId);
+    // Automatically decompose & process newly synced tasks in the background
+    if (result && (result.imported > 0 || result.updated > 0)) {
+      import('../services/projectKickoffService').then(({ runProjectKickoff }) => {
+        void runProjectKickoff(req.params.boardId, { mode: 'auto' }).catch(() => {});
+      }).catch(() => {});
+    }
     res.json(result);
   } catch (e: any) {
     res.status(500).json({ error: e?.message || '一键同步失败' });
@@ -995,6 +1080,13 @@ router.post('/:boardId/cards/:id/writeback-report', async (req, res) => {
 
 function resolveCardWorkingDir(card: any, boardId: string): string {
   if (card.execution_target?.cwd) return card.execution_target.cwd;
+  if (card.run_working_dir) return card.run_working_dir;
+  if (card.agent_run_id) {
+    try {
+      const run = getRun(card.agent_run_id);
+      if (run?.workingDir) return run.workingDir;
+    } catch { /* ignore */ }
+  }
   const board = listBoards().find(b => b.id === boardId);
   if (board?.working_dir) return board.working_dir;
   return process.cwd();
@@ -1194,7 +1286,7 @@ router.post('/:boardId/repo/git-init', async (req, res) => {
 // ─── Local Dev Server & Process Management ────────────────────────────────
 
 router.get('/:boardId/dev-server', (req, res) => {
-  const workingDir = resolveBoardWorkingDir(req.params.boardId);
+  const workingDir = (req.query?.workingDir as string) || resolveBoardWorkingDir(req.params.boardId);
   const status = getDevServerStatus(req.params.boardId, workingDir);
   const scripts = detectAvailableScripts(workingDir);
   res.json({ ok: true, status, scripts });
@@ -1202,7 +1294,7 @@ router.get('/:boardId/dev-server', (req, res) => {
 
 router.post('/:boardId/dev-server/start', async (req, res) => {
   try {
-    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const workingDir = req.body?.workingDir || resolveBoardWorkingDir(req.params.boardId);
     const { command } = req.body || {};
     const status = await startDevServer(req.params.boardId, workingDir, command);
     res.json({ ok: true, status });
@@ -1222,7 +1314,7 @@ router.post('/:boardId/dev-server/stop', async (req, res) => {
 
 router.post('/:boardId/dev-server/restart', async (req, res) => {
   try {
-    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const workingDir = req.body?.workingDir || resolveBoardWorkingDir(req.params.boardId);
     const { command } = req.body || {};
     const status = await restartDevServer(req.params.boardId, workingDir, command);
     res.json({ ok: true, status });
@@ -1534,6 +1626,31 @@ router.post('/:boardId/kickoff', async (req, res) => {
 
 // ─── Readiness Gate: re-judge one card's context with its comment feed ─────
 
+async function autoDispatchCardOrChildren(boardId: string, cardId: string): Promise<string[]> {
+  const allCards = listCards(boardId);
+  const children = allCards.filter(c => c.parent_card_id === cardId);
+  const dispatched: string[] = [];
+  if (children.length > 0) {
+    for (const ch of children) {
+      if (['backlog', 'todo'].includes(ch.status) && (ch.agent_status || 'idle') === 'idle') {
+        const deps = Array.isArray(ch.depends_on) ? ch.depends_on : [];
+        const depsDone = deps.every(depId => allCards.find(x => x.id === depId)?.status === 'done');
+        if (depsDone) {
+          await boardDispatchQueue.enqueueOrDispatch({ boardId, cardId: ch.id, executor: 'claude', nodeId: 'auto' });
+          dispatched.push(ch.id);
+        }
+      }
+    }
+  } else {
+    const c = getCard(cardId);
+    if (c && ['backlog', 'todo'].includes(c.status) && (c.agent_status || 'idle') === 'idle') {
+      await boardDispatchQueue.enqueueOrDispatch({ boardId, cardId, executor: 'claude', nodeId: 'auto' });
+      dispatched.push(cardId);
+    }
+  }
+  return dispatched;
+}
+
 router.post('/:boardId/cards/:id/clarify', async (req, res) => {
   const card = getCard(req.params.id);
   if (!card || card.board_id !== req.params.boardId) {
@@ -1542,7 +1659,11 @@ router.post('/:boardId/cards/:id/clarify', async (req, res) => {
   try {
     const { recheckCardReadiness } = await import('../services/readinessGate');
     const result = await recheckCardReadiness(req.params.boardId, req.params.id);
-    res.json({ ok: true, ...result });
+    let dispatchedCardIds: string[] = [];
+    if (result.assessment?.ready) {
+      dispatchedCardIds = await autoDispatchCardOrChildren(req.params.boardId, req.params.id);
+    }
+    res.json({ ok: true, ...result, dispatchedCardIds });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '重新评估失败' });
   }
@@ -1602,6 +1723,217 @@ router.post('/:boardId/release-approval', async (req, res) => {
 router.get('/:boardId/release-approvals', (req, res) => {
   const approvals = listReleaseApprovals(req.params.boardId);
   res.json({ ok: true, approvals });
+});
+
+// ─── Skill Governance & Tech Stack Gate ────────────────────────────────────
+
+router.get('/:boardId/governance/catalog', async (_req, res) => {
+  try {
+    const { SkillGovernanceService } = await import('../services/skillGovernanceService');
+    const catalog = SkillGovernanceService.listCatalog();
+    res.json({ ok: true, ...catalog });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '获取治理技能目录失败' });
+  }
+});
+
+router.get('/:boardId/governance/status', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { SkillGovernanceService } = await import('../services/skillGovernanceService');
+    const status = SkillGovernanceService.getProjectGovernanceStatus(workingDir);
+    res.json({ ok: true, status, workingDir });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '获取工程治理状态失败' });
+  }
+});
+
+router.post('/:boardId/governance/recommend', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { prompt } = req.body || {};
+    const { SkillGovernanceService } = await import('../services/skillGovernanceService');
+    const recommendation = await SkillGovernanceService.recommendSkills(workingDir, prompt);
+    res.json({ ok: true, ...recommendation });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '生成治理技能推荐失败' });
+  }
+});
+
+router.post('/:boardId/governance/apply', async (req, res) => {
+  try {
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { skills = [] } = req.body || {};
+    if (!Array.isArray(skills) || skills.length === 0) {
+      return res.status(400).json({ error: '请提供要安装的技能列表' });
+    }
+    const { SkillGovernanceService } = await import('../services/skillGovernanceService');
+    const result = await SkillGovernanceService.applySkills(workingDir, skills);
+    res.json({ ok: result.success, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '安装治理技能失败' });
+  }
+});
+
+router.post('/:boardId/cards/:id/approve-tech-stack', async (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  const { skills, architecture } = req.body || {};
+  const currentSelection = card.tech_stack_selection || {
+    status: 'pending_approval',
+    architecture: architecture || '标准工程架构',
+    skills: skills || [],
+    rationale: '人工确认通过技术选型',
+  };
+
+  const updatedSelection = {
+    ...currentSelection,
+    status: 'approved' as const,
+    architecture: architecture || currentSelection.architecture,
+    skills: skills || currentSelection.skills,
+    approved_by: '人工确认',
+    approved_at: new Date().toISOString(),
+  };
+
+  const workingDir = resolveBoardWorkingDir(req.params.boardId);
+  let installResult = null;
+  if (updatedSelection.skills && updatedSelection.skills.length > 0) {
+    try {
+      const { SkillGovernanceService } = await import('../services/skillGovernanceService');
+      installResult = await SkillGovernanceService.applySkills(workingDir, updatedSelection.skills);
+    } catch {}
+  }
+
+  updateCard(card.id, {
+    tech_stack_selection: updatedSelection,
+  });
+
+  addCardComment(card.id, '人工确认', `✅ 技术选型门禁通过：采纳「${updatedSelection.architecture}」，已挂载治理技能：${updatedSelection.skills.join(', ')}。正在自动恢复派发开发…`, 'system');
+
+  let dispatchedCardIds: string[] = [];
+  try {
+    dispatchedCardIds = await autoDispatchCardOrChildren(req.params.boardId, card.id);
+  } catch { /* best effort */ }
+
+  res.json({ ok: true, tech_stack_selection: updatedSelection, installResult, dispatchedCardIds });
+});
+
+router.post('/:boardId/cards/:id/run-test-case', async (req, res) => {
+  const card = getCard(req.params.id);
+  if (!card || card.board_id !== req.params.boardId) {
+    return res.status(404).json({ error: 'card not found' });
+  }
+  const { testCaseId } = req.body || {};
+  const testCases: any[] = Array.isArray(card.test_cases) ? card.test_cases : [];
+  const tc = testCases.find(t => t.id === testCaseId);
+  if (!tc) {
+    return res.status(404).json({ error: '未找到对应的测试用例' });
+  }
+  if (!tc.reproduce_command) {
+    return res.status(400).json({ error: '该测试用例未定义可执行的复现命令' });
+  }
+
+  const workingDir = resolveBoardWorkingDir(req.params.boardId) || process.cwd();
+  const { exec } = await import('child_process');
+
+  exec(tc.reproduce_command, { cwd: workingDir, timeout: 15000 }, (error, stdout, stderr) => {
+    const rawOutput = (stdout || '') + (stderr ? '\n' + stderr : '');
+    const passed = !error;
+    tc.actual_result = rawOutput.slice(0, 500).trim() || (passed ? '命令执行成功，退出码 0' : `执行失败，退出码 ${error?.code || 1}`);
+    tc.passed = passed;
+    tc.verified_at = new Date().toISOString();
+
+    updateCard(card.id, { test_cases: testCases });
+    res.json({ ok: true, testCase: tc, output: rawOutput, passed });
+  });
+});
+
+// ─── Git Remote URL Binding & Auto-Branching ───────────────────────────────
+
+router.post('/:boardId/repo/bind-remote', async (req, res) => {
+  try {
+    const board = listBoards().find(b => b.id === req.params.boardId);
+    if (!board) return res.status(404).json({ error: 'board not found' });
+
+    const { remoteUrl, workingDir: explicitDir } = req.body || {};
+    if (!remoteUrl || typeof remoteUrl !== 'string' || !remoteUrl.trim()) {
+      return res.status(400).json({ error: '请提供有效的 Git 仓库地址 (如 https://github.com/user/repo.git)' });
+    }
+
+    const trimmedUrl = remoteUrl.trim();
+    const targetDir = explicitDir || resolveBoardWorkingDir(req.params.boardId);
+    const { bindGitRemoteRepo } = await import('../projectTooling');
+    const result = await bindGitRemoteRepo(targetDir, trimmedUrl);
+
+    updateBoard(req.params.boardId, { git_remote_url: trimmedUrl });
+
+    res.json({ ok: result.success, ...result, git_remote_url: trimmedUrl });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '绑定 Git 远端仓库失败' });
+  }
+});
+
+router.post('/:boardId/cards/:id/auto-branch', async (req, res) => {
+  try {
+    const board = listBoards().find(b => b.id === req.params.boardId);
+    if (!board) return res.status(404).json({ error: 'board not found' });
+    const card = getCard(req.params.id);
+    if (!card || card.board_id !== req.params.boardId) {
+      return res.status(404).json({ error: 'card not found' });
+    }
+
+    const { remoteUrl } = req.body || {};
+    const effectiveRemote = (typeof remoteUrl === 'string' && remoteUrl.trim())
+      ? remoteUrl.trim()
+      : board.git_remote_url;
+
+    if (remoteUrl && typeof remoteUrl === 'string' && remoteUrl.trim()) {
+      updateBoard(board.id, { git_remote_url: remoteUrl.trim() });
+    }
+
+    const workingDir = resolveBoardWorkingDir(req.params.boardId);
+    const { ensureCardGitBranch } = await import('../projectTooling');
+    const result = await ensureCardGitBranch(workingDir, { ...card, git_branch: null }, effectiveRemote);
+
+    if (result.success && result.branch) {
+      updateCard(card.id, { git_branch: result.branch });
+      addCardComment(card.id, '系统', `🌿 已根据任务信息自动创建并关联 Git 分支：\`${result.branch}\`${effectiveRemote ? ` (远端: ${effectiveRemote})` : ''}`, 'system');
+    }
+
+    res.json({ ok: result.success, ...result, git_remote_url: effectiveRemote || null });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '自动创建分支失败' });
+  }
+});
+
+// ─── Project Local Knowledge Base (.knowledge/) ────────────────────────────
+
+router.get('/:boardId/knowledge', async (req, res) => {
+  try {
+    const { ensureProjectKnowledgeBase } = await import('../services/projectKnowledgeService');
+    const overview = await ensureProjectKnowledgeBase(req.params.boardId);
+    res.json({ ok: true, ...overview });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '读取项目本地知识库失败' });
+  }
+});
+
+router.post('/:boardId/knowledge/sync', async (req, res) => {
+  try {
+    const { ensureProjectKnowledgeBase, archiveTaskToProjectKnowledge } = await import('../services/projectKnowledgeService');
+    const cards = listCards(req.params.boardId).filter(c => !c.deleted_at && (c.status === 'done' || c.agent_summary || (c.test_cases && c.test_cases.length > 0)));
+    const archived: string[] = [];
+    for (const c of cards) {
+      const resArchive = await archiveTaskToProjectKnowledge(c.id, c.agent_run_id);
+      if (resArchive) archived.push(c.id);
+    }
+    const overview = await ensureProjectKnowledgeBase(req.params.boardId);
+    res.json({ ok: true, archivedCount: archived.length, archivedCardIds: archived, ...overview });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '同步归档项目知识库失败' });
+  }
 });
 
 export default router;

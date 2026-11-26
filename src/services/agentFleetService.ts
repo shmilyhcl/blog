@@ -15,11 +15,13 @@ import {
   createLog,
   getCard,
   recordAgentNodeRoleStats,
+  addFleetEvent,
 } from '../db/sqlite';
 import type { AgentNode, AgentRole, Card } from '../types';
 import { findDangerousMarkers } from '../safetyRules';
 import { trackRunOutcome } from '../agent/metrics';
-import { getExecutorDefaultArgs } from '../integrations/agentExecutors';
+import { getExecutorDefaultArgs, resolveExecutorBinary } from '../integrations/agentExecutors';
+import { classifyAgentError, isSoftFailureOutput } from './agentDiagnostics';
 
 export interface QuotaCheckResult {
   allowed: boolean;
@@ -31,54 +33,47 @@ export interface QuotaCheckResult {
  * Evaluate whether an AgentNode has remaining daily quota and is enabled.
  */
 export function checkNodeQuota(node: AgentNode): QuotaCheckResult {
+  // Compute real numeric usage ratio first so offline/disabled nodes don't render fake "100% quota full" bars.
+  const ratios: number[] = [0];
+  if (node.daily_max_runs > 0) ratios.push(node.used_runs_today / node.daily_max_runs);
+  if (node.daily_max_tokens > 0) ratios.push(node.used_tokens_today / node.daily_max_tokens);
+  if (node.daily_max_cost_usd > 0) ratios.push(node.used_cost_usd_today / node.daily_max_cost_usd);
+  const actualRatio = Math.min(1, Math.max(...ratios));
+
   if (node.status === 'disabled') {
-    return { allowed: false, reason: `节点「${node.name}」已禁用`, usageRatio: 1 };
+    return { allowed: false, reason: `节点「${node.name}」已禁用`, usageRatio: actualRatio };
   }
   if (node.status === 'offline') {
-    return { allowed: false, reason: `节点「${node.name}」当前离线`, usageRatio: 1 };
+    return { allowed: false, reason: `节点「${node.name}」当前离线`, usageRatio: actualRatio };
   }
 
-  const ratios: number[] = [0];
-
-  if (node.daily_max_runs > 0) {
-    const r = node.used_runs_today / node.daily_max_runs;
-    ratios.push(r);
-    if (node.used_runs_today >= node.daily_max_runs) {
-      return {
-        allowed: false,
-        reason: `节点「${node.name}」今日调用次数已达上限 (${node.used_runs_today}/${node.daily_max_runs} 次)`,
-        usageRatio: r,
-      };
-    }
+  if (node.daily_max_runs > 0 && node.used_runs_today >= node.daily_max_runs) {
+    return {
+      allowed: false,
+      reason: `节点「${node.name}」今日调用次数已达上限 (${node.used_runs_today}/${node.daily_max_runs} 次)`,
+      usageRatio: node.used_runs_today / node.daily_max_runs,
+    };
   }
 
-  if (node.daily_max_tokens > 0) {
-    const r = node.used_tokens_today / node.daily_max_tokens;
-    ratios.push(r);
-    if (node.used_tokens_today >= node.daily_max_tokens) {
-      return {
-        allowed: false,
-        reason: `节点「${node.name}」今日 Token 额度已耗尽 (${node.used_tokens_today}/${node.daily_max_tokens})`,
-        usageRatio: r,
-      };
-    }
+  if (node.daily_max_tokens > 0 && node.used_tokens_today >= node.daily_max_tokens) {
+    return {
+      allowed: false,
+      reason: `节点「${node.name}」今日 Token 额度已耗尽 (${node.used_tokens_today}/${node.daily_max_tokens})`,
+      usageRatio: node.used_tokens_today / node.daily_max_tokens,
+    };
   }
 
-  if (node.daily_max_cost_usd > 0) {
-    const r = node.used_cost_usd_today / node.daily_max_cost_usd;
-    ratios.push(r);
-    if (node.used_cost_usd_today >= node.daily_max_cost_usd) {
-      return {
-        allowed: false,
-        reason: `节点「${node.name}」今日预算额度已耗尽 ($${node.used_cost_usd_today.toFixed(2)}/$${node.daily_max_cost_usd.toFixed(2)})`,
-        usageRatio: r,
-      };
-    }
+  if (node.daily_max_cost_usd > 0 && node.used_cost_usd_today >= node.daily_max_cost_usd) {
+    return {
+      allowed: false,
+      reason: `节点「${node.name}」今日预算额度已耗尽 ($${node.used_cost_usd_today.toFixed(2)}/$${node.daily_max_cost_usd.toFixed(2)})`,
+      usageRatio: node.used_cost_usd_today / node.daily_max_cost_usd,
+    };
   }
 
   return {
     allowed: true,
-    usageRatio: Math.min(1, Math.max(...ratios)),
+    usageRatio: actualRatio,
   };
 }
 
@@ -261,7 +256,7 @@ function getDefaultBinaryForExecutor(executor: string, commandOverride?: string 
     const tokens = commandOverride.trim().split(/\s+/).filter(t => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
     if (tokens[0]) return tokens[0];
   }
-  return executor || 'claude';
+  return resolveExecutorBinary(executor || 'claude');
 }
 
 /**
@@ -306,9 +301,11 @@ export function probeAgentNode(nodeId: string): NodeProbeResult {
         });
         return { ok: false, latencyMs, message: msg };
       }
-      const q = checkNodeQuota(node);
+      // Evaluate numeric quota assuming the node is back online (unless explicitly disabled)
+      const q = checkNodeQuota({ ...node, status: node.status === 'disabled' ? 'disabled' : 'online' });
+      const nextStatus = node.status === 'disabled' ? 'disabled' : (q.allowed ? 'online' : 'quota_exhausted');
       updateAgentNode(node.id, {
-        status: q.allowed ? 'online' : 'quota_exhausted',
+        status: nextStatus,
         last_heartbeat_at: new Date().toISOString(),
         last_error: null,
       });
@@ -326,9 +323,20 @@ export function probeAgentNode(nodeId: string): NodeProbeResult {
         stdio: 'pipe',
       }).trim();
       const latencyMs = Date.now() - start;
-      const q = checkNodeQuota(node);
+      // CodeArts CLI headless `codearts run` requires Huawei Cloud AK/SK env vars
+      if (node.executor === 'codearts' && (!process.env.CODEARTS_CLI_AK || !process.env.CODEARTS_CLI_SK)) {
+        const msg = `已检测到 CodeArts CLI (${out})，但无头运行需要配置环境变量 CODEARTS_CLI_AK 和 CODEARTS_CLI_SK（可写入 .env.local 后重启），并提前在工作目录运行一次 codearts 信任目录`;
+        updateAgentNode(node.id, {
+          status: node.status === 'disabled' ? 'disabled' : 'offline',
+          last_heartbeat_at: new Date().toISOString(),
+          last_error: msg,
+        });
+        return { ok: false, latencyMs, binaryPath: out, message: msg };
+      }
+      const q = checkNodeQuota({ ...node, status: node.status === 'disabled' ? 'disabled' : 'online' });
+      const nextStatus = node.status === 'disabled' ? 'disabled' : (q.allowed ? 'online' : 'quota_exhausted');
       updateAgentNode(node.id, {
-        status: q.allowed ? 'online' : 'quota_exhausted',
+        status: nextStatus,
         last_heartbeat_at: new Date().toISOString(),
         last_error: null,
       });
@@ -495,10 +503,17 @@ export async function runAgentNodeStep(
 
   updateRun({ id: runId, currentChats: 1 });
 
+  const passPromptAsArg =
+    node.transport === 'local' && (
+      ((builtCmd.command === 'agy' || node.executor === 'zcode') && builtCmd.argv[builtCmd.argv.length - 1] === '-p') ||
+      (node.executor === 'codearts' && builtCmd.argv[0] === 'run')
+    );
+  const spawnArgv = passPromptAsArg ? [...builtCmd.argv, run.targetGoal] : builtCmd.argv;
+
   const result = await new Promise<{ exitCode: number | null; output: string; timedOut: boolean }>((resolve) => {
     let child;
     try {
-      child = spawn(builtCmd.command, builtCmd.argv, {
+      child = spawn(builtCmd.command, spawnArgv, {
         cwd: node.transport === 'local' ? (run.workingDir || process.cwd()) : process.cwd(),
         env: builtCmd.env,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -541,14 +556,17 @@ export async function runAgentNodeStep(
     });
     child.on('exit', (code) => settle(code));
 
-    child.stdin.write(run.targetGoal);
+    if (!passPromptAsArg) {
+      child.stdin.write(run.targetGoal);
+    }
     child.stdin.end();
   });
 
   const estimatedTokens = Math.max(100, Math.round((run.targetGoal.length + result.output.length) / 4));
-  const estimatedCostUsd = Number((estimatedTokens * 0.000005).toFixed(4));
+  const estimatedCostUsd = Number((estimatedTokens * 0.000003).toFixed(4));
+  const isSoftFailure = isSoftFailureOutput(node.executor, result.output);
 
-  if (result.exitCode === 0 && !result.timedOut) {
+  if (result.exitCode === 0 && !result.timedOut && !isSoftFailure) {
     log('claude_text', `📥 节点「${node.name}」输出:\n${result.output.slice(0, 8000) || '(无输出)'}`);
     const dangerHits = findDangerousMarkers(result.output);
     if (dangerHits.length > 0) {
@@ -562,16 +580,41 @@ export async function runAgentNodeStep(
     log('result', result.output.slice(0, 400) || `节点「${node.name}」执行完成`);
     updateRun({ id: runId, status: 'completed', currentTokens: estimatedTokens });
     recordAgentNodeUsage(node.id, { runs: 1, tokens: estimatedTokens, costUsd: estimatedCostUsd, success: true });
+    updateAgentNode(node.id, { last_error: null });
     recordRoleStats(true);
     trackRunOutcome(true);
   } else {
+    const diag = classifyAgentError(
+      result.timedOut ? `执行超时（限制 ${run.maxTime}s）` : result.output,
+      node.executor,
+      { workingDir: run.workingDir, host: node.host, exitCode: result.exitCode }
+    );
     const reason = result.timedOut
       ? `节点「${node.name}」执行超时（限制 ${run.maxTime}s）`
-      : `节点「${node.name}」退出码 ${result.exitCode ?? '信号终止'}`;
+      : isSoftFailure
+        ? `节点「${node.name}」${diag.title}`
+        : `节点「${node.name}」退出码 ${result.exitCode ?? '信号终止'}`;
     log('claude_text', `📥 节点「${node.name}」输出:\n${result.output.slice(0, 4000) || '(无输出)'}`, { isSafe: false });
     log('error', `${reason}\n${result.output.slice(-1500)}`);
-    updateRun({ id: runId, status: 'failed' });
+    log('system', `💡 故障诊断 [${diag.badge}]：${diag.hint}`);
+    updateRun({ id: runId, status: 'failed', currentTokens: estimatedTokens });
     recordAgentNodeUsage(node.id, { runs: 1, tokens: estimatedTokens, costUsd: estimatedCostUsd, success: false });
+    const errText = `${diag.badge} ${diag.title}：${diag.hint}`;
+    if (diag.recommendedStatus === 'offline' || diag.recommendedStatus === 'quota_exhausted') {
+      updateAgentNode(node.id, { status: diag.recommendedStatus, last_error: errText });
+      try {
+        addFleetEvent(
+          diag.recommendedStatus === 'quota_exhausted' ? 'quota_exhausted' : 'node_offline',
+          `${diag.badge}：${node.name}`,
+          diag.hint,
+          undefined,
+          (run as any).card_id || undefined,
+          node.id
+        );
+      } catch { /* best effort */ }
+    } else {
+      updateAgentNode(node.id, { last_error: errText });
+    }
     recordRoleStats(false);
     trackRunOutcome(false);
   }

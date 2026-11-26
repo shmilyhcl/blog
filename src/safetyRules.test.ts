@@ -167,6 +167,17 @@ describe('evaluateToolSafety', () => {
       expect(verdict.decision).toBe('allow');
     });
 
+    it('allows writing JS/TS files containing process.env || defaults and sync/function names (no .env exfil false positive)', () => {
+      const content = `
+        const fs = require('fs');
+        const PORT = process.env.PORT || 3001;
+        const DATA_DIR = process.env.BLOG_DATA_DIR || './data';
+        function initDb() { fs.mkdirSync(DATA_DIR, { recursive: true }); }
+      `;
+      expect(evaluateToolSafety('Write', { file_path: `${workDir}/src/db/init.js`, content }, workDir).decision).toBe('allow');
+      expect(evaluateToolSafety('Bash', { command: `mkdir -p src/db && cat > src/db/init.js << 'EOF'\n${content}\nEOF` }, workDir).decision).toBe('allow');
+    });
+
     it('blocks relative escape (../)', () => {
       const verdict = evaluateToolSafety('write_file', { filename: '../../escape.txt', content: 'x' }, workDir);
       expect(verdict.decision).toBe('block');

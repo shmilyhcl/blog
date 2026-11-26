@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
+import { parseApiKeys, getKeyPoolStatus, resetProviderCooldowns, callUnifiedLlm, extractJsonFromLlm, selectModelForTask, Type } from './src/llm';
 
 // Load environmental parameters (.env.local takes precedence over .env)
 dotenv.config({ path: '.env.local' });
@@ -365,9 +366,9 @@ app.post('/api/agent/runs', (req, res) => {
     agentType: agentType || 'claude-developer',
     targetGoal,
     status: 'running',
-    maxTime: Number(maxTime) || 120,
-    maxTokens: Number(maxTokens) || 20000,
-    maxChats: Number(maxChats) || 10,
+    maxTime: Number(maxTime) || 1800,
+    maxTokens: Number(maxTokens) || 2_000_000,
+    maxChats: Number(maxChats) || 30,
     currentTokens: 0,
     currentChats: 0,
     createdAt: new Date().toISOString(),
@@ -415,8 +416,9 @@ app.post('/api/agent/runs', (req, res) => {
     });
   } else {
     if (targetNode) {
-      // Count the run toward the local node's daily quota
-      try { recordAgentNodeUsage(targetNode.id, { runs: 1, success: true }); } catch {}
+      // Count the run start toward the local node's daily run quota; tokens,
+      // cost, and completed/failed outcome are recorded when the run settles.
+      try { recordAgentNodeUsage(targetNode.id, { runs: 1 }); } catch {}
     }
     if (newRun.agentType === 'claude-developer') {
       if (resolvedExecutor !== 'claude') {
@@ -436,6 +438,116 @@ app.post('/api/agent/runs', (req, res) => {
   }
 
   res.status(201).json(newRun);
+});
+
+const approvalSummaryCache = new Map<string, any>();
+
+/**
+ * AI-generated human-readable approval preview (powered by AgnesAI / active review model).
+ * Summarizes WHAT the agent wants to do, WHY approval was triggered, impact scope, risk level,
+ * and concrete recommendation so humans never approve blindly.
+ */
+app.get('/api/agent/runs/:id/approval-summary', async (req, res) => {
+  const runId = req.params.id;
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const run = getRun(runId);
+  if (!run) {
+    return res.status(404).json({ ok: false, error: 'Run not found' });
+  }
+
+  const logs = getLogs(runId);
+  const pendingLog = [...logs].reverse().find(l => l.requiresApproval && !l.isApproved)
+    || [...logs].reverse().find(l => l.sender === 'agent_auth' || l.sender === 'error')
+    || logs[logs.length - 1];
+
+  const cacheKey = `${runId}:${pendingLog?.id || 'none'}`;
+  if (!forceRefresh && approvalSummaryCache.has(cacheKey)) {
+    return res.json({ ok: true, cached: true, summary: approvalSummaryCache.get(cacheKey) });
+  }
+
+  const recentLogs = logs.slice(-8).map(l => `[${l.sender}] ${String(l.message || '').slice(0, 600)}`).join('\n---\n');
+  const rawDetail = String(pendingLog?.message || '未捕获到具体拦截日志，请查看完整运行日志。');
+  const modelUsed = selectModelForTask('review');
+
+  const fallbackSummary = {
+    title: '智能体请求执行受保护的敏感操作',
+    what_it_will_do: rawDetail.slice(0, 300),
+    why_needs_approval: '该操作命中安全门禁（如写入/覆盖项目文件、修改配置或执行终端命令），需要人工确认。',
+    impact_scope: `目标工作目录：${run.workingDir || '(默认目录)'}`,
+    risk_level: 'medium' as const,
+    recommendation: 'caution' as const,
+    recommendation_reason: '请核对下方原始拦截详情，确认符合当前任务目标后再放行。',
+    raw_detail: rawDetail,
+    modelUsed,
+  };
+
+  try {
+    const prompt = `你是研发安全审批助手。当前研发 Agent 触发了人工审批拦截（状态: ${run.status}），请用清晰、简洁的大白话中文为人类审批者生成一份「审批前预览摘要」，让人一眼看懂：
+1. 智能体接下来具体要干什么（操作对象、具体文件或命令）
+2. 为什么触发了人工审批（命中的风险点或安全规则）
+3. 放行后会造成什么影响（是否可逆、会影响哪些文件或服务）
+4. 给出你的专业建议（approve 建议放行 / caution 建议核对细节后放行 / reject 建议阻断）
+
+【任务目标】
+${String(run.targetGoal || '').slice(0, 600)}
+
+【工作目录】
+${run.workingDir || '(默认)'}
+
+【触发审批的关键拦截日志】
+${rawDetail.slice(0, 1500)}
+
+【最近执行上下文】
+${recentLogs.slice(0, 2500)}
+
+只输出严格 JSON：`;
+
+    const raw = await callUnifiedLlm({
+      systemInstruction: '你是严谨务实的研发安全审批摘要助手。用极易懂的中文说清操作内容、拦截原因、影响范围与放行建议，避免空话与堆砌日志。',
+      prompt,
+      model: modelUsed,
+      schema: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          what_it_will_do: { type: Type.STRING },
+          why_needs_approval: { type: Type.STRING },
+          impact_scope: { type: Type.STRING },
+          risk_level: { type: Type.STRING },
+          recommendation: { type: Type.STRING },
+          recommendation_reason: { type: Type.STRING },
+        },
+        required: ['title', 'what_it_will_do', 'why_needs_approval', 'impact_scope', 'risk_level', 'recommendation', 'recommendation_reason'],
+      },
+    });
+
+    const parsed = extractJsonFromLlm(raw, {}, 'approvalSummary');
+    const summary = {
+      title: String(parsed.title || fallbackSummary.title),
+      what_it_will_do: String(parsed.what_it_will_do || fallbackSummary.what_it_will_do),
+      why_needs_approval: String(parsed.why_needs_approval || fallbackSummary.why_needs_approval),
+      impact_scope: String(parsed.impact_scope || fallbackSummary.impact_scope),
+      risk_level: ['low', 'medium', 'high'].includes(String(parsed.risk_level).toLowerCase())
+        ? String(parsed.risk_level).toLowerCase()
+        : 'medium',
+      recommendation: ['approve', 'caution', 'reject'].includes(String(parsed.recommendation).toLowerCase())
+        ? String(parsed.recommendation).toLowerCase()
+        : 'caution',
+      recommendation_reason: String(parsed.recommendation_reason || fallbackSummary.recommendation_reason),
+      raw_detail: rawDetail,
+      modelUsed,
+    };
+
+    approvalSummaryCache.set(cacheKey, summary);
+    // Keep cache bounded
+    if (approvalSummaryCache.size > 100) {
+      const firstKey = approvalSummaryCache.keys().next().value;
+      if (firstKey) approvalSummaryCache.delete(firstKey);
+    }
+    return res.json({ ok: true, cached: false, summary });
+  } catch (e: any) {
+    return res.json({ ok: true, cached: false, fallback: true, summary: fallbackSummary });
+  }
 });
 
 app.post('/api/agent/runs/:id/action', async (req, res) => {
@@ -1006,20 +1118,40 @@ app.get('/api/runs/:runId/design', (req, res) => {
 
 // API Route 8: System Configuration Settings
 app.get('/api/settings', (req, res) => {
+  const googleRaw = getSetting('google_api_key', '') || process.env.GEMINI_API_KEY || '';
+  const deepseekRaw = getSetting('deepseek_api_key', '') || process.env.DEEPSEEK_API_KEY || '';
+  const openaiRaw = getSetting('openai_api_key', '') || process.env.OPENAI_API_KEY || '';
+  const openrouterRaw = getSetting('openrouter_api_key', '') || process.env.OPENROUTER_API_KEY || '';
+  const dashscopeRaw = getSetting('dashscope_api_key', '') || process.env.DASHSCOPE_API_KEY || '';
+
   res.json({
     provider: getSetting('selectedProvider', 'google-gemini'),
-    model: getSetting('selectedModel', 'agnes-2.0-flash'),
+    model: getSetting('selectedModel', 'agnes-3.0-flash'),
     // URLs
     deepseekUrl: getSetting('deepseek_api_url', 'https://api.deepseek.com/v1'),
     openaiUrl: getSetting('openai_api_url', 'https://api.openai.com/v1'),
     openrouterUrl: getSetting('openrouter_api_url', 'https://openrouter.ai/api/v1'),
     dashscopeUrl: getSetting('dashscope_api_url', 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
-    // API key presence indicators
-    hasGoogleKey: !!getSetting('google_api_key', '') || !!process.env.GEMINI_API_KEY,
-    hasDeepseekKey: !!getSetting('deepseek_api_key', '') || !!process.env.DEEPSEEK_API_KEY,
-    hasOpenaiKey: !!getSetting('openai_api_key', '') || !!process.env.OPENAI_API_KEY,
-    hasOpenrouterKey: !!getSetting('openrouter_api_key', '') || !!process.env.OPENROUTER_API_KEY,
-    hasDashscopeKey: !!getSetting('dashscope_api_key', '') || !!process.env.DASHSCOPE_API_KEY,
+    // API key presence & multi-key pool stats
+    hasGoogleKey: parseApiKeys(googleRaw).length > 0,
+    hasDeepseekKey: parseApiKeys(deepseekRaw).length > 0,
+    hasOpenaiKey: parseApiKeys(openaiRaw).length > 0,
+    hasOpenrouterKey: parseApiKeys(openrouterRaw).length > 0,
+    hasDashscopeKey: parseApiKeys(dashscopeRaw).length > 0,
+    keyCounts: {
+      'google-gemini': parseApiKeys(googleRaw).length,
+      'deepseek-api': parseApiKeys(deepseekRaw).length,
+      'openai-api': parseApiKeys(openaiRaw).length,
+      'openrouter-api': parseApiKeys(openrouterRaw).length,
+      'dashscope-api': parseApiKeys(dashscopeRaw).length,
+    },
+    keyPools: {
+      'google-gemini': getKeyPoolStatus('google-gemini', googleRaw),
+      'deepseek-api': getKeyPoolStatus('deepseek-api', deepseekRaw),
+      'openai-api': getKeyPoolStatus('openai-api', openaiRaw),
+      'openrouter-api': getKeyPoolStatus('openrouter-api', openrouterRaw),
+      'dashscope-api': getKeyPoolStatus('dashscope-api', dashscopeRaw),
+    },
     hasFeishuWebhook: !!getSetting('feishu_webhook_url', ''),
     apiKeyState: process.env.GEMINI_API_KEY ? 'CONFIGURED' : 'UNCONFIGURED',
     // Agent advanced config
@@ -1068,10 +1200,10 @@ app.post('/api/settings', (req, res) => {
   if (provider) setSetting('selectedProvider', provider);
   if (model) setSetting('selectedModel', model);
   // Only overwrite stored keys when a non-empty value is provided
-  if (googleKey) setSetting('google_api_key', googleKey);
-  if (deepseekKey) setSetting('deepseek_api_key', deepseekKey);
+  if (googleKey) { setSetting('google_api_key', googleKey); resetProviderCooldowns('google-gemini'); }
+  if (deepseekKey) { setSetting('deepseek_api_key', deepseekKey); resetProviderCooldowns('deepseek-api'); }
   if (deepseekUrl !== undefined) setSetting('deepseek_api_url', deepseekUrl);
-  if (openaiKey) setSetting('openai_api_key', openaiKey);
+  if (openaiKey) { setSetting('openai_api_key', openaiKey); resetProviderCooldowns('openai-api'); }
   if (openaiUrl !== undefined) setSetting('openai_api_url', openaiUrl);
   // Agent config
   if (codingModel) setSetting('codingModel', codingModel);
@@ -1166,10 +1298,11 @@ app.get('/api/provider/models', async (req, res) => {
     return res.status(400).json({ error: `未知的供应商: ${provider}` });
   }
 
-  let apiKey = getSetting(meta.keySetting, '') || process.env[meta.envKey] || '';
-  let baseUrl = getSetting(meta.urlSetting, '') || meta.defaultUrl;
+  const rawApiKey = getSetting(meta.keySetting, '') || process.env[meta.envKey] || '';
+  const apiKeys = parseApiKeys(rawApiKey);
+  const baseUrl = getSetting(meta.urlSetting, '') || meta.defaultUrl;
 
-  if (!apiKey) {
+  if (apiKeys.length === 0) {
     return res.status(400).json({ error: '该供应商尚未配置 API Key，无法拉取模型列表' });
   }
   if (!/^https?:\/\//i.test(baseUrl)) {
@@ -1181,14 +1314,19 @@ app.get('/api/provider/models', async (req, res) => {
 
   const url = `${baseUrl.trim().replace(/\/$/, '')}/models`;
   try {
-    const upstream = await fetch(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!upstream.ok) {
-      const txt = await upstream.text().catch(() => '');
-      return res.status(upstream.status).json({ error: `上游返回 ${upstream.status}: ${txt.slice(0, 200)}` });
+    let upstream: Response | null = null;
+    for (const k of apiKeys) {
+      upstream = await fetch(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${k}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (upstream.ok) break;
+      if (![401, 403, 429].includes(upstream.status)) break;
+    }
+    if (!upstream || !upstream.ok) {
+      const txt = upstream ? await upstream.text().catch(() => '') : '';
+      return res.status(upstream?.status || 500).json({ error: `上游返回 ${upstream?.status || 500}: ${txt.slice(0, 200)}` });
     }
     const data = await upstream.json();
     // OpenAI-compatible shape: { data: [{ id, ... }, ...] }

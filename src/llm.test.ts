@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { estimateCostUsd, extractUsageTokens, extractJsonFromLlm, handleLlmFailure, getFallbackProvider, selectModelForTask, __resetLlmFailureStateForTests } from './llm';
+import { estimateCostUsd, extractUsageTokens, extractJsonFromLlm, handleLlmFailure, getFallbackProvider, selectModelForTask, parseApiKeys, pickApiKeyOrder, markKeyCooldown, __resetLlmFailureStateForTests } from './llm';
 import { getSetting, setSetting } from './db/sqlite';
 
 vi.mock('./db/sqlite', () => ({
@@ -185,5 +185,37 @@ describe('selectModelForTask', () => {
   it('falls back to the legacy agnes default when selectedModel is unset', () => {
     mockGetSetting.mockImplementation((_key: string, dflt?: string) => dflt ?? '');
     expect(selectModelForTask('review')).toBe('agnes-2.0-flash');
+  });
+});
+
+describe('multi-API-key load balancing & 429 cooldown failover', () => {
+  beforeEach(() => {
+    __resetLlmFailureStateForTests();
+  });
+
+  it('parses newline, comma, and semicolon separated keys with deduplication', () => {
+    expect(parseApiKeys('sk-1, sk-2\nsk-3; sk-2\n  ')).toEqual(['sk-1', 'sk-2', 'sk-3']);
+    expect(parseApiKeys('')).toEqual([]);
+  });
+
+  it('round-robins across healthy keys for load balancing', () => {
+    const keys = ['sk-a', 'sk-b', 'sk-c'];
+    expect(pickApiKeyOrder('openai-api', keys)[0]).toBe('sk-a');
+    expect(pickApiKeyOrder('openai-api', keys)[0]).toBe('sk-b');
+    expect(pickApiKeyOrder('openai-api', keys)[0]).toBe('sk-c');
+    expect(pickApiKeyOrder('openai-api', keys)[0]).toBe('sk-a');
+  });
+
+  it('skips rate-limited (429) keys and routes immediately to healthy keys', () => {
+    const keys = ['sk-1', 'sk-2', 'sk-3'];
+    const now = 1_000_000;
+    markKeyCooldown('openai-api', 'sk-1', 60_000, now);
+    const order = pickApiKeyOrder('openai-api', keys, now + 1000);
+    expect(order).not.toContain('sk-1');
+    expect(order).toEqual(['sk-2', 'sk-3']);
+
+    // Once cooldown expires, sk-1 becomes eligible again
+    const afterExpiry = pickApiKeyOrder('openai-api', keys, now + 61_000);
+    expect(afterExpiry).toContain('sk-1');
   });
 });

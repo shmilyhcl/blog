@@ -12,6 +12,7 @@
  */
 import { createHash } from 'crypto';
 import { getCachedEmbedding, setCachedEmbedding, getSetting } from '../db/sqlite';
+import { parseApiKeys, pickApiKeyOrder } from '../llm';
 
 const EMBEDDING_PROVIDERS: Record<string, { defaultUrl: string; keySetting: string; urlSetting: string; defaultModel: string }> = {
   'openai-api':     { defaultUrl: 'https://api.openai.com/v1',               keySetting: 'openai_api_key',   urlSetting: 'openai_api_url',   defaultModel: 'text-embedding-3-small' },
@@ -56,7 +57,9 @@ function resolveEndpoint(cfg: EmbeddingConfig): { url: string; headers: Record<s
     throw new Error(`Unknown embedding provider: ${cfg.provider}`);
   }
 
-  const apiKey = getSetting(pConfig.keySetting, '') || process.env[pConfig.keySetting.toUpperCase()] || '';
+  const rawKey = getSetting(pConfig.keySetting, '') || process.env[pConfig.keySetting.toUpperCase()] || '';
+  const keys = parseApiKeys(rawKey);
+  const apiKey = pickApiKeyOrder(cfg.provider, keys)[0] || '';
   if (!apiKey) {
     throw new Error(`Missing API key for embedding provider: ${cfg.provider}`);
   }

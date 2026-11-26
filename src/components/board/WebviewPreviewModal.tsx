@@ -19,7 +19,7 @@ const DEVICE_SPECS: Record<DeviceMode, { name: string; width: string; height: st
   tablet: { name: 'iPad (768x1024)', width: '768px', height: '900px' },
 };
 
-export default function WebviewPreviewModal({ initialUrl = 'http://localhost:3000', onClose }: Props) {
+export default function WebviewPreviewModal({ initialUrl = 'http://localhost:4001', onClose }: Props) {
   const [url, setUrl] = useState(initialUrl);
   const [inputUrl, setInputUrl] = useState(initialUrl);
   const [deviceMode, setDeviceMode] = useState<DeviceMode>('responsive');
@@ -31,6 +31,14 @@ export default function WebviewPreviewModal({ initialUrl = 'http://localhost:300
     setUrl(initialUrl);
     setInputUrl(initialUrl);
   }, [initialUrl]);
+
+  const isSelf = typeof window !== 'undefined' && (
+    url === window.location.origin ||
+    url === 'http://localhost:3000' ||
+    url === 'http://127.0.0.1:3000' ||
+    url.startsWith('http://localhost:3000') ||
+    url.startsWith('http://127.0.0.1:3000')
+  );
 
   const handleRefresh = () => {
     if (iframeRef.current) {
@@ -173,6 +181,29 @@ export default function WebviewPreviewModal({ initialUrl = 'http://localhost:300
             </button>
           </div>
         </div>
+
+        {/* Self-recursion warning */}
+        {isSelf && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 flex items-center justify-between text-xs text-amber-800 flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-bold">⚠️ 当前打开的是管理看板自身服务 (:3000)，非子项目网页。</span>
+              <span className="hidden sm:inline">请确认子项目服务已启动，或点击切换到项目端口：</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = 'http://localhost:4001';
+                  setUrl(next);
+                  setInputUrl(next);
+                }}
+                className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded text-[11px] font-medium transition-colors shadow-2xs"
+              >
+                切换至项目端口 (:4001)
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Viewport Canvas */}
         <div className="flex-1 bg-slate-200/50 p-2 sm:p-4 overflow-auto flex items-center justify-center">

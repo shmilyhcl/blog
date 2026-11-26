@@ -441,13 +441,30 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
               <span>{card.assigned_node_id}</span>
             </span>
           )}
-          {card.git_branch && (
+          {card.git_branch ? (
             <span
               className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono"
               title={`关联 Git 分支: ${card.git_branch}`}
             >
               <GitBranch className="w-2.5 h-2.5" />
               <span>{card.git_branch}</span>
+            </span>
+          ) : (card.status === 'review' || card.status === 'done' || card.status === 'in_progress') ? (
+            <span
+              className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-dashed border-amber-300 font-sans"
+              title="尚未关联 Git 分支，代码已保存在本地，可稍后在卡片中提升关联并推送远端"
+            >
+              <GitBranch className="w-2.5 h-2.5 text-amber-500" />
+              <span>Git待关联</span>
+            </span>
+          ) : null}
+          {(card as any).run_working_dir && (
+            <span
+              className="inline-flex items-center gap-0.5 text-[10px] px-1 py-0.5 rounded bg-slate-100 text-slate-500 font-mono"
+              title={`工程物理路径: ${(card as any).run_working_dir}`}
+            >
+              <Code2 className="w-2.5 h-2.5 text-slate-400" />
+              <span>工程代码</span>
             </span>
           )}
           {card.tags.slice(0, 3).map(t => (

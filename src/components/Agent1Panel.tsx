@@ -4,6 +4,7 @@ import { AgentRun, AgentLog } from '../types';
 import WorkingDirInput from './WorkingDirInput';
 import { confirmDialog, showToast } from './feedback';
 import PushToBoardButton from './board/PushToBoardButton';
+import ApprovalPreviewCard from './ApprovalPreviewCard';
 
 interface Agent1PanelProps {
   onRefreshStatus: () => void;
@@ -963,46 +964,11 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
                       {log.message}
                     </div>
 
-                    {/* Manual Override Action for Safety block */}
+                    {/* Manual Override Marker in log stream */}
                     {log.requiresApproval && !log.isApproved && activeRun?.status === 'awaiting_approval' && (
-                      <div className="ml-3 my-2 p-3 bg-slate-900 border border-amber-500/30 rounded-lg space-y-2 animate-fadeIn">
-                        <div className="flex items-start gap-2 text-amber-400">
-                          <ShieldAlert className="w-4 h-4 flex-shrink-0 animate-soft-pulse" />
-                          <div className="space-y-0.5">
-                            <h4 className="text-[11px] font-semibold">等待审查授权</h4>
-                            <p className="text-[10px] text-slate-500 leading-normal">
-                              该操作涉及敏感指令，请评估风险后决策。
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="space-y-1.5 bg-slate-950/60 p-2 rounded-lg border border-slate-800">
-                          <label className="text-[9px] text-slate-500 font-mono font-medium block">
-                            👤 人工引导指令 (可选)
-                          </label>
-                          <textarea
-                            placeholder="输入修正建议，智能体将遵循此指导..."
-                            value={steeringFeedback}
-                            onChange={(e) => setSteeringFeedback(e.target.value)}
-                            rows={2}
-                            className="w-full bg-slate-950 border border-slate-800 text-[11px] text-slate-300 p-2 rounded-md font-mono focus:ring-1 focus:ring-amber-500/30 focus:border-amber-500/50 focus:outline-none placeholder-slate-700 leading-normal"
-                          />
-                        </div>
-
-                        <div className="flex gap-2 justify-end text-[11px]">
-                          <button
-                            onClick={() => handleConfirmApproval(activeRun.id, false)}
-                            className="px-3 py-1 font-medium hover:bg-rose-950/30 border border-rose-800 text-rose-400 hover:text-rose-300 rounded-lg transition-all cursor-pointer"
-                          >
-                            阻断
-                          </button>
-                          <button
-                            onClick={() => handleConfirmApproval(activeRun.id, true)}
-                            className="bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-4 py-1 rounded-lg transition-all cursor-pointer"
-                          >
-                            放行
-                          </button>
-                        </div>
+                      <div className="ml-3 my-1.5 px-2.5 py-1.5 bg-amber-950/40 border border-amber-500/30 rounded text-[10px] text-amber-300 flex items-center gap-1.5">
+                        <ShieldAlert className="w-3.5 h-3.5 flex-shrink-0 text-amber-400" />
+                        <span>此步骤触发安全拦截，请在下方「AgnesAI 摘要预览」中查看审批原因并决策。</span>
                       </div>
                     )}
                   </div>
@@ -1024,32 +990,28 @@ export default function Agent1Panel({ onRefreshStatus }: Agent1PanelProps) {
             )}
           </div>
 
+          {/* AgnesAI Approval Preview Panel (always visible when awaiting approval) */}
+          {activeRun?.status === 'awaiting_approval' && (
+            <div className="bg-slate-950/95 border-t border-amber-500/40 px-4 py-3 max-h-96 overflow-y-auto">
+              <ApprovalPreviewCard
+                runId={activeRun.id}
+                theme="dark"
+                showFeedbackInput
+                feedback={steeringFeedback}
+                onFeedbackChange={setSteeringFeedback}
+                onApprove={() => handleConfirmApproval(activeRun.id, true)}
+                onReject={() => handleConfirmApproval(activeRun.id, false)}
+              />
+            </div>
+          )}
+
           {/* Active polling indicator line */}
           {isPolling && (
             <div className="bg-slate-900/80 backdrop-blur border-t border-slate-800 px-4 py-2 flex items-center justify-between text-[10px] text-amber-500/80 font-mono">
               <span className="flex items-center gap-1.5">
                 <Loader2 className="w-3 h-3 animate-spin" />
-                <span>智能体运行中...</span>
+                <span>{activeRun?.status === 'awaiting_approval' ? '等待人工审批（请查阅上方 AgnesAI 摘要预览）...' : '智能体运行中...'}</span>
               </span>
-              {activeRun?.status === 'awaiting_approval' && (
-                <button
-                  onClick={async () => {
-                    try {
-                      await fetch(`/api/agent/runs/${activeRun.id}/action`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ isApproved: true })
-                      });
-                      onRefreshStatus();
-                      fetchHistoryAndActive();
-                    } catch (e) { console.error(e); }
-                  }}
-                  className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-medium px-3 py-1 rounded-md transition-all cursor-pointer"
-                >
-                  <ShieldAlert className="w-3 h-3" />
-                  放行并继续
-                </button>
-              )}
             </div>
           )}
 

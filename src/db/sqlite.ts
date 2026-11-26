@@ -553,6 +553,12 @@ export function initDb() {
     db.exec('ALTER TABLE cards ADD COLUMN clarify_questions TEXT');
   } catch (error) { /* already exists */ }
   try {
+    db.exec("ALTER TABLE cards ADD COLUMN test_cases TEXT DEFAULT '[]'");
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE cards ADD COLUMN tech_stack_selection TEXT DEFAULT NULL');
+  } catch (error) { /* already exists */ }
+  try {
     db.exec('ALTER TABLE runs ADD COLUMN node_id TEXT');
   } catch (error) { /* already exists */ }
   try {
@@ -560,6 +566,9 @@ export function initDb() {
   } catch (error) { /* already exists */ }
   try {
     db.exec("ALTER TABLE boards ADD COLUMN role_node_bindings TEXT DEFAULT '{}'");
+  } catch (error) { /* already exists */ }
+  try {
+    db.exec('ALTER TABLE boards ADD COLUMN git_remote_url TEXT DEFAULT NULL');
   } catch (error) { /* already exists */ }
 
   // One-time rebuild: sub_tasks created before ON DELETE CASCADE existed made
@@ -1574,6 +1583,7 @@ function parseBoardRow(row: any): any {
   } catch { /* ignore */ }
   return {
     ...row,
+    git_remote_url: row.git_remote_url || null,
     enabled_node_ids,
     role_node_bindings,
   };
@@ -1584,6 +1594,7 @@ export function createBoard(input: {
   agent_type: string;
   description?: string;
   working_dir?: string;
+  git_remote_url?: string;
   enabled_node_ids?: string[];
   role_node_bindings?: Record<string, string>;
 }): string {
@@ -1592,14 +1603,15 @@ export function createBoard(input: {
   const now = new Date().toISOString();
   const maxIdx = localDb.prepare('SELECT COALESCE(MAX(sort_index), -1) as m FROM boards').get() as { m: number };
   localDb.prepare(
-    `INSERT INTO boards (id, title, description, agent_type, working_dir, layout_mode, enabled_node_ids, role_node_bindings, sort_index, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'free', ?, ?, ?, ?, ?)`
+    `INSERT INTO boards (id, title, description, agent_type, working_dir, git_remote_url, layout_mode, enabled_node_ids, role_node_bindings, sort_index, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'free', ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.title,
     input.description || null,
     input.agent_type,
     input.working_dir || null,
+    input.git_remote_url || null,
     JSON.stringify(Array.isArray(input.enabled_node_ids) ? input.enabled_node_ids : []),
     JSON.stringify(input.role_node_bindings && typeof input.role_node_bindings === 'object' ? input.role_node_bindings : {}),
     maxIdx.m + 1,
@@ -1627,6 +1639,7 @@ export function updateBoard(
     description?: string;
     agent_type?: string;
     working_dir?: string | null;
+    git_remote_url?: string | null;
     layout_mode?: 'free' | 'columns';
     enabled_node_ids?: string[];
     role_node_bindings?: Record<string, string>;
@@ -1639,6 +1652,7 @@ export function updateBoard(
   if (patch.description !== undefined) { fields.push('description = ?'); values.push(patch.description); }
   if (patch.agent_type !== undefined) { fields.push('agent_type = ?'); values.push(patch.agent_type); }
   if (patch.working_dir !== undefined) { fields.push('working_dir = ?'); values.push(patch.working_dir || null); }
+  if (patch.git_remote_url !== undefined) { fields.push('git_remote_url = ?'); values.push(patch.git_remote_url || null); }
   if (patch.layout_mode !== undefined) { fields.push('layout_mode = ?'); values.push(patch.layout_mode); }
   if (patch.enabled_node_ids !== undefined) {
     fields.push('enabled_node_ids = ?');
@@ -1762,6 +1776,8 @@ export function getCard(id: string): any | undefined {
     deploy_targets: (() => { try { return r.deploy_targets ? JSON.parse(r.deploy_targets) : null; } catch { return null; } })(),
     clarify_state: r.clarify_state || 'none',
     clarify_questions: (() => { try { return r.clarify_questions ? JSON.parse(r.clarify_questions) : null; } catch { return null; } })(),
+    test_cases: (() => { try { return r.test_cases ? JSON.parse(r.test_cases) : []; } catch { return []; } })(),
+    tech_stack_selection: (() => { try { return r.tech_stack_selection ? JSON.parse(r.tech_stack_selection) : null; } catch { return null; } })(),
   };
 }
 
@@ -1826,6 +1842,8 @@ export function listCards(boardId: string, filter?: { archived?: boolean; trash?
       deploy_targets: (() => { try { return r.deploy_targets ? JSON.parse(r.deploy_targets) : null; } catch { return null; } })(),
       clarify_state: r.clarify_state || 'none',
       clarify_questions: (() => { try { return r.clarify_questions ? JSON.parse(r.clarify_questions) : null; } catch { return null; } })(),
+      test_cases: (() => { try { return r.test_cases ? JSON.parse(r.test_cases) : []; } catch { return []; } })(),
+      tech_stack_selection: (() => { try { return r.tech_stack_selection ? JSON.parse(r.tech_stack_selection) : null; } catch { return null; } })(),
       archived_at: r.archived_at || null,
       deleted_at: r.deleted_at || null,
     };
@@ -1932,6 +1950,16 @@ export function updateCard(id: string, patch: {
     const cq = (patch as any).clarify_questions;
     fields.push('clarify_questions = ?');
     values.push(Array.isArray(cq) && cq.length ? JSON.stringify(cq) : null);
+  }
+  if ((patch as any).test_cases !== undefined) {
+    const tc = (patch as any).test_cases;
+    fields.push('test_cases = ?');
+    values.push(Array.isArray(tc) ? JSON.stringify(tc) : '[]');
+  }
+  if ((patch as any).tech_stack_selection !== undefined) {
+    const tss = (patch as any).tech_stack_selection;
+    fields.push('tech_stack_selection = ?');
+    values.push(tss ? JSON.stringify(tss) : null);
   }
   if (fields.length === 0) return;
   fields.push('updated_at = ?');

@@ -42,7 +42,10 @@ const ASSESS_PROMPT_MARKER = '就绪门';
  * not mentioned in the (malformed/missing) reply are treated as ready
  * (fail-open). Never throws.
  */
-export async function assessCardsReadiness(cards: AssessInput[]): Promise<Map<string, ReadinessAssessment>> {
+export async function assessCardsReadiness(
+  cards: AssessInput[],
+  projectContext?: string
+): Promise<Map<string, ReadinessAssessment>> {
   const out = new Map<string, ReadinessAssessment>();
   if (cards.length === 0) return out;
 
@@ -56,16 +59,21 @@ export async function assessCardsReadiness(cards: AssessInput[]): Promise<Map<st
     ].join('\n');
   }).join('\n');
 
+  const contextSection = projectContext
+    ? `\n当前项目知识库与工程上下文：\n${projectContext.slice(0, 1500)}\n`
+    : '';
+
   const prompt = `【${ASSESS_PROMPT_MARKER}·批量上下文充分性评估】
-你是研发总管的就绪评估员。对下列每张待办卡片判断：以当前信息，一名有经验的工程师能否**不需要再问任何人**就开工实施？
+你是研发总管的就绪评估员。对下列每张待办卡片判断：以当前项目知识库和任务信息，一名有经验的工程师能否直接自主开工实施？
+${contextSection}
+判断原则（自主优先、超纲才问）：
+1. 如果是现有项目上的**功能调整、UI/样式优化、新增常规功能**，且需求目标清楚、在项目已有技术栈与知识库范围内可以推导实现，**一律判为 ready: true**（不要因为没写具体文件名或细节而阻塞）。
+2. 仅当遇到以下情况时才判为「不清晰 (ready: false)」：
+   - **业务逻辑复杂且超出当前项目知识库范围**（如涉及复杂的业务规则、计费/权限边界、多方状态机，且描述未说明）；
+   - **缺少无法推导的关键外部依赖/凭据**（如第三方 API 密钥、未知业务域名/数据源）；
+   - **目标本身为空话/完全无法理解要做什么**。
 
-判断标准（从严）——以下任一缺失且无法从卡片内容推断，即视为「不清晰」：
-1. 要做什么（目标/范围明确，不是一句话口号）
-2. 在哪做（目标代码库/目录/仓库，或明确说明新建）
-3. 关键约束（技术栈、接口契约、依赖服务、环境/凭据来源）
-4. 怎么验收（可核验的完成标准，或至少可推导）
-
-注意：卡片评论区的补充内容是上下文的一部分，优先采信。宁可判「不清晰」并问出具体问题，也不要让 Agent 盲目开工；但问题必须具体、可回答（≤3 条，直接问缺口本身，不要问空话）。
+注意：卡片评论区的补充内容是上下文的一部分，优先采信。问题必须具体、可回答（≤3 条，直接问缺口本身，不要问空话）。
 
 卡片列表：
 ${cardBlocks}

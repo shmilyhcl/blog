@@ -236,6 +236,7 @@ export interface Board {
   description: string | null;
   agent_type: BoardAgentType;
   working_dir?: string | null;     // project directory dispatched agents run in
+  git_remote_url?: string | null;  // e.g. https://github.com/shmilyhcl/blog.git
   layout_mode: 'free' | 'columns';
   /** Subset of globally published AgentNode IDs enabled for this project (empty = all online nodes) */
   enabled_node_ids?: string[];
@@ -279,6 +280,32 @@ export interface AgentNode {
   total_failed: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface TestCase {
+  id: string;                      // e.g. "TC-01"
+  title: string;                   // 用例标题
+  criterion: string;               // 对应的验收标准
+  preconditions?: string;          // 测试前置条件 (如服务运行在 http://localhost:4001)
+  reproduce_steps: string[];       // 详细人工复现步骤
+  reproduce_command?: string;      // 客观可执行复现命令 (curl / npm test / node verify.js)
+  expected_result: string;         // 预期结果
+  actual_result?: string;          // 实际执行/复现结果
+  passed: boolean;                 // 是否通过
+  verified_at?: string;            // 验证时间戳
+}
+
+export interface TechStackSelection {
+  status: 'pending_approval' | 'approved' | 'rejected';
+  architecture: string;            // 如 "前后端同构 / Node.js 现代微服务 / SPA + API"
+  frontend?: string;               // 如 "Liquid Glass UI + Tailwind CSS"
+  backend?: string;                // 如 "Node.js (Express)"
+  database?: string;               // 如 "SQLite + better-sqlite3"
+  key_dependencies?: string[];     // 关键核心依赖
+  skills: string[];                // 推荐搭载的工程治理技能列表 (来自 codex-skills-export)
+  rationale: string;               // 选型与架构理由说明
+  approved_by?: string;            // 审批人
+  approved_at?: string;            // 审批时间
 }
 
 export interface Card {
@@ -326,6 +353,10 @@ export interface Card {
   clarify_state?: 'none' | 'waiting' | null;
   /** Concrete questions the dev-assistant needs answered before starting. */
   clarify_questions?: string[] | null;
+  /** Visible & reproducible test cases for transparent human acceptance. */
+  test_cases?: TestCase[] | null;
+  /** Tech stack selection & human confirmation gate for new projects. */
+  tech_stack_selection?: TechStackSelection | null;
   archived_at?: string | null;
   deleted_at?: string | null;
   created_at: string;

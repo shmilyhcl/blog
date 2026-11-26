@@ -14,6 +14,8 @@ import {
   getNodeRoleStats, listFleetEvents,
 } from '../db/sqlite';
 import { listAgentExecutors, DISCOVERY_CANDIDATES, detectBinary } from '../integrations/agentExecutors';
+import { diagnoseNodeLastError } from '../services/agentDiagnostics';
+import { getNodeLiveQuota, syncNodeUsage, syncAllNodesUsage } from '../services/usageSyncService';
 import { checkNodeQuota, probeAgentNode } from '../services/agentFleetService';
 import { boardDispatchQueue } from '../services/boardDispatchQueue';
 import { syncTaskSource } from '../integrations/taskSources';
@@ -347,6 +349,8 @@ router.get('/agent-nodes', (_req, res) => {
       quota_reason: q.reason || null,
       quota_usage_ratio: q.usageRatio,
       role_stats: getNodeRoleStats(n.id),
+      error_diagnostic: diagnoseNodeLastError(n.last_error, n.executor, n.host),
+      live_quota: getNodeLiveQuota(n.id),
     };
   });
   res.json({ nodes, activeCounts });
@@ -401,17 +405,38 @@ router.post('/agent-nodes/:id/reset-quota', (req, res) => {
 });
 
 /**
- * M5 真实额度回流: run ccusage on the node's machine and overwrite the
- * estimated used_tokens/cost with actual machine consumption.
+ * Multi-agent real quota sync: batch-sync all active nodes at once.
+ */
+router.post('/agent-nodes/usage-sync-all', async (_req, res) => {
+  try {
+    const results = await syncAllNodesUsage();
+    res.json({ ok: true, results });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '批量额度同步失败' });
+  }
+});
+
+/**
+ * Multi-agent real quota sync: read actual usage from each executor's native
+ * ledger (Claude JSONL / ccusage / CodeArts SQLite / Codex sessions / fleet runs).
  */
 router.post('/agent-nodes/:id/usage-sync', async (req, res) => {
   const existing = getAgentNode(req.params.id);
   if (!existing) return res.status(404).json({ error: '节点不存在' });
   try {
-    const { syncNodeUsage } = await import('../services/usageSyncService');
     const result = await syncNodeUsage(req.params.id);
     if (result.ok) {
-      res.json({ ok: true, tokens: result.tokens, costUsd: result.costUsd, node: getAgentNode(req.params.id) });
+      res.json({
+        ok: true,
+        source: result.source,
+        tokens: result.tokens,
+        costUsd: result.costUsd,
+        model: result.model,
+        rateLimitPercent: result.rateLimitPercent,
+        rateLimitResetAt: result.rateLimitResetAt,
+        note: result.note,
+        node: getAgentNode(req.params.id),
+      });
     } else {
       res.status(502).json({ ok: false, error: result.error, output: result.output });
     }

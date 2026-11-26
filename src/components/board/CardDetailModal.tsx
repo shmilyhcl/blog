@@ -5,7 +5,8 @@ import {
   X, Trash2, Rocket, Loader2, CheckCircle2, XCircle, Eye, Edit3, Plus, Square,
   Sparkles, ExternalLink, Send, FileText, Maximize2, Minimize2, Copy, Check,
   GitCompare, GitBranch, RefreshCw, Code2, Calendar, Clock, AlertCircle, GitCommit, ShieldCheck,
-  GitPullRequest, BellRing, Box, GitFork, PauseCircle, Cpu, Layers, ShieldAlert
+  GitPullRequest, BellRing, Box, GitFork, PauseCircle, Cpu, Layers, ShieldAlert, Folder, Globe,
+  Play, Terminal
 } from 'lucide-react';
 import type { Board, Card, Sprint, AgentRole } from '../../types';
 import { ROLE_META, type AgentNodeWithQuota } from './fleetMeta';
@@ -14,7 +15,10 @@ import { useCardChecklist } from './hooks/useCardChecklist';
 import CodeReviewPanel, { type CodeReviewReport } from './CodeReviewPanel';
 import PullRequestModal from './PullRequestModal';
 import LarkBroadcastModal from './LarkBroadcastModal';
+import DevServerModal, { type DevServerStatus } from './DevServerModal';
+import WebviewPreviewModal from './WebviewPreviewModal';
 import CardCommentsSection from './CardCommentsSection';
+import ApprovalPreviewCard from '../ApprovalPreviewCard';
 import { confirmDialog, showToast } from '../feedback';
 import { orderSprintsForSelect, sprintOptionLabel } from './sprintHelpers';
 import { ACCEPTANCE_TEMPLATES } from './acceptanceTemplates';
@@ -93,7 +97,8 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [newItem, setNewItem] = useState('');
   const [logs, setLogs] = useState<Array<{ sender?: string; message?: string; timestamp?: string }> | null>(null);
   const [logsLoading, setLogsLoading] = useState(false);
-  const { dispatch, resume, cancelQueue, agentStatus, agentSummary, fetchLogs, approveRun } = useCardDispatch(board.id, card);
+  const { dispatch, resume, cancelQueue, agentStatus, agentSummary, runId, fetchLogs, approveRun } = useCardDispatch(board.id, card);
+  const [approvalFeedback, setApprovalFeedback] = useState('');
   const { items, addItem, toggleItem, updateItem, deleteItem } = useCardChecklist(board.id, card.id);
   const [agents, setAgents] = useState<AgentInfo[]>([{ id: 'claude', name: 'Claude Code', available: true, deep: true, description: '' }]);
   const [executor, setExecutor] = useState('claude');
@@ -103,6 +108,128 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
 
   // Workbench drawer vs modal layout
   const [isDrawer, setIsDrawer] = useState(true);
+
+  // 工程目录与生命周期
+  const targetDir = (card as any).run_working_dir || (card as any).execution_target?.cwd || board.working_dir || '';
+  const [copiedDir, setCopiedDir] = useState(false);
+  const [quickBranchInput, setQuickBranchInput] = useState('');
+  const [showQuickBranchInput, setShowQuickBranchInput] = useState(false);
+
+  const handleCopyDir = async () => {
+    if (!targetDir) return;
+    await navigator.clipboard.writeText(targetDir);
+    setCopiedDir(true);
+    setTimeout(() => setCopiedDir(false), 2000);
+    showToast('已复制工程物理绝对路径', 'success');
+  };
+
+  const handleBindGitBranch = async (branchToBind: string) => {
+    const trimmed = branchToBind.trim();
+    if (!trimmed) return;
+    setGitBranch(trimmed);
+    await onSave({ git_branch: trimmed });
+    setShowQuickBranchInput(false);
+    showToast(`已成功关联 Git 分支: ${trimmed}`, 'success');
+  };
+
+  // Dev Server & Live Preview for Acceptance
+  const [serverStatus, setServerStatus] = useState<DevServerStatus | null>(null);
+  const [serverLoading, setServerLoading] = useState(false);
+  const [showDevServerModal, setShowDevServerModal] = useState(false);
+  const [showWebviewModal, setShowWebviewModal] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string>('http://localhost:4001');
+
+  const fetchDevServerStatus = useCallback(async () => {
+    try {
+      const q = targetDir ? `?workingDir=${encodeURIComponent(targetDir)}` : '';
+      const r = await fetch(`/api/boards/${board.id}/dev-server${q}`);
+      const d = await r.json();
+      if (d.ok && d.status) {
+        setServerStatus(d.status);
+        if (d.status.url) {
+          setPreviewUrl(d.status.url);
+        } else if (d.status.port) {
+          setPreviewUrl(`http://localhost:${d.status.port}`);
+        }
+      }
+    } catch { /* best effort */ }
+  }, [board.id, targetDir]);
+
+  useEffect(() => {
+    void fetchDevServerStatus();
+    const interval = setInterval(() => { void fetchDevServerStatus(); }, 5000);
+    return () => clearInterval(interval);
+  }, [fetchDevServerStatus]);
+
+  const handleStartDevServer = async () => {
+    setServerLoading(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/dev-server/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workingDir: targetDir }),
+      });
+      const d = await r.json();
+      if (d.ok) {
+        setServerStatus(d.status);
+        if (d.status.url) setPreviewUrl(d.status.url);
+        else if (d.status.port) setPreviewUrl(`http://localhost:${d.status.port}`);
+        showToast('本地项目服务已启动，可开始验收', 'success');
+      } else {
+        showToast(d.error || '启动服务失败', 'error');
+      }
+    } catch (e: any) {
+      showToast(e.message || '启动服务失败', 'error');
+    } finally {
+      setServerLoading(false);
+    }
+  };
+
+  const handleStopDevServer = async () => {
+    setServerLoading(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/dev-server/stop`, {
+        method: 'POST',
+      });
+      const d = await r.json();
+      if (d.ok) {
+        setServerStatus(d.status);
+        showToast('本地服务已停止', 'info');
+      } else {
+        showToast(d.error || '停止服务失败', 'error');
+      }
+    } catch (e: any) {
+      showToast(e.message || '停止服务失败', 'error');
+    } finally {
+      setServerLoading(false);
+    }
+  };
+
+  const handleOpenPreview = async () => {
+    let currentStatus = serverStatus;
+    // 如果服务未运行，则先触发启动
+    if (!currentStatus || currentStatus.status !== 'running') {
+      showToast('正在启动项目服务并准备预览…', 'info');
+      try {
+        setServerLoading(true);
+        const r = await fetch(`/api/boards/${board.id}/dev-server/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workingDir: targetDir }),
+        });
+        const d = await r.json();
+        if (d.ok && d.status) {
+          currentStatus = d.status;
+          setServerStatus(d.status);
+        }
+      } catch { /* best effort */ } finally {
+        setServerLoading(false);
+      }
+    }
+    const targetUrl = currentStatus?.url || (currentStatus?.port ? `http://localhost:${currentStatus.port}` : 'http://localhost:4001');
+    setPreviewUrl(targetUrl);
+    setShowWebviewModal(true);
+  };
   const [writingChecklist, setWritingChecklist] = useState(false);
   const [writingReport, setWritingReport] = useState(false);
   const [showReportPreview, setShowReportPreview] = useState(false);
@@ -259,6 +386,112 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
       showToast('已复制结项交付报告到剪贴板', 'success');
     } catch {
       showToast('复制失败', 'error');
+    }
+  };
+
+  // ── Tech Stack Selection Gate & Test Cases State ──────────────────────────
+  const [showTestCases, setShowTestCases] = useState(true);
+  const [runningTestCaseId, setRunningTestCaseId] = useState<string | null>(null);
+  const [testCaseOutput, setTestCaseOutput] = useState<{ id: string; output: string; passed: boolean } | null>(null);
+  const [approvingTechStack, setApprovingTechStack] = useState(false);
+
+  const handleApproveTechStack = async () => {
+    setApprovingTechStack(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/approve-tech-stack`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          skills: card.tech_stack_selection?.skills || [],
+          architecture: card.tech_stack_selection?.architecture || '标准工程架构',
+        }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '技术选型确认失败');
+      showToast('技术架构选型已成功确认，工程治理 Skills 已同步落盘！', 'success');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`选型确认失败：${e?.message || e}`, 'error');
+    } finally {
+      setApprovingTechStack(false);
+    }
+  };
+
+  const handleRunTestCase = async (testCaseId: string) => {
+    setRunningTestCaseId(testCaseId);
+    setTestCaseOutput(null);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/run-test-case`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ testCaseId }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || '用例复现执行失败');
+      setTestCaseOutput({ id: testCaseId, output: d.output || d.testCase?.actual_result || '执行完成', passed: d.passed });
+      showToast(d.passed ? '用例复现验证通过！' : '用例复现执行未通过', d.passed ? 'success' : 'error');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`复现执行失败：${e?.message || e}`, 'error');
+    } finally {
+      setRunningTestCaseId(null);
+    }
+  };
+
+  const handleCopyCommand = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast('已复制复现命令到剪贴板', 'success');
+    } catch {
+      showToast('复制失败', 'error');
+    }
+  };
+
+  // ── Git Remote URL & Auto-Branching ───────────────────────────────────────
+  const [remoteRepoUrl, setRemoteRepoUrl] = useState(board.git_remote_url || '');
+  const [showRemoteInput, setShowRemoteInput] = useState(false);
+  const [bindingRemote, setBindingRemote] = useState(false);
+  const [autoBranching, setAutoBranching] = useState(false);
+
+  const handleBindRemoteRepo = async () => {
+    const trimmed = remoteRepoUrl.trim();
+    if (!trimmed) return;
+    setBindingRemote(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/repo/bind-remote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ remoteUrl: trimmed }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || d.message || '绑定失败');
+      showToast(d.message || '已绑定远端 Git 仓库', 'success');
+      setShowRemoteInput(false);
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`绑定失败：${e?.message || e}`, 'error');
+    } finally {
+      setBindingRemote(false);
+    }
+  };
+
+  const handleAutoCreateBranch = async () => {
+    setAutoBranching(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/auto-branch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ remoteUrl: remoteRepoUrl.trim() || undefined }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.error || d.message || '自动创建分支失败');
+      if (d.branch) setGitBranch(d.branch);
+      showToast(`已根据任务信息自动创建并关联分支：${d.branch}`, 'success');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`自动创建分支失败：${e?.message || e}`, 'error');
+    } finally {
+      setAutoBranching(false);
     }
   };
 
@@ -454,7 +687,6 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
 
   const handleOpenEditor = async (editor: 'vscode' | 'cursor' | 'system' = 'vscode') => {
     setOpeningEditor(true);
-    const targetDir = (card as any).execution_target?.cwd || board.working_dir || '';
     try {
       if (editor === 'vscode' && targetDir) {
         window.open(`vscode://file/${encodeURI(targetDir)}`, '_self');
@@ -1290,6 +1522,527 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
         )}
 
         <div className="p-4 flex flex-col gap-3 overflow-y-auto">
+          {/* 研发全生命周期与交付验收看板 (Engineering Lifecycle & Delivery Acceptance) */}
+          <div className="p-3.5 bg-gradient-to-r from-slate-50 via-indigo-50/40 to-purple-50/40 border border-slate-200 rounded-xl space-y-2.5 shadow-2xs">
+            <div className="flex items-center justify-between flex-wrap gap-2 pb-2 border-b border-slate-200/80">
+              <span className="font-semibold text-slate-800 text-xs flex items-center gap-1.5">
+                <Box className="w-4 h-4 text-indigo-600" />
+                研发全生命周期交付与验收看板
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-slate-500">
+                  生命周期: 需求对齐 → 架构拆解 → Agent编码 → Git版本管理 → 人工验收 → 结项回写
+                </span>
+              </div>
+            </div>
+
+            {/* 1. 工程物理路径与快速打开 */}
+            <div className="flex items-center justify-between gap-2 flex-wrap text-xs bg-white/95 p-2.5 rounded-lg border border-slate-200/70">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <Folder className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span className="text-[11px] font-medium text-slate-500 shrink-0">工程绝对路径:</span>
+                <span
+                  className="font-mono text-[11px] text-slate-800 truncate bg-slate-50 px-2 py-0.5 rounded border border-slate-200 select-all"
+                  title={targetDir || '暂未创建本地工作目录'}
+                >
+                  {targetDir || '（暂无物理目录）'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {targetDir && (
+                  <button
+                    type="button"
+                    onClick={handleCopyDir}
+                    className="flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900 px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 transition-colors"
+                    title="复制绝对路径到剪贴板"
+                  >
+                    {copiedDir ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedDir ? '已复制' : '复制路径'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleOpenEditor('vscode')}
+                  disabled={openingEditor || !targetDir}
+                  className="flex items-center gap-1 text-[11px] text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 px-2 py-0.5 rounded font-medium transition-colors"
+                  title="在本地 VS Code 中打开代码"
+                >
+                  <Code2 className="w-3 h-3 text-blue-600" />
+                  <span>VS Code</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenEditor('cursor')}
+                  disabled={openingEditor || !targetDir}
+                  className="flex items-center gap-1 text-[11px] text-purple-700 bg-purple-50 border border-purple-200 hover:bg-purple-100 px-2 py-0.5 rounded font-medium transition-colors"
+                  title="在本地 Cursor 编辑器中打开代码"
+                >
+                  <Code2 className="w-3 h-3 text-purple-600" />
+                  <span>Cursor</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 2. Git 生命周期、远端仓库与自动分支关联 */}
+            <div className="space-y-2 text-xs bg-white/95 p-2.5 rounded-lg border border-slate-200/70">
+              {/* Git 远端仓库路径 */}
+              <div className="flex items-center justify-between gap-2 flex-wrap border-b border-slate-100 pb-2">
+                <div className="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
+                  <GitFork className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                  <span className="text-[11px] font-medium text-slate-500 shrink-0">Git 仓库路径:</span>
+                  {board.git_remote_url && !showRemoteInput ? (
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <a
+                        href={board.git_remote_url.replace(/\.git$/, '')}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-mono text-[11px] text-purple-700 hover:underline truncate bg-purple-50 px-2 py-0.5 rounded border border-purple-200"
+                        title={board.git_remote_url}
+                      >
+                        {board.git_remote_url}
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => { setRemoteRepoUrl(board.git_remote_url || ''); setShowRemoteInput(true); }}
+                        className="text-[10px] text-slate-400 hover:text-slate-700 px-1"
+                        title="修改远端仓库地址"
+                      >
+                        修改
+                      </button>
+                    </div>
+                  ) : showRemoteInput ? (
+                    <div className="flex items-center gap-1 flex-1 min-w-[260px]">
+                      <input
+                        value={remoteRepoUrl}
+                        onChange={e => setRemoteRepoUrl(e.target.value)}
+                        placeholder="输入 Git 路径，如 https://github.com/shmilyhcl/blog.git"
+                        className="font-mono text-[11px] px-2 py-0.5 border border-purple-300 rounded bg-white flex-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleBindRemoteRepo}
+                        disabled={bindingRemote || !remoteRepoUrl.trim()}
+                        className="text-[11px] bg-purple-600 text-white px-2 py-0.5 rounded font-medium hover:bg-purple-700 disabled:opacity-50"
+                      >
+                        {bindingRemote ? '绑定中…' : '保存并关联'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowRemoteInput(false)}
+                        className="text-[11px] text-slate-400 hover:text-slate-600 px-1 py-0.5"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-slate-400 italic">未配置远端 Git 路径</span>
+                      <button
+                        type="button"
+                        onClick={() => { setRemoteRepoUrl(''); setShowRemoteInput(true); }}
+                        className="text-[11px] text-purple-600 hover:text-purple-800 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded font-medium hover:bg-purple-100 transition-colors"
+                      >
+                        + 绑定 Git 仓库路径
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Git 分支关联 */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <GitBranch className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <span className="text-[11px] font-medium text-slate-500 shrink-0">Git 分支:</span>
+                  {card.git_branch ? (
+                    <span className="inline-flex items-center gap-1 font-mono text-[11px] px-2 py-0.5 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded font-semibold">
+                      {card.git_branch}
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 text-amber-500" />
+                        未关联 Git 分支（接到任务将自动创建语义化分支）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleAutoCreateBranch}
+                        disabled={autoBranching}
+                        className="text-[11px] text-white bg-indigo-600 hover:bg-indigo-700 px-2.5 py-0.5 rounded font-medium transition-colors flex items-center gap-1 shadow-2xs cursor-pointer disabled:opacity-50"
+                        title="根据当前任务标题与角色自动生成并切换 Git 分支"
+                      >
+                        {autoBranching ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                        <span>自动创建分支</span>
+                      </button>
+                      {!showQuickBranchInput ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const autoName = `feat/card-${card.id.replace(/^card_/, '').slice(0, 8)}`;
+                            setQuickBranchInput(autoName);
+                            setShowQuickBranchInput(true);
+                          }}
+                          className="text-[11px] text-indigo-600 hover:text-indigo-800 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded font-medium hover:bg-indigo-100 transition-colors"
+                        >
+                          手动指定
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <input
+                            value={quickBranchInput}
+                            onChange={e => setQuickBranchInput(e.target.value)}
+                            placeholder="分支名如 feat/blog-system"
+                            className="font-mono text-[11px] px-2 py-0.5 border border-indigo-300 rounded bg-white w-48"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleBindGitBranch(quickBranchInput)}
+                            className="text-[11px] bg-indigo-600 text-white px-2 py-0.5 rounded font-medium hover:bg-indigo-700"
+                          >
+                            确认关联
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowQuickBranchInput(false)}
+                            className="text-[11px] text-slate-400 hover:text-slate-600 px-1 py-0.5"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!showDiff) void loadGitDiff();
+                      setShowDiff(v => !v);
+                    }}
+                    className="text-[11px] text-indigo-700 hover:underline flex items-center gap-1"
+                  >
+                    <GitCompare className="w-3 h-3" />
+                    <span>代码变更 (Diff)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPRModal(true)}
+                    className="text-[11px] text-indigo-700 hover:underline flex items-center gap-1"
+                  >
+                    <GitPullRequest className="w-3 h-3" />
+                    <span>生成 PR</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. 本地服务运行与实时便捷验收 */}
+            <div className="flex items-center justify-between gap-2 flex-wrap text-xs bg-white/95 p-2.5 rounded-lg border border-slate-200/70">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Globe className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span className="text-[11px] font-medium text-slate-500 shrink-0">服务状态:</span>
+
+                {/* 状态指示徽章 */}
+                {serverStatus?.status === 'running' ? (
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                      运行中 {serverStatus.port ? `:${serverStatus.port}` : ''}
+                    </span>
+                    {serverStatus.url && (
+                      <a
+                        href={serverStatus.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-mono text-indigo-600 hover:text-indigo-800 underline font-semibold"
+                        title="在独立浏览器标签页打开项目网页"
+                      >
+                        <span>{serverStatus.url}</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                ) : serverStatus?.status === 'starting' ? (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                    启动中…
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                    <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                    未运行
+                  </span>
+                )}
+
+                {/* 控制按钮：启动 / 停止 */}
+                {serverStatus?.status === 'running' ? (
+                  <button
+                    type="button"
+                    onClick={handleStopDevServer}
+                    disabled={serverLoading}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-rose-50 border border-rose-300 text-rose-700 hover:bg-rose-100 font-medium text-[11px] transition-colors shadow-2xs cursor-pointer"
+                    title="停止本地 Dev Server"
+                  >
+                    {serverLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Square className="w-3 h-3 text-rose-600 fill-rose-600" />}
+                    <span>停止服务</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStartDevServer}
+                    disabled={serverLoading || !targetDir}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-[11px] transition-colors shadow-2xs cursor-pointer disabled:opacity-50"
+                    title="在此工程目录下启动本地 Dev Server 供人工快速验收"
+                  >
+                    {serverLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3 text-white fill-white" />}
+                    <span>启动服务验收</span>
+                  </button>
+                )}
+
+                {/* 实时预览按钮 */}
+                <button
+                  type="button"
+                  onClick={handleOpenPreview}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-blue-50 border border-blue-300 text-blue-700 hover:bg-blue-100 font-medium text-[11px] transition-colors shadow-2xs cursor-pointer"
+                  title="打开看板内置 Webview 浏览器进行响应式实时验收 (P)"
+                >
+                  <Eye className="w-3 h-3 text-blue-600" />
+                  <span>实时预览 (P)</span>
+                </button>
+
+                {/* 控制台与终端日志 */}
+                <button
+                  type="button"
+                  onClick={() => setShowDevServerModal(true)}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-slate-50 border border-slate-300 text-slate-700 hover:bg-slate-100 font-medium text-[11px] transition-colors shadow-2xs cursor-pointer"
+                  title="查看服务运行实时输出日志与命令管理 (D)"
+                >
+                  <Terminal className="w-3 h-3 text-slate-600" />
+                  <span>服务控制台 (D)</span>
+                </button>
+              </div>
+
+              {/* 验收结项与报告操作 */}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!showReportPreview) void loadDeliveryReport();
+                    setShowReportPreview(v => !v);
+                  }}
+                  className="flex items-center gap-1 text-[11px] font-medium text-purple-700 bg-purple-50 border border-purple-200 hover:bg-purple-100 px-2.5 py-1 rounded transition-colors shadow-2xs cursor-pointer"
+                >
+                  <FileText className="w-3 h-3 text-purple-600" />
+                  <span>{showReportPreview ? '收起报告' : '交付结项报告'}</span>
+                </button>
+                {(card.acceptance_results || []).some(r => !r.passed) && (
+                  <button
+                    type="button"
+                    onClick={handleOverrideAllAndMarkDone}
+                    className="flex items-center gap-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 px-2.5 py-1 rounded transition-colors shadow-2xs cursor-pointer"
+                    title="人工确认所有验收标准已达成并标记为 Done"
+                  >
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    <span>人工放行结项</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* 4. 新项目技术架构选型与治理 Skills 门禁 */}
+            {card.tech_stack_selection && (
+              <div className="text-xs bg-white/95 p-3 rounded-lg border border-slate-200/70 space-y-2">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                    <Layers className="w-4 h-4 text-purple-600" />
+                    <span>新项目技术架构选型与治理 Skills</span>
+                    {card.tech_stack_selection.status === 'approved' ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                        已手动确认选型
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-300 animate-pulse">
+                        <AlertCircle className="w-3 h-3 text-amber-600" />
+                        首次选型待确认
+                      </span>
+                    )}
+                  </div>
+                  {card.tech_stack_selection.status !== 'approved' && (
+                    <button
+                      type="button"
+                      onClick={handleApproveTechStack}
+                      disabled={approvingTechStack}
+                      className="flex items-center gap-1 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1 rounded shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                      title="确认采纳该选型方案，并自动安装工程治理技能套件"
+                    >
+                      {approvingTechStack ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle2 className="w-3 h-3" />}
+                      <span>确认选型并自动安装治理技能</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-600 bg-slate-50 p-2.5 rounded border border-slate-200/80">
+                  <div>
+                    <span className="font-medium text-slate-700">推荐架构: </span>
+                    <span className="font-mono text-purple-800 font-semibold">{card.tech_stack_selection.architecture}</span>
+                  </div>
+                  {card.tech_stack_selection.backend && (
+                    <div>
+                      <span className="font-medium text-slate-700">后端服务: </span>
+                      <span className="font-mono text-slate-800">{card.tech_stack_selection.backend}</span>
+                    </div>
+                  )}
+                  {card.tech_stack_selection.frontend && (
+                    <div>
+                      <span className="font-medium text-slate-700">前端/UI: </span>
+                      <span className="font-mono text-slate-800">{card.tech_stack_selection.frontend}</span>
+                    </div>
+                  )}
+                  {card.tech_stack_selection.database && (
+                    <div>
+                      <span className="font-medium text-slate-700">数据存储: </span>
+                      <span className="font-mono text-slate-800">{card.tech_stack_selection.database}</span>
+                    </div>
+                  )}
+                </div>
+
+                {card.tech_stack_selection.rationale && (
+                  <p className="text-[11px] text-slate-600 italic bg-amber-50/50 p-2 rounded border border-amber-200/60">
+                    💡 <strong>选型理由与权衡说明:</strong> {card.tech_stack_selection.rationale}
+                  </p>
+                )}
+
+                {card.tech_stack_selection.skills && card.tech_stack_selection.skills.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                    <span className="text-[11px] text-slate-500 font-medium">搭载工程治理 Skills (Codex/Agent):</span>
+                    {card.tech_stack_selection.skills.map((sk: string) => (
+                      <span key={sk} className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200">
+                        ${sk}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 5. 可见与可复现用例看板 (Visible & Reproducible Test Cases) */}
+            {card.test_cases && card.test_cases.length > 0 && (
+              <div className="text-xs bg-white/95 p-3 rounded-lg border border-slate-200/70 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                    <span className="font-semibold text-slate-800">
+                      可见与可复现验收用例 ({card.test_cases.filter((t: any) => t.passed).length}/{card.test_cases.length} 验证通过)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowTestCases(v => !v)}
+                    className="text-[11px] text-indigo-600 hover:text-indigo-800 font-medium cursor-pointer"
+                  >
+                    {showTestCases ? '收起用例' : '展开用例详情'}
+                  </button>
+                </div>
+
+                {showTestCases && (
+                  <div className="space-y-2 mt-2">
+                    {card.test_cases.map((tc: any, idx: number) => {
+                      const isRunning = runningTestCaseId === tc.id;
+                      const hasLiveOutput = testCaseOutput?.id === tc.id;
+
+                      return (
+                        <div key={tc.id || idx} className="p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1.5 hover:bg-slate-50 transition-colors">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-bold text-slate-800 text-[11px] px-1.5 py-0.5 rounded bg-slate-200">
+                                {tc.id || `TC-${idx + 1}`}
+                              </span>
+                              <span className="font-medium text-slate-900 text-xs">{tc.title}</span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {tc.passed ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-300">
+                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                  PASSED 通过
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-300">
+                                  <XCircle className="w-3 h-3 text-rose-600" />
+                                  FAILED 未通过
+                                </span>
+                              )}
+                              {tc.reproduce_command && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRunTestCase(tc.id)}
+                                  disabled={isRunning}
+                                  className="flex items-center gap-1 text-[10px] bg-indigo-600 hover:bg-indigo-500 text-white px-2 py-0.5 rounded font-medium transition-colors shadow-2xs cursor-pointer disabled:opacity-50"
+                                  title="在本地工作区立即执行该用例复现命令并检测退出码"
+                                >
+                                  {isRunning ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Play className="w-2.5 h-2.5 fill-white" />}
+                                  <span>立即复现</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-[11px] text-slate-500">
+                            <strong>关联验收项:</strong> {tc.criterion}
+                          </div>
+
+                          {tc.reproduce_steps && tc.reproduce_steps.length > 0 && (
+                            <div className="text-[11px] text-slate-600 bg-white p-2 rounded border border-slate-200/70">
+                              <div className="font-semibold text-slate-700 mb-0.5">人工复现操作步骤:</div>
+                              <ol className="list-decimal list-inside space-y-0.5 text-slate-600">
+                                {tc.reproduce_steps.map((step: string, si: number) => (
+                                  <li key={si}>{step}</li>
+                                ))}
+                              </ol>
+                            </div>
+                          )}
+
+                          {tc.reproduce_command && (
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[10px] text-slate-500">
+                                <span>客观复现脚本/命令:</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyCommand(tc.reproduce_command)}
+                                  className="text-indigo-600 hover:text-indigo-800 flex items-center gap-0.5 hover:underline"
+                                >
+                                  <Copy className="w-2.5 h-2.5" />
+                                  <span>复制命令</span>
+                                </button>
+                              </div>
+                              <pre className="bg-slate-900 text-emerald-400 p-2 rounded font-mono text-[10px] overflow-x-auto whitespace-pre-wrap break-all select-all border border-slate-800">
+                                {tc.reproduce_command}
+                              </pre>
+                            </div>
+                          )}
+
+                          {hasLiveOutput && (
+                            <div className="bg-slate-950 border border-slate-800 rounded p-2 text-[10px] font-mono text-slate-300 max-h-24 overflow-y-auto">
+                              <div className="text-indigo-400 font-semibold mb-0.5">▶ 最新复现终端执行输出:</div>
+                              <pre className="whitespace-pre-wrap">{testCaseOutput.output}</pre>
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-between text-[10px] text-slate-400 pt-0.5">
+                            <span>预期: {tc.expected_result}</span>
+                            {tc.verified_at && (
+                              <span>核验时间: {new Date(tc.verified_at).toLocaleTimeString()}</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           {/* 元数据 */}
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -1678,7 +2431,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                       const quotaNote = n.daily_max_runs > 0
                         ? `今日 ${n.used_runs_today}/${n.daily_max_runs}次`
                         : '不限次';
-                      const statusIcon = n.quota_allowed === false ? '🔴' : n.status === 'offline' ? '⚫' : '🟢';
+                      const statusIcon = n.status === 'disabled' ? '⏸' : n.status === 'offline' ? '⚫' : n.quota_allowed === false ? '🔴' : '🟢';
                       return (
                         <option key={n.id} value={n.id}>
                           {statusIcon} {n.name} [{n.roles.join('/')}] ({quotaNote})
@@ -2069,23 +2822,37 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
               </div>
             )}
             {agentStatus === 'awaiting_approval' && (
-              <div className="text-xs p-3 bg-amber-50 border border-amber-300 rounded-lg space-y-2.5 animate-fadeIn">
-                <div className="flex items-start gap-2 text-amber-900">
-                  <ShieldAlert className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5 animate-pulse" />
-                  <div className="space-y-0.5">
-                    <h4 className="font-semibold text-xs text-amber-900">待人工审批授权 (Safety Interception)</h4>
-                    <p className="text-[11px] text-amber-700 leading-normal">
-                      智能体执行了受保护的敏感操作（如文件写入或配置修改），已被安全规则挂起。请评估后决策是否放行继续执行。
-                    </p>
-                  </div>
-                </div>
-                {card.run_blocked_reason && (
-                  <div className="p-2 bg-white/90 border border-amber-200 rounded font-mono text-[11px] text-amber-900 whitespace-pre-wrap leading-relaxed">
-                    {card.run_blocked_reason}
-                  </div>
-                )}
+              <div className="space-y-2 animate-fadeIn">
+                <ApprovalPreviewCard
+                  runId={runId || card.agent_run_id || ''}
+                  fallbackReason={card.run_blocked_reason}
+                  theme="light"
+                  showFeedbackInput
+                  feedback={approvalFeedback}
+                  onFeedbackChange={setApprovalFeedback}
+                  onApprove={async () => {
+                    const ok = await approveRun(true, approvalFeedback.trim() || undefined);
+                    if (ok) {
+                      setApprovalFeedback('');
+                      showToast('已批准放行，Agent 正在继续执行...', 'success');
+                      onRefreshBoard?.();
+                    } else {
+                      showToast('操作失败', 'error');
+                    }
+                  }}
+                  onReject={async () => {
+                    const ok = await approveRun(false, approvalFeedback.trim() || undefined);
+                    if (ok) {
+                      setApprovalFeedback('');
+                      showToast('已阻断终止执行', 'info');
+                      onRefreshBoard?.();
+                    } else {
+                      showToast('操作失败', 'error');
+                    }
+                  }}
+                />
                 {liveLogs && liveLogs.length > 0 && (
-                  <details className="group text-[11px]">
+                  <details className="group text-[11px] px-1">
                     <summary className="cursor-pointer text-amber-800 font-medium select-none">
                       查看最新实时日志 ({liveLogs.length} 条)
                     </summary>
@@ -2094,37 +2861,6 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                     </div>
                   </details>
                 )}
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const ok = await approveRun(true);
-                      if (ok) {
-                        showToast('已批准放行，Agent 正在继续执行...', 'success');
-                        onRefreshBoard?.();
-                      } else {
-                        showToast('操作失败', 'error');
-                      }
-                    }}
-                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-medium text-xs flex items-center gap-1 shadow-xs cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>批准放行 (Approve)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const ok = await approveRun(false);
-                      if (ok) {
-                        showToast('已阻断终止执行', 'info');
-                        onRefreshBoard?.();
-                      }
-                    }}
-                    className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-medium text-xs cursor-pointer"
-                  >
-                    阻断终止
-                  </button>
-                </div>
               </div>
             )}
             {agentStatus === 'completed' && (
@@ -2216,6 +2952,20 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
       )}
       {showBroadcastModal && (
         <LarkBroadcastModal board={board} card={card} onClose={() => setShowBroadcastModal(false)} />
+      )}
+      {showDevServerModal && (
+        <DevServerModal
+          boardId={board.id}
+          workingDir={targetDir || undefined}
+          onClose={() => setShowDevServerModal(false)}
+          onStatusChange={st => setServerStatus(st)}
+        />
+      )}
+      {showWebviewModal && (
+        <WebviewPreviewModal
+          initialUrl={serverStatus?.url || (serverStatus?.port ? `http://localhost:${serverStatus.port}` : previewUrl)}
+          onClose={() => setShowWebviewModal(false)}
+        />
       )}
     </div>
   );

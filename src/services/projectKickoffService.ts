@@ -98,33 +98,72 @@ export async function runProjectKickoff(
 
   const maxDecompose = Math.max(1, Number(opts.maxDecompose ?? getSetting('kickoff_max_decompose', '5')) || 5);
   const items: KickoffItemResult[] = [];
+  const waitingItems: KickoffWaitingItem[] = [];
 
-  // ③½ 就绪门（主动但不盲目）：一次批量 LLM 调用评估全部候选的上下文充分性。
-  //    不清晰的卡 → waiting + 问题写卡片评论 + 汇总告知，绝不派发；
-  //    上下文随评论渐进积累，下轮流水/重新评估自动复核，ready 后自动继续。
-  //    门禁自身失败 → fail-open（原样执行，附注记）。
-  const gateAvailable = candidates.length > 0;
-  const assessments = gateAvailable
-    ? await assessCardsReadiness(candidates.slice(0, maxDecompose).map(c => ({
+  // Build project knowledge base & codebase context once for this board
+  const explicitDir = (board as any).working_dir;
+  const workingDir = explicitDir || process.cwd();
+  let isNewProject = false;
+  let projectContextStr = '';
+  try {
+    const fs = await import('fs');
+    const path = await import('path');
+    const { SkillGovernanceService } = await import('./skillGovernanceService');
+    const { readProjectMemory } = await import('./contextMemory');
+    const gov = SkillGovernanceService.getProjectGovernanceStatus(workingDir);
+    const hasPkg = fs.existsSync(path.join(workingDir, 'package.json'));
+    const hasSrc = fs.existsSync(path.join(workingDir, 'src'));
+    isNewProject = Boolean(explicitDir) && !gov.isGoverned && !hasPkg && !hasSrc;
+    const { readProjectKnowledgeSummary } = await import('./projectKnowledgeService');
+    const kbSummary = readProjectKnowledgeSummary(workingDir);
+    const mem = readProjectMemory(workingDir);
+    projectContextStr = [
+      `工程目录: ${workingDir} (${hasPkg || hasSrc ? '已有工程代码' : '全新空目录'})`,
+      gov.isGoverned ? `已挂载治理 Skills: ${gov.installedSkills.join(', ')}` : '尚未挂载治理 Skills',
+      mem.decisions ? `项目已有架构决策:\n${mem.decisions.slice(0, 600)}` : '',
+      kbSummary ? kbSummary.slice(0, 800) : '',
+    ].filter(Boolean).join('\n');
+  } catch { /* best effort */ }
+
+  // 3.5 就绪门（自主优先、超纲才问）：结合项目知识库与工程上下文批量评估
+  const candidateSlice = candidates.slice(0, maxDecompose);
+  const assessments = candidateSlice.length > 0
+    ? await assessCardsReadiness(candidateSlice.map(c => ({
         id: c.id,
         title: c.title,
         description: c.description,
         tags: c.tags,
         comments: listCardComments(c.id).slice(-4).map((cm: any) => `${cm.author}: ${String(cm.content || '').slice(0, 240)}`),
-      })))
+      })), projectContextStr)
     : new Map();
-  if (candidates.length > 0 && assessments.size === 0) {
+  if (candidateSlice.length > 0 && assessments.size === 0) {
     notes.push('就绪门评估不可用（模型调用失败），本轮跳过门禁按原样执行');
   }
 
-  const waitingItems: KickoffWaitingItem[] = [];
-  // 4. 逐卡拆分 + 派发（串行：免费档 ~1 RPM，宁可慢不可连环 429）。
-  for (const card of candidates.slice(0, maxDecompose)) {
+  // 4. 逐卡处理：自动分支 → 超纲澄清门禁 → 自动拆解任务 → 新项目选型/风格确认门禁 → 自动开发
+  for (const card of candidateSlice) {
     if (!card.sprint_id) {
       try { updateCard(card.id, { sprint_id: sprint.id }); } catch { /* best effort */ }
     }
+    if (!card.git_branch) {
+      try {
+        const { ensureCardGitBranch, generateSemanticBranchName } = await import('../projectTooling');
+        const targetDir = (board as any).working_dir;
+        if (targetDir || (board as any).git_remote_url) {
+          const res = await ensureCardGitBranch(targetDir || process.cwd(), card, (board as any).git_remote_url);
+          if (res.success) {
+            updateCard(card.id, { git_branch: res.branch });
+            card.git_branch = res.branch;
+          }
+        } else {
+          const autoBranch = generateSemanticBranchName(card);
+          updateCard(card.id, { git_branch: autoBranch });
+          card.git_branch = autoBranch;
+        }
+      } catch { /* best effort */ }
+    }
 
-    // Readiness gate verdict — unclear cards park here, never dispatched.
+    // 门禁 B：业务逻辑复杂且超出项目知识库范围时，暂停等待用户补充确认
     const verdict = (assessments as Map<string, any>).get(card.id);
     if (verdict && verdict.ready === false) {
       const { newlyWaiting } = applyClarifyWaiting(card as Card, verdict);
@@ -137,7 +176,6 @@ export async function runProjectKickoff(
       });
       continue;
     }
-    // Ready (or gate unavailable): clear any stale waiting state and proceed.
     if (card.clarify_state === 'waiting') {
       try { applyClarifyCleared(card.id, boardId); } catch { /* best effort */ }
     }
@@ -147,42 +185,84 @@ export async function runProjectKickoff(
       ? (MULTI_HINT.test(text) ? 'multi' : 'single')
       : opts.mode;
 
-    // M-C6+/⑥ 拆解确认闸：设置开启时，拆完不派发——父卡标「拆解待确认」，
-    // 飞书发预览，用户在看板卡片「确认拆解并派发」后才进队列（不盲目延伸到拆分质量）。
-    const confirmGate = getSetting('kickoff_confirm_decompose', '') === '1';
     try {
+      // Step A: 拿到任务自动拆解
+      let createdSubCardIds: string[] = [];
+      let readySubCardIds: string[] = [];
       if (mode === 'multi') {
-        const r = await decomposeCardToSubCards(boardId, card.id, { autoDispatchReady: !confirmGate });
-        if (confirmGate) {
-          updateCardAgent(card.id, {
-            agent_summary: `🔬 拆解待确认——已生成 ${r.createdCards.length} 张子卡（${r.createdCards.map(c => c.agent_role).join('/')}），确认后自动派发就绪任务`,
-          });
-          addFleetEvent('kickoff_confirm_gate', `拆解待确认：${card.title}`, `${r.createdCards.length} 张子卡待确认派发`, card.id, boardId);
-        }
-        items.push({
-          cardId: card.id,
-          title: card.title,
-          mode,
-          subCardIds: r.createdCards.map(c => c.id),
-          dispatchedCardIds: confirmGate ? [] : r.autoDispatchedCardIds,
-        });
+        const r = await decomposeCardToSubCards(boardId, card.id, { autoDispatchReady: false });
+        createdSubCardIds = r.createdCards.map(c => c.id);
+        readySubCardIds = r.createdCards
+          .filter(c => !Array.isArray(c.depends_on) || c.depends_on.length === 0)
+          .map(c => c.id);
       } else {
         await decomposeCard(boardId, card.id);
-        if (confirmGate) {
-          updateCardAgent(card.id, {
-            agent_summary: '🔬 拆解待确认——单卡拆解完成，确认后自动派发',
-          });
-          addFleetEvent('kickoff_confirm_gate', `拆解待确认：${card.title}`, '单卡拆解完成，待确认派发', card.id, boardId);
-          items.push({ cardId: card.id, title: card.title, mode, dispatchedCardIds: [] });
-        } else {
-          await boardDispatchQueue.enqueueOrDispatch({
-            boardId,
-            cardId: card.id,
-            executor: 'claude',
-            nodeId: 'auto',
-          });
-          items.push({ cardId: card.id, title: card.title, mode, dispatchedCardIds: [card.id] });
+      }
+
+      // Step B: 门禁 A —— 新项目首次技术方案 / UI风格确认
+      const refreshed = getCard(card.id) || card;
+      const needsStyleOrStackConfirm =
+        ((isNewProject && /(新建|创建|搭建|系统|平台|项目|架构|风格|初始化|从零)/i.test(text))
+          || /(技术方案选型|UI风格|视觉风格|风格确认)/i.test(text))
+        && (refreshed as any).tech_stack_selection?.status !== 'approved';
+
+      if (needsStyleOrStackConfirm) {
+        let recommendedSkills: string[] = ['backend-service', 'feature-development', 'project-reliability', 'test-development'];
+        try {
+          const { SkillGovernanceService } = await import('./skillGovernanceService');
+          const rec = await SkillGovernanceService.recommendSkills(workingDir, text);
+          if (rec.resolved && rec.resolved.length > 0) {
+            recommendedSkills = rec.resolved;
+          }
+        } catch { /* fallback to default skills */ }
+
+        updateCard(card.id, {
+          tech_stack_selection: {
+            status: 'pending_approval',
+            architecture: isNewProject ? '待确认初始工程架构（推荐前后端模块化 + 治理规范）' : '涉及技术方案与风格选型',
+            skills: recommendedSkills,
+            rationale: `系统已自动完成任务拆解，并匹配了 ${recommendedSkills.length} 个治理 Skills。由于涉及新项目架构或界面风格选型，请确认后自动开始开发。`,
+          } as any,
+        });
+        updateCardAgent(card.id, {
+          agent_summary: '⏸️ 任务已自动拆解，首次技术方案与界面风格待人工确认，确认后自动开始开发',
+        });
+        addFleetEvent('tech_stack_gate', `选型待确认：${card.title}`, `已拆解，等待确认技术方案与 ${recommendedSkills.length} 个治理 Skills`, card.id, boardId);
+        waitingItems.push({
+          cardId: card.id,
+          title: card.title,
+          missing: ['首次技术方案 / 风格确认'],
+          questions: ['请在卡片详情确认「技术架构选型与治理 Skills」后自动开工'],
+          newlyWaiting: true,
+        });
+        items.push({ cardId: card.id, title: card.title, mode, subCardIds: createdSubCardIds, dispatchedCardIds: [] });
+        continue;
+      }
+
+      // Step D: 增量/常规功能或已确认选型 —— 直接自动派发开发！
+      const confirmGate = getSetting('kickoff_confirm_decompose', '') === '1';
+      if (confirmGate) {
+        updateCardAgent(card.id, {
+          agent_summary: mode === 'multi'
+            ? `🔬 拆解待确认——已生成 ${createdSubCardIds.length} 张子卡，确认后自动派发`
+            : '🔬 拆解待确认——单卡拆解完成，确认后自动派发',
+        });
+        items.push({ cardId: card.id, title: card.title, mode, subCardIds: createdSubCardIds, dispatchedCardIds: [] });
+      } else if (mode === 'multi') {
+        const dispatched: string[] = [];
+        for (const subId of readySubCardIds) {
+          await boardDispatchQueue.enqueueOrDispatch({ boardId, cardId: subId, executor: 'claude', nodeId: 'auto' });
+          dispatched.push(subId);
         }
+        items.push({ cardId: card.id, title: card.title, mode, subCardIds: createdSubCardIds, dispatchedCardIds: dispatched });
+      } else {
+        await boardDispatchQueue.enqueueOrDispatch({
+          boardId,
+          cardId: card.id,
+          executor: 'claude',
+          nodeId: 'auto',
+        });
+        items.push({ cardId: card.id, title: card.title, mode, dispatchedCardIds: [card.id] });
       }
     } catch (e: any) {
       items.push({ cardId: card.id, title: card.title, mode, error: String(e?.message || e).slice(0, 200) });

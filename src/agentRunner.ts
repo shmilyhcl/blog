@@ -1,5 +1,6 @@
 import { Type } from '@google/genai';
-import { getRun, getRuns, updateRun, createLog, getLogs, addCollectedItem, updateLogApproval, getSetting, setSetting, getProjectMemory, upsertProjectMemory, addSubTask, updateSubTask, getSubTasks, db } from './db/sqlite';
+import { getRun, getRuns, updateRun, createLog, getLogs, addCollectedItem, updateLogApproval, getSetting, setSetting, getProjectMemory, upsertProjectMemory, addSubTask, updateSubTask, getSubTasks, db, recordAgentNodeUsage, updateAgentNode, addFleetEvent } from './db/sqlite';
+import { classifyAgentError } from './services/agentDiagnostics';
 import { CollectedItem, AgentRun, AgentLog, SubTask } from './types';
 import { executeMcpCall, mcpToolsList } from './mcpserver';
 import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
@@ -1517,6 +1518,43 @@ function concludeRun(runId: string, status: 'completed' | 'failed', terminalMess
   // Clean up pooled connection when run concludes
   _destroyConnection(runId);
   unregisterMonitoredRun(runId);
+
+  // Record real tokens, cost, and outcome on the assigned AgentNode (and degrade on auth/quota errors)
+  const assignedNodeId = (run as any)?.node_id || (run as any)?.nodeId;
+  if (run && assignedNodeId) {
+    try {
+      const tokens = Number(run.currentTokens || 0);
+      const costUsd = Number((tokens * 0.000003).toFixed(4));
+      recordAgentNodeUsage(assignedNodeId, {
+        tokens,
+        costUsd,
+        success: status === 'completed',
+      });
+      if (status === 'failed') {
+        const diag = classifyAgentError(terminalMessage, run.executor || 'claude', { workingDir: run.workingDir });
+        if (diag.recommendedStatus === 'quota_exhausted' || diag.recommendedStatus === 'offline') {
+          updateAgentNode(assignedNodeId, {
+            status: diag.recommendedStatus,
+            last_error: `${diag.badge} ${diag.title}：${diag.hint}`,
+          });
+          addFleetEvent(
+            diag.recommendedStatus === 'quota_exhausted' ? 'quota_exhausted' : 'node_offline',
+            `${diag.badge} ${run.executor || 'claude'}`,
+            diag.hint,
+            undefined,
+            (run as any).card_id || undefined,
+            assignedNodeId
+          );
+        } else {
+          updateAgentNode(assignedNodeId, {
+            last_error: `${diag.badge} ${diag.title}：${diag.hint}`,
+          });
+        }
+      } else {
+        updateAgentNode(assignedNodeId, { last_error: null });
+      }
+    } catch { /* best effort — never block concludeRun */ }
+  }
 
   // Send Feishu notification
   if (run) {
@@ -3536,10 +3574,10 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
   }
 
   // ----- Phase 1.5: Requirements Confirmation -----
-  // Skipped when the user already confirmed a paused run — re-analyzing the
-  // unchanged goal would pause again (infinite loop).
-  if (getSetting(`reqConfirmed_${runId}`, '')) {
-      logHere(runId, 'system', `📋 需求已由用户确认，跳过重复分析，继续调研与设计。`);
+  // Skipped when the user already confirmed a paused run OR when dispatched from a Kanban card
+  // (board cards have already passed kickoff/readiness gates and do not expose Agent1Panel's confirm UI).
+  if (getSetting(`reqConfirmed_${runId}`, '') || run.card_id) {
+      logHere(runId, 'system', run.card_id ? `📋 看板卡片任务已通过前置就绪检查，跳过二次需求暂停，直接进入执行。` : `📋 需求已由用户确认，跳过重复分析，继续调研与设计。`);
   } else {
   logHere(runId, 'agent_thought', `📋 正在进行需求分析：评估确定性...`);
   updateTodoItem(runId, 'requirements', 'done'); updateTodoItem(runId, 'design', 'in_progress');
@@ -3564,22 +3602,26 @@ ${pkgJson ? `package.json 依赖: ${pkgJson.slice(0, 500)}` : ''}
   } // end reqConfirmed-skip
 
   // ─── Phase 1.6: Online Research ───────────────────────────────────
-  logHere(runId, 'agent_thought', `🔍 正在进行在线调研：搜索开源方案和最佳实践...`);
-  updateTodoItem(runId, 'requirements', 'done');
-  const researchResult = await conductOnlineResearch(runId, run);
+  // Existing-project Kanban tasks skip greenfield web research & feature-confirm pauses.
+  if (!run.card_id || !(run as any).existingProject) {
+    logHere(runId, 'agent_thought', `🔍 正在进行在线调研：搜索开源方案和最佳实践...`);
+    updateTodoItem(runId, 'requirements', 'done');
+    const researchResult = await conductOnlineResearch(runId, run);
 
-  if (researchResult) {
-      logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目，已保存到 .agent/research/`);
+    if (researchResult) {
+        logHere(runId, 'agent_thought', `📚 在线调研完成：发现 ${researchResult.projects.length} 个相关项目，已保存到 .agent/research/`);
+    }
+    updateTodoItem(runId, 'design', 'in_progress');
   }
-  updateTodoItem(runId, 'design', 'in_progress');
 
-  promptForClaude = `${ENHANCED_DESIGN_DIRECTIVE}\n\n---\n\n${promptForClaude}`;
-  logHere(runId, 'agent_thought', `🧠 已注入增强版架构设计指令（要求完整的技术设计：API + 数据库 + 组件）`);
+  if (!(run as any).existingProject) {
+    promptForClaude = `${ENHANCED_DESIGN_DIRECTIVE}\n\n---\n\n${promptForClaude}`;
+    logHere(runId, 'agent_thought', `🧠 已注入增强版架构设计指令（要求完整的技术设计：API + 数据库 + 组件）`);
+  }
 
-
-  // ─── 功能清单确认 — 开发前让用户确认 ──────────────────────────────
+  // ─── 功能清单确认 — 开发前让用户确认（仅非看板交互会话暂停） ──────
   const researchRaw = getSetting(`research_${runId}`, null);
-  if (researchRaw) {
+  if (researchRaw && !run.card_id) {
     try {
       const insights = JSON.parse(researchRaw);
       const featureList = (insights.recommendations || insights.features || []).slice(0, 20);

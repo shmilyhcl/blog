@@ -429,14 +429,16 @@ export async function generateDeliveryReport(cardId: string, runId?: string | nu
   const acceptance = Array.isArray(card.acceptance) ? card.acceptance : [];
   const acceptanceResults = Array.isArray(card.acceptance_results) ? card.acceptance_results : [];
 
+  const workingDir = run?.workingDir || (card as any).run_working_dir || (card as any).execution_target?.cwd || null;
+
   let commitSha: string | undefined;
-  if (run?.workingDir) {
+  if (workingDir) {
     try {
-      const sha = await getRunCommitSha(run.workingDir, run.id);
+      const sha = run?.id ? await getRunCommitSha(workingDir, run.id) : null;
       if (sha) {
         commitSha = sha;
       } else {
-        const recent = await getRecentCommits(run.workingDir, 1);
+        const recent = await getRecentCommits(workingDir, 1);
         if (recent.length > 0) commitSha = recent[0].sha;
       }
     } catch { /* best effort */ }
@@ -452,14 +454,40 @@ export async function generateDeliveryReport(cardId: string, runId?: string | nu
     return `${idx + 1}. [${passed ? 'x' : ' '}] ${a}${note}`;
   });
 
+  const testCases: any[] = Array.isArray((card as any).test_cases) ? (card as any).test_cases : [];
+  const passedTestCasesCount = testCases.filter(t => t.passed).length;
+  const testCaseBlocks = testCases.map((tc, idx) => {
+    const lines = [
+      `▶ **用例 ${tc.id || `TC-${idx + 1}`}**: ${tc.title} [${tc.passed ? '✅ PASSED' : '❌ FAILED'}]`,
+      `  • 关联验收项: ${tc.criterion}`,
+      tc.preconditions ? `  • 前置条件: ${tc.preconditions}` : null,
+      `  • 人工复现步骤: ${Array.isArray(tc.reproduce_steps) ? tc.reproduce_steps.join(' → ') : tc.reproduce_steps}`,
+      tc.reproduce_command ? `  • 一键复现指令: \`${tc.reproduce_command}\`` : null,
+      `  • 预期结果: ${tc.expected_result}`,
+      tc.actual_result ? `  • 实际运行结果: ${tc.actual_result}` : null,
+    ].filter(Boolean);
+    return lines.join('\n');
+  });
+
+  const techStack = (card as any).tech_stack_selection;
+  const techStackLine = techStack
+    ? `🎯 **技术架构选型与治理 Skills**: ${techStack.architecture} (${techStack.status === 'approved' ? '✅ 人工已确认' : '⏳ 待确认'}) | 搭载 Skills: ${(techStack.skills || []).join(', ') || '标准套件'}`
+    : '';
+
   const report = [
     `【研发交付结项报告】${card.title}`,
     `状态：${card.status.toUpperCase()}`,
+    techStackLine,
+    workingDir ? `📁 工程绝对路径: \`${workingDir}\`` : '',
+    card.git_branch ? `🌿 关联 Git 分支: \`${card.git_branch}\`` : '🌿 Git 分支: ⚠️ 未关联分支（代码保存在本地工程目录，可随时关联分支并推送远端）',
     commitSha ? `代码提交 Commit: \`${commitSha.slice(0, 10)}\`` : '',
+    `🌐 本地访问/预览: 可在看板按「D」启动本地服务控制台，按「P」打开实时预览`,
     (card as any).verify_command ? `客观验证命令: \`${(card as any).verify_command}\`` : '',
     acceptance.length ? `验收门禁 (${passedCriteriaCount}/${acceptance.length} 达成)：\n${acceptanceLines.join('\n')}` : '',
+    testCases.length ? `📋 可见与可复现用例 (${passedTestCasesCount}/${testCases.length} 验证通过)：\n\n${testCaseBlocks.join('\n\n')}` : '',
     checklist.length ? `开发事项清单 (${doneCount}/${checklist.length} 完成)：\n${checklistLines.join('\n')}` : '',
     card.agent_summary ? `研发总结：${card.agent_summary}` : '',
+    `👤 人工验收指引：请复核上述工程目录与运行效果，可点击用例旁的「复制命令」或「一键复现」进行客观核验，确认无误后可在看板卡片执行「人工放行结项」或一键回写外部任务。`,
   ].filter(Boolean).join('\n\n');
 
   return {
@@ -738,8 +766,11 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         // every retry. Only the explicit danger-marker message counts.
         const dangerInLogs = getLogs(runId).some(l => String(l.message || '').includes('危险操作标记'));
         // 凭据/配置类失败换机重试毫无意义（同凭据体系换哪台都 401）——直接升级人工。
+        // 仅检查 error/system 日志中的真实鉴权报错，避免误判代码/测试输出里的 HTTP 401 字样或 MAX token cap。
         const credentialInLogs = getLogs(runId).some(l =>
-          /401|invalid access token|token expired|unauthorized|authentication failed/i.test(String(l.message || '')));
+          (l.sender === 'error' || l.sender === 'system') &&
+          !/MAX token consumption cap/i.test(String(l.message || '')) &&
+          /HTTP\s*401|"status":\s*401|\b401\b.*(?:unauthorized|token|auth)|invalid access token|token expired|Failed to refresh token|Please log out and sign in again|authentication failed/i.test(String(l.message || '')));
         const failedCount = getCardFailedRunCount(cardId);
         const firstFailure = failedCount <= 1;
         if (dangerInLogs) {
@@ -842,6 +873,12 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
       });
     } catch { /* best effort */ }
     const delivery = await generateDeliveryReport(cardId, runId);
+
+    // Archive task execution summary & impact analysis into the project's local knowledge base (.knowledge/tasks/<cardId>/)
+    try {
+      const { archiveTaskToProjectKnowledge } = await import('../services/projectKnowledgeService');
+      await archiveTaskToProjectKnowledge(cardId, runId);
+    } catch { /* best effort */ }
 
     const targetStatus = verdict.passed ? 'done' : 'review';
     try {

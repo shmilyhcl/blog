@@ -53,10 +53,16 @@ const MODELS_BY_PROVIDER: Record<string, Array<{ id: string; name: string; badge
   ],
   'openai-api': [
     {
+      id: 'agnes-3.0-flash',
+      name: 'Agnes 3.0 Flash',
+      badge: 'Latest / Default',
+      desc: 'AgnesAI 最新一代 3.0 Flash 高速模型，兼顾极速响应与强工程推理能力，支持多 API Key 轮询负载均衡与 429 自动切换。'
+    },
+    {
       id: 'agnes-2.0-flash',
       name: 'Agnes 2.0 Flash',
-      badge: 'Speed / Default',
-      desc: '通过 OpenAI 兼容端点接入的 Agnes 2.0 Flash。秒级超高速并发响应，工具链逻辑整合灵巧稳健，极致节约 Token 吞吐。需在下方填入 Agnes API Key 与端点 URL。'
+      badge: 'Speed',
+      desc: '通过 OpenAI 兼容端点接入的 Agnes 2.0 Flash。秒级超高速并发响应，工具链逻辑整合灵巧稳健，极致节约 Token 吞吐。'
     },
     {
       id: 'gpt-4o-mini',
@@ -153,6 +159,7 @@ export default function ProviderTab({ onRefreshStatus }: ProviderTabProps) {
   const [hasOpenaiKey, setHasOpenaiKey] = useState(false);
   const [hasOpenrouterKey, setHasOpenrouterKey] = useState(false);
   const [hasDashscopeKey, setHasDashscopeKey] = useState(false);
+  const [keyCounts, setKeyCounts] = useState<Record<string, number>>({});
 
   // Dynamic model list fetched from the provider's /models endpoint
   const [dynamicModels, setDynamicModels] = useState<Array<{ id: string; name: string }>>([]);
@@ -165,7 +172,7 @@ export default function ProviderTab({ onRefreshStatus }: ProviderTabProps) {
       if (res.ok) {
         const data = await res.json();
         setSelectedProvider(data.provider || 'google-gemini');
-        setSelectedModel(data.model || 'agnes-2.0-flash');
+        setSelectedModel(data.model || 'agnes-3.0-flash');
         setDeepseekUrl(data.deepseekUrl || 'https://api.deepseek.com/v1');
         setOpenaiUrl(data.openaiUrl || 'https://api.openai.com/v1');
         setOpenrouterUrl(data.openrouterUrl || 'https://openrouter.ai/api/v1');
@@ -175,6 +182,7 @@ export default function ProviderTab({ onRefreshStatus }: ProviderTabProps) {
         setHasOpenaiKey(!!data.hasOpenaiKey);
         setHasOpenrouterKey(!!data.hasOpenrouterKey);
         setHasDashscopeKey(!!data.hasDashscopeKey);
+        if (data.keyCounts) setKeyCounts(data.keyCounts);
         setKeyState(data.hasGoogleKey ? '已配置 (系统环境变量)' : '未配置 (将回退使用默认安全沙箱)');
         // After settings load, fetch dynamic model list for the active provider
         fetchDynamicModels(data.provider || 'google-gemini');
@@ -331,17 +339,24 @@ export default function ProviderTab({ onRefreshStatus }: ProviderTabProps) {
                       </div>
                     ) : (
                       <div className="space-y-3">
-                        {/* API Key */}
+                        {/* API Key (Multi-Key Load Balancing & 429 Failover) */}
                         <div className="space-y-1">
-                          <label className="text-[10px] uppercase font-bold text-slate-500 font-display block">API Key</label>
-                          <input
-                            type="password"
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-[10px] uppercase font-bold text-slate-500 font-display block">
+                              API Key（支持多 Key 负载均衡）
+                            </label>
+                            {(keyCounts[selectedProvider] || 0) > 0 && (
+                              <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-300">
+                                已配 {keyCounts[selectedProvider]} 个 Key · 轮询 + 429 自动切换
+                              </span>
+                            )}
+                          </div>
+                          <textarea
+                            rows={3}
                             placeholder={
-                              selectedProvider === 'deepseek-api' && hasDeepseekKey ? '•••••••••••••••• (已配置)' :
-                              selectedProvider === 'openai-api' && hasOpenaiKey ? '•••••••••••••••• (已配置)' :
-                              selectedProvider === 'openrouter-api' && hasOpenrouterKey ? '•••••••••••••••• (已配置)' :
-                              selectedProvider === 'dashscope-api' && hasDashscopeKey ? '•••••••••••••••• (已配置)' :
-                              `填写您的 ${PROVIDER_META[selectedProvider]?.label} API Key`
+                              (keyCounts[selectedProvider] || 0) > 0
+                                ? `已配置 ${keyCounts[selectedProvider]} 个 Key（留空则保持原配置；输入多个 Key 请每行一个或用英文逗号分隔）`
+                                : `支持多个 ${PROVIDER_META[selectedProvider]?.label} API Key（每行一个或逗号分隔，遇 429/403 自动切换下一个）`
                             }
                             value={
                               selectedProvider === 'deepseek-api' ? deepseekKey :
@@ -356,8 +371,11 @@ export default function ProviderTab({ onRefreshStatus }: ProviderTabProps) {
                               else if (selectedProvider === 'openrouter-api') setOpenrouterKey(e.target.value);
                               else if (selectedProvider === 'dashscope-api') setDashscopeKey(e.target.value);
                             }}
-                            className="w-full text-xs font-mono bg-slate-50 border-2 border-slate-300 rounded-none p-2 focus:border-slate-900 focus:outline-none"
+                            className="w-full text-xs font-mono bg-slate-50 border-2 border-slate-300 rounded-none p-2 focus:border-slate-900 focus:outline-none resize-y"
                           />
+                          <p className="text-[10px] text-slate-400">
+                            每行填入一个 Key（或英文逗号分隔），系统自动轮询负载均衡；单个 Key 触发 429 限流或 403 额度不足时立即切换下一个 Key。
+                          </p>
                         </div>
                         {/* API Base URL */}
                         <div className="space-y-1">

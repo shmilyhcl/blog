@@ -5,6 +5,25 @@
  */
 import type { AgentNode, AgentRole } from '../../types';
 
+export interface NodeErrorDiagnosticMeta {
+  category: 'auth' | 'quota' | 'trust_permission' | 'network_ssh' | 'config_missing' | 'runtime_limit' | 'unknown';
+  badge: string;
+  title: string;
+  hint: string;
+}
+
+export interface NodeLiveQuotaMeta {
+  source: string;
+  tokens: number;
+  costUsd: number;
+  model?: string | null;
+  rateLimitPercent?: number | null;
+  rateLimitWindow?: string | null;
+  rateLimitResetAt?: string | null;
+  syncedAt: string;
+  note?: string | null;
+}
+
 export interface AgentNodeWithQuota extends AgentNode {
   active_runs?: number;
   quota_allowed?: boolean;
@@ -12,6 +31,10 @@ export interface AgentNodeWithQuota extends AgentNode {
   quota_usage_ratio?: number;
   /** M5 分角色画像: per-role win rate & avg duration. */
   role_stats?: Record<string, { completed: number; failed: number; successRate: number; avgSeconds: number }>;
+  /** Unified structured error classification & fix guidance. */
+  error_diagnostic?: NodeErrorDiagnosticMeta | null;
+  /** Latest real quota telemetry synced from CLI ledger or fleet DB. */
+  live_quota?: NodeLiveQuotaMeta | null;
 }
 
 export const ROLE_META: Record<AgentRole, { label: string; color: string; desc: string }> = {

@@ -128,20 +128,40 @@ export function compressHistory(logs: AgentLog[], runId?: string): string {
     }
   }
 
-  // Recent history: full detail
+  // Recent history: preserve the latest 2 tool results generously (up to 4500 chars)
+  // so simulated-mode agents don't get stuck retrying read_file in an infinite truncation loop.
   parts.push('\n--- Recent History ---');
-  const recentFormatted = recent.map(l =>
-    `[${l.timestamp}] [${l.sender.toUpperCase()}]: ${truncate(l.message, 800)}`
-  ).join('\n');
+  const recentResultIndices = new Set<number>();
+  for (let i = recent.length - 1; i >= 0 && recentResultIndices.size < 2; i--) {
+    if (recent[i].sender === 'result') recentResultIndices.add(i);
+  }
+  const formatToolTruncated = (msg: string, maxLen: number): string => {
+    if (msg.length <= maxLen) return msg;
+    return `${msg.slice(0, maxLen)}\n[... output truncated at ${maxLen}/${msg.length} chars; do NOT re-read the whole file — use sed -n 'start,endp' to inspect remaining lines]`;
+  };
+  const recentFormatted = recent.map((l, idx) => {
+    const limit = recentResultIndices.has(idx) ? 4500 : 800;
+    const body = recentResultIndices.has(idx) ? formatToolTruncated(l.message, limit) : truncate(l.message, limit);
+    return `[${l.timestamp}] [${l.sender.toUpperCase()}]: ${body}`;
+  }).join('\n');
   parts.push(recentFormatted);
 
   // Final length check
   let combined = parts.join('\n');
   if (combined.length > CONTEXT_MAX_TOTAL_CHARS) {
-    // Aggressive trim: keep only tier1 + last 5 recent
-    combined = tier1.slice(-5).map(l => `[${l.sender.toUpperCase()}]: ${truncate(l.message, 400)}`).join('\n')
-      + '\n\n--- Recent (truncated) ---\n'
-      + recent.slice(-3).map(l => `[${l.sender.toUpperCase()}]: ${truncate(l.message, 300)}`).join('\n');
+    // Preserve critical tier1 + last 3 recent entries with generous budget for the newest tool result
+    const t1Block = tier1.slice(-5).map(l => `[${l.sender.toUpperCase()}]: ${truncate(l.message, 400)}`).join('\n');
+    const tail = recent.slice(-3);
+    const tailFormatted = tail.map((l, idx) => {
+      const isNewest = idx === tail.length - 1;
+      const limit = isNewest ? 4800 : 700;
+      const body = isNewest && l.sender === 'result' ? formatToolTruncated(l.message, limit) : truncate(l.message, limit);
+      return `[${l.sender.toUpperCase()}]: ${body}`;
+    }).join('\n');
+    combined = (t1Block ? `${t1Block}\n\n` : '') + `--- Recent (trimmed) ---\n${tailFormatted}`;
+    if (combined.length > CONTEXT_MAX_TOTAL_CHARS) {
+      combined = combined.slice(0, CONTEXT_MAX_TOTAL_CHARS - 3) + '...';
+    }
   }
 
   if (runId) _compressCache.set(runId, { logCount: logs.length, result: combined });

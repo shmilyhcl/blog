@@ -117,7 +117,25 @@ const cliConnector: TaskSourceConnector = {
     try { parsed = JSON.parse(r.stdout); } catch {
       throw new Error(`fetchCommand 输出不是合法 JSON: ${r.stdout.slice(0, 120)}`);
     }
-    return normalizeTasks(parsed);
+    let tasks = normalizeTasks(parsed);
+    // 飞书 task +get-my-tasks 列表接口默认不返回 description 字段，需按 guid 补充详情
+    if (cmd.includes('lark-cli')) {
+      await Promise.all(
+        tasks.map(async (t) => {
+          if (!t.description && t.ref) {
+            try {
+              const detailRes = await execCommand(`lark-cli task tasks get --task-guid ${t.ref}`, 10_000);
+              if (detailRes.code === 0) {
+                const detailJson = JSON.parse(detailRes.stdout);
+                const desc = detailJson?.data?.task?.description;
+                if (desc) t.description = desc;
+              }
+            } catch { /* best effort */ }
+          }
+        })
+      );
+    }
+    return tasks;
   },
 
   async pushUpdate(source, ref, update): Promise<boolean> {
@@ -421,6 +439,13 @@ export async function pollDueSources(): Promise<void> {
     if (syncing.has(source.id)) continue;
     syncing.add(source.id);
     syncTaskSource(source.id)
+      .then((res) => {
+        if (res && res.imported > 0) {
+          import('../services/projectKickoffService').then(({ runProjectKickoff }) => {
+            void runProjectKickoff(source.board_id, { mode: 'auto' }).catch(() => {});
+          }).catch(() => {});
+        }
+      })
       .catch(() => { /* failure already counted + recorded */ })
       .finally(() => syncing.delete(source.id));
   }

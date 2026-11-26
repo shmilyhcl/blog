@@ -864,7 +864,7 @@ function generateRandomCardTitle(count: number): string {
       )}
       {showWebviewModal && (
         <WebviewPreviewModal
-          initialUrl={devServerStatus?.url || 'http://localhost:3000'}
+          initialUrl={devServerStatus?.url || 'http://localhost:4001'}
           onClose={() => setShowWebviewModal(false)}
         />
       )}
