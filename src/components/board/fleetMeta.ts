@@ -24,6 +24,15 @@ export interface NodeLiveQuotaMeta {
   note?: string | null;
 }
 
+export interface NodeModelProfileMeta {
+  model: string;
+  provider?: string | null;
+  tier: 'flagship' | 'balanced' | 'fast' | 'unknown';
+  tierLabel: string;
+  source: string;
+  detectedAt: string;
+}
+
 export interface AgentNodeWithQuota extends AgentNode {
   active_runs?: number;
   quota_allowed?: boolean;
@@ -35,6 +44,8 @@ export interface AgentNodeWithQuota extends AgentNode {
   error_diagnostic?: NodeErrorDiagnosticMeta | null;
   /** Latest real quota telemetry synced from CLI ledger or fleet DB. */
   live_quota?: NodeLiveQuotaMeta | null;
+  /** Auto-detected underlying model & capability tier used for automatic routing. */
+  model_profile?: NodeModelProfileMeta | null;
 }
 
 export const ROLE_META: Record<AgentRole, { label: string; color: string; desc: string }> = {

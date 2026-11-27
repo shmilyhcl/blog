@@ -1027,10 +1027,24 @@ export default function AgentFleetPanel() {
                               : `🟢 已发行在线 (并发 0/${node.max_concurrency})`}
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono mt-0.5 flex items-center gap-2">
+                        <div className="text-[11px] text-slate-500 font-mono mt-0.5 flex items-center gap-2 flex-wrap">
                           <span>ID: {node.id}</span>
                           <span>·</span>
                           <span>{node.transport === 'ssh' ? `SSH ${node.host}:${node.ssh_port}` : `本机进程 (${node.executor})`}</span>
+                          {node.model_profile && (
+                            <span
+                              className={`text-[10px] px-1.5 py-0.2 rounded font-sans font-medium border ${
+                                node.model_profile.tier === 'flagship'
+                                  ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                  : node.model_profile.tier === 'fast'
+                                  ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                  : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                              }`}
+                              title={`自动探测自 ${node.model_profile.source}（用于按任务复杂度自动分配）`}
+                            >
+                              🧠 {node.model_profile.model} · {node.model_profile.tierLabel}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>

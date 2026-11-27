@@ -85,6 +85,13 @@ function initializeSchema(database) {
     CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
     CREATE INDEX IF NOT EXISTS idx_posts_slug ON posts(slug);
   `);
+
+  // Idempotent column migrations for existing blog.db instances
+  const postCols = database.prepare('PRAGMA table_info(posts)').all().map(c => c.name);
+  if (!postCols.includes('published_at')) {
+    database.exec('ALTER TABLE posts ADD COLUMN published_at TEXT');
+    database.exec("UPDATE posts SET published_at = created_at WHERE status = 'published' AND published_at IS NULL");
+  }
 }
 
 function seedDefaultAdmin(database) {

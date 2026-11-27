@@ -5,6 +5,15 @@ import {
 } from 'lucide-react';
 import { showToast } from '../feedback';
 
+export interface DevServerHealth {
+  state: 'pending' | 'healthy' | 'unhealthy';
+  httpStatus?: number;
+  latencyMs?: number;
+  checkedAt?: string;
+  message: string;
+  errorSnippet?: string;
+}
+
 export interface DevServerStatus {
   boardId: string;
   workingDir: string;
@@ -17,6 +26,8 @@ export interface DevServerStatus {
   stoppedAt?: string;
   exitCode?: number | null;
   logCount: number;
+  health?: DevServerHealth;
+  cleanedStalePids?: number[];
 }
 
 export interface AvailableScript {
@@ -125,7 +136,15 @@ export default function DevServerModal({ boardId, workingDir, onClose, onStatusC
       if (data.ok) {
         setStatus(data.status);
         onStatusChange?.(data.status);
-        showToast('本地服务已启动', 'success');
+        const st: DevServerStatus | undefined = data.status;
+        const cleanedNote = st?.cleanedStalePids?.length ? `（已自动清理旧占口 PID ${st.cleanedStalePids.join(', ')}）` : '';
+        if (st?.health?.state === 'unhealthy') {
+          showToast(`服务已启动，但健康校验异常：${st.health.message}`, 'error');
+        } else if (st?.health?.state === 'healthy') {
+          showToast(`本地服务已启动并校验通过：${st.health.message}${cleanedNote}`, 'success');
+        } else {
+          showToast(`本地服务已启动${cleanedNote}`, 'success');
+        }
       } else {
         showToast(`启动失败: ${data.error}`, 'error');
       }
@@ -170,12 +189,43 @@ export default function DevServerModal({ boardId, workingDir, onClose, onStatusC
       if (data.ok) {
         setStatus(data.status);
         onStatusChange?.(data.status);
-        showToast('本地服务已重启', 'success');
+        const st: DevServerStatus | undefined = data.status;
+        if (st?.health?.state === 'unhealthy') {
+          showToast(`服务已重启，但健康校验异常：${st.health.message}`, 'error');
+        } else if (st?.health?.state === 'healthy') {
+          showToast(`本地服务已重启并校验通过：${st.health.message}`, 'success');
+        } else {
+          showToast('本地服务已重启', 'success');
+        }
       } else {
         showToast(`重启失败: ${data.error}`, 'error');
       }
     } catch (e: any) {
       showToast(`重启错误: ${e.message}`, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleHealthCheck = async () => {
+    setLoading(true);
+    try {
+      const res = await fetch(`/api/boards/${boardId}/dev-server/health`, { method: 'POST' });
+      const data = await res.json();
+      if (data.ok && data.status) {
+        setStatus(data.status);
+        onStatusChange?.(data.status);
+        const h = data.status.health;
+        if (h?.state === 'healthy') {
+          showToast(`健康校验通过：${h.message}`, 'success');
+        } else if (h?.state === 'unhealthy') {
+          showToast(`健康校验异常：${h.message}`, 'error');
+        } else {
+          showToast('已刷新服务状态', 'info');
+        }
+      }
+    } catch (e: any) {
+      showToast(`健康校验失败: ${e.message}`, 'error');
     } finally {
       setLoading(false);
     }
@@ -218,6 +268,24 @@ export default function DevServerModal({ boardId, workingDir, onClose, onStatusC
                   <span className="flex items-center gap-1.5 px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-mono font-medium rounded-full">
                     <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                     运行中 {status?.port ? `:${status.port}` : ''}
+                  </span>
+                )}
+                {isRunning && status?.health?.state === 'healthy' && (
+                  <span className="flex items-center gap-1 px-2 py-0.5 bg-emerald-100/80 text-emerald-800 border border-emerald-300 text-[11px] font-mono rounded-full">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    HTTP {status.health.httpStatus} · {status.health.latencyMs}ms
+                  </span>
+                )}
+                {isRunning && status?.health?.state === 'unhealthy' && (
+                  <span className="flex items-center gap-1 px-2 py-0.5 bg-rose-100 text-rose-800 border border-rose-300 text-[11px] font-mono rounded-full">
+                    <AlertTriangle className="w-3 h-3 text-rose-600" />
+                    校验异常{status.health.httpStatus ? ` (HTTP ${status.health.httpStatus})` : ''}
+                  </span>
+                )}
+                {isRunning && status?.health?.state === 'pending' && (
+                  <span className="flex items-center gap-1 px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-mono rounded-full">
+                    <Activity className="w-3 h-3 animate-pulse" />
+                    健康校验中…
                   </span>
                 )}
                 {isStarting && (
@@ -312,6 +380,17 @@ export default function DevServerModal({ boardId, workingDir, onClose, onStatusC
 
             {(isRunning || isStarting) && (
               <>
+                {isRunning && status?.port && (
+                  <button
+                    onClick={handleHealthCheck}
+                    disabled={loading}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium rounded-lg border border-emerald-200 transition-all cursor-pointer disabled:opacity-50"
+                    title="发送 HTTP GET / 复检服务响应状态"
+                  >
+                    <Activity className="w-3.5 h-3.5" />
+                    <span>健康复检</span>
+                  </button>
+                )}
                 <button
                   onClick={handleRestart}
                   disabled={loading}
@@ -348,6 +427,19 @@ export default function DevServerModal({ boardId, workingDir, onClose, onStatusC
             </button>
           </div>
         </div>
+
+        {/* Health Alert Banner when startup verification detects 5xx / error */}
+        {status?.health?.state === 'unhealthy' && (
+          <div className="px-5 py-2.5 bg-rose-50 border-b border-rose-200 text-rose-800 text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-semibold">{status.health.message}</div>
+              {status.health.errorSnippet && (
+                <div className="font-mono text-[11px] text-rose-700 break-all">{status.health.errorSnippet}</div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Terminal Screen View */}
         <div className="flex-1 bg-slate-950 p-4 font-mono text-xs overflow-hidden flex flex-col">

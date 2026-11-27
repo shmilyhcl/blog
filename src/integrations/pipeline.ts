@@ -15,16 +15,18 @@ import fs from 'fs';
 import path from 'path';
 import {
   getCard, updateCard, updateCardAgent, listChecklistItems, deleteChecklistItem,
-  createChecklistItem, replaceChecklistAndDecompose, recordAcceptanceHistory, getLogs, createLog, getRun, listProjects,
+  createChecklistItem, updateChecklistItem, replaceChecklistAndDecompose, recordAcceptanceHistory, getLogs, createLog, getRun, listProjects,
   getSetting, createCard, listCards, checkCardDependencies, listAgentNodes,
   getBoard, addCardComment, createKnowledgeDoc, getCardFailedRunCount, recordAgentNodeRoleStats, addFleetEvent,
 } from '../db/sqlite';
 import type { AgentRole, Card } from '../types';
 import { selectBestNodeForCard } from '../services/agentFleetService';
 import { boardDispatchQueue } from '../services/boardDispatchQueue';
+import { classifyAgentError } from '../services/agentDiagnostics';
+import { runLiveDevServerSmokeCheck, isWebOrApiServiceDir, type LiveSmokeCheckResult } from '../services/devServerService';
 import { callUnifiedLlm, extractJsonFromLlm, selectModelForTask } from '../llm';
 import { queryExternalKnowledge, formatKnowledgeBlock } from './externalKnowledge';
-import { pushCardUpdateToSource } from './taskSources';
+import { pushCardUpdateToSource, pushChecklistToSource } from './taskSources';
 import { runVerification, getRunCommitSha, getRecentCommits, runProjectGitCommand } from '../projectTooling';
 import { notifyFeishu } from './notify';
 
@@ -208,7 +210,11 @@ export interface AcceptanceResult {
  * Judge a finished run against the card's acceptance criteria via the review
  * model. Cards without criteria pass automatically (summary-only flow).
  */
-export async function judgeAcceptance(cardId: string, runId: string): Promise<AcceptanceResult> {
+export async function judgeAcceptance(
+  cardId: string,
+  runId: string,
+  smokeCheck?: LiveSmokeCheckResult | null
+): Promise<AcceptanceResult> {
   const card = getCard(cardId);
   const run = getRun(runId);
   const acceptance: string[] = Array.isArray(card?.acceptance) ? card.acceptance : [];
@@ -293,6 +299,17 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
     objectiveBlock = `客观验证命令 \`${verifyCommand}\` 未执行：本次运行没有工作目录。涉及"测试/构建可通过"类标准时按未验证处理，宁可打回。`;
   }
 
+  const smokeFailed = Boolean(smokeCheck && !smokeCheck.skipped && !smokeCheck.passed);
+  if (smokeCheck && !smokeCheck.skipped) {
+    const smokeLines = [
+      `真机重启与 HTTP 冒烟校验：${smokeCheck.passed ? '✅ 通过' : '❌ 失败'}`,
+      smokeCheck.url ? `访问地址：${smokeCheck.url}` : '',
+      `结果：${smokeCheck.summary}`,
+      smokeCheck.errorDetail ? `错误详情：${smokeCheck.errorDetail}` : '',
+    ].filter(Boolean).join('\n');
+    objectiveBlock = objectiveBlock ? `${objectiveBlock}\n\n${smokeLines}` : smokeLines;
+  }
+
   const raw = await callUnifiedLlm({
     systemInstruction: '你是严格的验收员。逐条核对验收标准，只有全部满足才允许通过。宁可打回也不放过未达成的条目。客观验证命令的结果优先于 Agent 的口头汇报。同时你是记忆提炼员：负责沉淀轮次记忆与项目账本条目。',
     prompt: `任务：${card.title}\n\n验收标准：\n${acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\n执行产出（Agent 结果摘要）：\n${evidence}${objectiveBlock ? `\n\n=== 客观验证 ===\n${objectiveBlock}` : ''}\n\n① 逐条判断每条验收标准是否达成；② 作为记忆提炼（供后续轮次与项目账本沉淀，失败轮次也要提炼——保留错误尝试才有价值）：memory_notes = {"round_summary": "本轮做了什么+关键结果（≤200字）", "lessons": ["踩坑/教训 0-2 条，含错误尝试"], "decisions": ["确定的决策 0-1 条（没有则空数组）"], "skill": {"title": "若本次流程可复用给出 SOP 标题，否则 null", "applies_when": "适用场景", "steps": ["步骤…"]}}。\n只输出 JSON：{"results": [{"criterion": "...", "passed": true/false, "reason": "..."}], "summary": "一句话总结", "memory_notes": {...}}`,
@@ -348,7 +365,7 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
     .map(r => `${r.criterion}${r.reason ? `（${r.reason.slice(0, 80)}）` : ''}`);
   let summary = typeof parsed.summary === 'string' ? parsed.summary : '';
 
-  // Mechanical override: If objective verification command was run and failed,
+  // Mechanical override: If objective verification command or live dev-server smoke check failed,
   // it is an indisputable ground truth failure regardless of LLM verdict.
   if (objectivePassed === false) {
     failedCriteria.unshift(objectiveFailureReason || `客观验证命令 \`${verifyCommand}\` 执行失败`);
@@ -358,6 +375,16 @@ export async function judgeAcceptance(cardId: string, runId: string): Promise<Ac
       reason: objectiveFailureReason,
     });
     summary = summary ? `[客观验证未通过] ${summary}` : `客观验证命令 \`${verifyCommand}\` 执行失败`;
+  }
+  if (smokeFailed && smokeCheck) {
+    const smokeReason = smokeCheck.errorDetail || smokeCheck.summary;
+    failedCriteria.unshift(`真机启动与 HTTP 冒烟校验失败：${smokeReason}`);
+    results.unshift({
+      criterion: '真机启动与 HTTP 冒烟校验',
+      passed: false,
+      reason: smokeReason.slice(0, 200),
+    });
+    summary = summary ? `[真机冒烟未通过] ${summary}` : smokeCheck.summary;
   }
 
   // Judge failure to produce usable output → fail closed with a clear message
@@ -758,21 +785,31 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         '请在看板中查看日志并决定是否重试。',
       ], { success: false });
 
-      // E8 换机重试（断供场景，上限 1 次）：run 崩溃/超时 ≠ 代码有问题，
-      // 换一台节点再试是断供的自愈路径；危险标记拦截的 run 绝不自动重试。
+      // E8 智能容灾接力（上限 2 次跨节点切换）：
+      //  - 危险操作拦截：绝不自动重试，交人工复核；
+      //  - 限流 (429/quota)、单节点鉴权过期 (codex/zcode/codearts 401)、目录未信任、SSH 掉线、超时：
+      //    均自动排除故障节点（若是本机鉴权失效也排除同引擎本机节点）并切换至其他通过预检的健康节点接力！
       try {
-        // Precise danger check: the failure-path claude_text log is ALWAYS
-        // marked isSafe=false (review flag), so isSafe alone would block
-        // every retry. Only the explicit danger-marker message counts.
-        const dangerInLogs = getLogs(runId).some(l => String(l.message || '').includes('危险操作标记'));
-        // 凭据/配置类失败换机重试毫无意义（同凭据体系换哪台都 401）——直接升级人工。
-        // 仅检查 error/system 日志中的真实鉴权报错，避免误判代码/测试输出里的 HTTP 401 字样或 MAX token cap。
-        const credentialInLogs = getLogs(runId).some(l =>
-          (l.sender === 'error' || l.sender === 'system') &&
-          !/MAX token consumption cap/i.test(String(l.message || '')) &&
-          /HTTP\s*401|"status":\s*401|\b401\b.*(?:unauthorized|token|auth)|invalid access token|token expired|Failed to refresh token|Please log out and sign in again|authentication failed/i.test(String(l.message || '')));
+        const runLogs = getLogs(runId);
+        const dangerInLogs = runLogs.some(l => String(l.message || '').includes('危险操作标记'));
+        const errSnippet = runLogs
+          .filter(l => l.sender === 'error' || l.sender === 'system' || l.sender === 'result')
+          .slice(-6)
+          .map(l => String(l.message || ''))
+          .join('\n');
+        const diag = classifyAgentError(errSnippet || run.status, run.executor || 'claude', {
+          workingDir: run.workingDir,
+        });
         const failedCount = getCardFailedRunCount(cardId);
-        const firstFailure = failedCount <= 1;
+        // Provider/supply failures (429 quota, SSH offline, untrusted folder, cross-executor auth)
+        // allow up to 2 cross-node failover hops; generic failures keep the one-shot E8 cap (1).
+        const isSupplyFailover =
+          diag.category === 'quota' ||
+          diag.category === 'network_ssh' ||
+          diag.category === 'trust_permission' ||
+          diag.category === 'auth';
+        const maxFailoverAttempts = isSupplyFailover ? 2 : 1;
+
         if (dangerInLogs) {
           createLog({
             id: Math.random().toString(36).substring(2, 9),
@@ -781,44 +818,84 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
             isSafe: true, requiresApproval: false, isApproved: true,
             timestamp: new Date().toISOString(),
           });
-        } else if (credentialInLogs) {
-          addFleetEvent('e8_credential', `凭据/配置类失败，不换机重试：${card.title}`, '同凭据体系换机无意义——更新节点凭据后重新派发', card.id, card.board_id);
-          createLog({
-            id: Math.random().toString(36).substring(2, 9),
-            runId, sender: 'system',
-            message: '🔑 凭据/配置类失败（401/token/认证）——换机重试无意义，等待人工更新凭据后重新派发。',
-            isSafe: true, requiresApproval: false, isApproved: true,
-            timestamp: new Date().toISOString(),
-          });
-          void notifyFeishu(`🔑 凭据过期需人工处理：${card.title}`, [
-            `**卡片:** ${card.title}`,
-            '**原因:** 认证/凭据类失败（401/token expired）',
-            '换机重试无意义（同凭据体系）——请在节点机器上更新凭据后重新派发。',
-          ], { success: false });
-        } else if (firstFailure) {
+        } else if (failedCount <= maxFailoverAttempts) {
           const activeMap = boardDispatchQueue.getActiveNodeCountsMap();
-          const selection = selectBestNodeForCard(
-            { ...card, title: card.title, tags: card.tags, agent_role: card.agent_role },
-            'auto',
-            activeMap,
-            { excludeNodeIds: run.node_id ? [run.node_id] : [] }
-          );
-          await boardDispatchQueue.enqueueOrDispatch({
-            boardId: card.board_id,
-            cardId,
-            executor: selection.node.executor,
-            nodeId: selection.node.id,
-          });
-          addFleetEvent('e8_retry', `自动换机重试：${card.title}`, `原节点 ${run.node_id || 'auto'} 失败（${run.status}）→ 转移至「${selection.node.name}」`, card.id, card.board_id);
-          updateCardAgent(cardId, {
-            agent_summary: `🔁 自动换机重试（第 1 次）：运行失败（${run.status}），已从原节点转移至「${selection.node.name}」`,
-          });
-          void notifyFeishu(`🔁 已自动换机重试：${card.title}`, [
-            `**卡片:** ${card.title}`,
-            `**原节点:** ${run.node_id || 'auto'}`,
-            `**新节点:** ${selection.node.name}`,
-            '每张卡自动重试上限 1 次；再次失败将等待人工处理。',
-          ], { success: true });
+          const excludeNodeIds: string[] = [];
+          if (run.node_id) excludeNodeIds.push(run.node_id);
+
+          // If local CLI failed with auth/config error, exclude other local nodes sharing the same executor
+          // (so Codex 401 still fails over to Claude / Mac-137 / CodeArts / Antigravity,
+          // while two local Claude nodes won't pointlessly retry the same expired credential).
+          if (diag.category === 'auth' || diag.category === 'config_missing') {
+            const sameLocalExecNodes = listAgentNodes()
+              .filter(n => n.transport === 'local' && n.executor === (run.executor || 'claude'))
+              .map(n => n.id);
+            for (const nid of sameLocalExecNodes) {
+              if (!excludeNodeIds.includes(nid)) excludeNodeIds.push(nid);
+            }
+          }
+
+          const board = getBoard(card.board_id);
+          const effectiveDir = board?.working_dir || run.workingDir || null;
+          let selection: ReturnType<typeof selectBestNodeForCard> | null = null;
+          try {
+            selection = selectBestNodeForCard(
+              { ...card, title: card.title, tags: card.tags, agent_role: card.agent_role },
+              'auto',
+              activeMap,
+              { excludeNodeIds, workingDir: effectiveDir }
+            );
+          } catch {
+            selection = null;
+          }
+
+          if (selection) {
+            await boardDispatchQueue.enqueueOrDispatch({
+              boardId: card.board_id,
+              cardId,
+              executor: selection.node.executor,
+              nodeId: selection.node.id,
+            });
+            const reasonSummary = `${diag.badge} ${diag.title}`;
+            addFleetEvent(
+              'e8_retry',
+              `自动换机重试（第 ${failedCount} 次）：${card.title}`,
+              `原节点 ${run.node_id || 'auto'} 触发「${reasonSummary}」→ 已切换至「${selection.node.name}」继续执行`,
+              card.id,
+              card.board_id,
+              selection.node.id
+            );
+            createLog({
+              id: Math.random().toString(36).substring(2, 9),
+              runId, sender: 'system',
+              message: `🔁 自动换机重试（第 ${failedCount}/${maxFailoverAttempts} 次）：原节点触发 [${reasonSummary}]，已无缝转移至「${selection.node.name}」。`,
+              isSafe: true, requiresApproval: false, isApproved: true,
+              timestamp: new Date().toISOString(),
+            });
+            updateCardAgent(cardId, {
+              agent_summary: `🔁 自动换机重试（第 ${failedCount} 次）：原节点 ${reasonSummary}，已转移至「${selection.node.name}」`,
+            });
+            void notifyFeishu(`🔁 已自动容灾接力：${card.title}`, [
+              `**卡片:** ${card.title}`,
+              `**原节点故障:** ${reasonSummary}（${run.node_id || 'auto'}）`,
+              `**接力节点:** ${selection.node.name}`,
+              `自动容灾上限 ${maxFailoverAttempts} 次；若接力节点仍失败将升级人工处理。`,
+            ], { success: true });
+          } else if (diag.category === 'auth' || diag.category === 'config_missing') {
+            addFleetEvent('e8_credential', `凭据/配置类失败且无其他可用节点：${card.title}`, diag.hint, card.id, card.board_id);
+            createLog({
+              id: Math.random().toString(36).substring(2, 9),
+              runId, sender: 'system',
+              message: `${diag.badge} ${diag.title}，且当前无其他通过预检的健康节点可接力——${diag.hint}`,
+              isSafe: true, requiresApproval: false, isApproved: true,
+              timestamp: new Date().toISOString(),
+            });
+            void notifyFeishu(`${diag.badge} 需人工处理：${card.title}`, [
+              `**卡片:** ${card.title}`,
+              `**原因:** ${diag.title}`,
+              `**修复建议:** ${diag.hint}`,
+            ], { success: false });
+          }
         }
       } catch (e: any) {
         try {
@@ -832,7 +909,44 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
     // working tree before judging acceptance (M1 cross-machine handoff).
     await ensureCleanWorktreeCommitted(card, runId, run.workingDir);
 
-    const verdict = await judgeAcceptance(cardId, runId);
+    // Live DevServer Restart + Real-Env Smoke Check (for Web/API service repos):
+    // releases any stale port occupant, boots fresh code, and probes GET / + safe GET APIs
+    // so DB migration / runtime 500 bugs are caught BEFORE human review or Done.
+    let smokeCheck: LiveSmokeCheckResult | null = null;
+    if (run.workingDir && isWebOrApiServiceDir(run.workingDir)) {
+      try {
+        smokeCheck = await runLiveDevServerSmokeCheck(card.board_id, run.workingDir, {
+          acceptanceCriteria: Array.isArray(card.acceptance) ? card.acceptance : [],
+        });
+        if (!smokeCheck.skipped) {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId,
+            sender: 'verification',
+            message: smokeCheck.passed
+              ? `🚀 ${smokeCheck.summary}`
+              : `🚨 ${smokeCheck.summary}${smokeCheck.errorDetail ? `\n详情: ${smokeCheck.errorDetail}` : ''}`,
+            isSafe: smokeCheck.passed,
+            requiresApproval: false,
+            isApproved: true,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } catch (e: any) {
+        smokeCheck = null;
+        try {
+          createLog({
+            id: Math.random().toString(36).substring(2, 9),
+            runId, sender: 'system',
+            message: `⚠️ 真机冒烟校验异常跳过：${String(e?.message || e).slice(0, 150)}`,
+            isSafe: true, requiresApproval: false, isApproved: true,
+            timestamp: new Date().toISOString(),
+          });
+        } catch {}
+      }
+    }
+
+    const verdict = await judgeAcceptance(cardId, runId, smokeCheck);
     // Persist per-criterion verdicts so the board can show "3/5 达标" and the
     // next dispatch can inject the unmet criteria.
     updateCard(cardId, { acceptance_results: verdict.results });
@@ -872,6 +986,69 @@ export async function settleDispatchedCard(cardId: string, runId: string): Promi
         results: verdict.results,
       });
     } catch { /* best effort */ }
+
+    // Automatically reconcile checklist items against acceptance & run evidence
+    // BEFORE building the delivery report so both the UI and Feishu reflect real progress.
+    try {
+      const checklist = listChecklistItems(cardId);
+      const pending = checklist.filter((i: any) => !i.done);
+      let newlyChecked = 0;
+      if (pending.length > 0) {
+        if (verdict.passed) {
+          for (const item of pending) {
+            updateChecklistItem(item.id, { done: 1 });
+            newlyChecked++;
+          }
+        } else if (verdict.results.some(r => r.passed)) {
+          // Partial pass: ask review model which specific checklist items are objectively completed
+          const accText = verdict.results
+            .map((r, idx) => `${idx + 1}. [${r.passed ? 'PASS' : 'FAIL'}] ${r.criterion} — ${r.reason}`)
+            .join('\n');
+          const todoText = pending
+            .map((item: any, idx: number) => `${idx}. ${item.title}`)
+            .join('\n');
+          const raw = await callUnifiedLlm({
+            model: selectModelForTask('review'),
+            systemInstruction: '你是严格但客观的研发进度核销员。只把已有明确通过的验收项或执行证据支撑的开发清单项标为已完成，无法确认或未通过验收的保持未完成。',
+            prompt: `任务：${card.title}\n\n验收结论：\n${accText}\n\n验收总结：${verdict.summary || ''}\n\n待核销开发事项清单（索引从 0 开始）：\n${todoText}\n\n请返回已客观完成的索引数组 completedIndices。`,
+            schema: {
+              type: Type.OBJECT,
+              properties: {
+                completedIndices: { type: Type.ARRAY, items: { type: Type.INTEGER } },
+              },
+              required: ['completedIndices'],
+            },
+          });
+          const parsed = extractJsonFromLlm(raw, { completedIndices: [] }, 'reconcileChecklist');
+          const indices: number[] = Array.isArray(parsed?.completedIndices) ? parsed.completedIndices : [];
+          for (const idx of indices) {
+            const item = pending[idx];
+            if (item && !item.done) {
+              updateChecklistItem(item.id, { done: 1 });
+              newlyChecked++;
+            }
+          }
+        }
+        if (newlyChecked > 0) {
+          const updatedChecklist = listChecklistItems(cardId);
+          const doneNow = updatedChecklist.filter((i: any) => i.done).length;
+          try {
+            createLog({
+              id: Math.random().toString(36).substring(2, 9),
+              runId,
+              sender: 'system',
+              message: `☑️ 开发事项清单自动核销：新增勾选 ${newlyChecked} 项（当前完成 ${doneNow}/${updatedChecklist.length}）。`,
+              isSafe: true, requiresApproval: false, isApproved: true,
+              timestamp: new Date().toISOString(),
+            });
+          } catch {}
+          if (card.source && card.source !== 'local') {
+            void pushChecklistToSource(cardId).catch(() => {});
+          }
+        }
+      }
+    } catch { /* best effort */ }
+
     const delivery = await generateDeliveryReport(cardId, runId);
 
     // Archive task execution summary & impact analysis into the project's local knowledge base (.knowledge/tasks/<cardId>/)

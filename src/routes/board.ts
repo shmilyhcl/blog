@@ -25,7 +25,7 @@ import { larkEventEmitter } from '../integrations/larkEventListener';
 import {
   startDevServer, stopDevServer, restartDevServer,
   getDevServerStatus, getDevServerLogs, clearDevServerLogs,
-  subscribeDevServerLogs, detectAvailableScripts,
+  subscribeDevServerLogs, detectAvailableScripts, checkDevServerHealth,
 } from '../services/devServerService';
 import {
   runAiCodeReview, getLatestCodeReviewReport, adoptReviewIssueToChecklist,
@@ -390,7 +390,7 @@ router.post('/:boardId/cards/bulk-action', (req, res) => {
 
 const CARD_ALLOWED_PATCH_KEYS = new Set([
   'title', 'description', 'sprint_id', 'status', 'priority', 'tags',
-  'due_date', 'acceptance', 'verify_command', 'agent_status', 'agent_summary',
+  'due_date', 'acceptance', 'acceptance_results', 'verify_command', 'agent_status', 'agent_summary',
   'order_index', 'grid_x', 'grid_y', 'grid_w', 'grid_h', 'external_url', 'depends_on',
   'agent_role', 'assigned_node_id', 'parent_card_id', 'git_branch', 'deploy_command', 'deploy_targets',
   'clarify_state', 'clarify_questions'
@@ -409,6 +409,17 @@ router.patch('/:boardId/cards/:id', (req, res) => {
   const card = cards.find(c => c.id === req.params.id);
   if (!card) return res.status(404).json({ error: 'Not found' });
   if (req.body?.status === 'done') {
+    // When a card is marked done (e.g., manual sign-off or drag to Done),
+    // auto-check any remaining unchecked checklist items so checklist progress matches status.
+    try {
+      const pendingItems = listChecklistItems(card.id).filter((i: any) => !i.done);
+      for (const item of pendingItems) {
+        updateChecklistItem(item.id, { done: 1 });
+      }
+      if (pendingItems.length > 0 && card.source && card.source !== 'local') {
+        void pushChecklistToSource(card.id).catch(() => {});
+      }
+    } catch { /* best effort */ }
     void (async () => {
       try {
         const { advanceDependentCards } = await import('../integrations/pipeline');
@@ -695,7 +706,7 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
   if (requestedNodeId || card.agent_role) {
     const activeMap = boardDispatchQueue.getActiveNodeCountsMap();
     // Exclude this card itself if already counted
-    const selection = selectBestNodeForCard(card, requestedNodeId || 'auto', activeMap);
+    const selection = selectBestNodeForCard(card, requestedNodeId || 'auto', activeMap, { workingDir });
     selectedNodeId = selection.node.id;
     selectedNodeName = selection.node.name;
     routingReason = selection.reason;
@@ -1320,6 +1331,15 @@ router.post('/:boardId/dev-server/restart', async (req, res) => {
     res.json({ ok: true, status });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '重启服务失败' });
+  }
+});
+
+router.post('/:boardId/dev-server/health', async (req, res) => {
+  try {
+    const status = await checkDevServerHealth(req.params.boardId);
+    res.json({ ok: true, status });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '健康校验失败' });
   }
 });
 

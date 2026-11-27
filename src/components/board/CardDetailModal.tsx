@@ -99,7 +99,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [logsLoading, setLogsLoading] = useState(false);
   const { dispatch, resume, cancelQueue, agentStatus, agentSummary, runId, fetchLogs, approveRun } = useCardDispatch(board.id, card);
   const [approvalFeedback, setApprovalFeedback] = useState('');
-  const { items, addItem, toggleItem, updateItem, deleteItem } = useCardChecklist(board.id, card.id);
+  const { items, refresh: refreshChecklist, addItem, toggleItem, updateItem, deleteItem } = useCardChecklist(board.id, card.id);
   const [agents, setAgents] = useState<AgentInfo[]>([{ id: 'claude', name: 'Claude Code', available: true, deep: true, description: '' }]);
   const [executor, setExecutor] = useState('claude');
   const [decomposing, setDecomposing] = useState(false);
@@ -915,7 +915,8 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
     setStatus('done');
     try {
       await onSave(patch);
-      showToast('已全部人工放行并置为 Done', 'success');
+      await refreshChecklist();
+      showToast('已全部人工放行并置为 Done（开发清单已自动勾选完成）', 'success');
     } catch (err: any) {
       showToast(`操作失败：${err?.message || err}`, 'error');
     }
@@ -2426,15 +2427,16 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                     }}
                     className="w-full text-xs border border-slate-300 rounded px-2 py-1 bg-white"
                   >
-                    <option value="auto">⚡ Auto（按角色专长与今日剩余额度自动匹配）</option>
+                    <option value="auto">⚡ Auto（按任务复杂度 × 节点模型档位 × 实时可用额度自动分配）</option>
                     {agentNodes.map(n => {
                       const quotaNote = n.daily_max_runs > 0
                         ? `今日 ${n.used_runs_today}/${n.daily_max_runs}次`
                         : '不限次';
+                      const modelNote = n.model_profile ? ` 🧠${n.model_profile.model}·${n.model_profile.tierLabel}` : '';
                       const statusIcon = n.status === 'disabled' ? '⏸' : n.status === 'offline' ? '⚫' : n.quota_allowed === false ? '🔴' : '🟢';
                       return (
                         <option key={n.id} value={n.id}>
-                          {statusIcon} {n.name} [{n.roles.join('/')}] ({quotaNote})
+                          {statusIcon} {n.name}{modelNote} [{n.roles.join('/')}] ({quotaNote})
                         </option>
                       );
                     })}

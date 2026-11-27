@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
 import { classifyAgentError, diagnoseNodeLastError, isSoftFailureOutput } from './agentDiagnostics';
+import { preflightCheckNodeForWorkDir } from './agentFleetService';
 
 describe('agentDiagnostics', () => {
   it('classifies CodeArts folder trust errors without taking the node offline', () => {
@@ -47,5 +51,35 @@ describe('agentDiagnostics', () => {
   it('returns null diagnoseNodeLastError when last_error is empty', () => {
     expect(diagnoseNodeLastError(null, 'claude')).toBeNull();
     expect(diagnoseNodeLastError('', 'claude')).toBeNull();
+  });
+
+  it('preflightCheckNodeForWorkDir blocks CodeArts on untrusted folder and allows trusted subfolder', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codearts-preflight-'));
+    const settingsFile = path.join(tmpDir, 'settings.json');
+    fs.writeFileSync(settingsFile, JSON.stringify({ security: { trustedFolders: ['/trusted/workspace'] } }));
+    const prevAk = process.env.CODEARTS_CLI_AK;
+    const prevSk = process.env.CODEARTS_CLI_SK;
+    process.env.CODEARTS_CLI_AK = 'ak_test';
+    process.env.CODEARTS_CLI_SK = 'sk_test';
+    const fakeNode: any = {
+      id: 'node_codearts_local',
+      name: 'CodeArts CLI (本机)',
+      transport: 'local',
+      executor: 'codearts',
+      command_override: null,
+      status: 'online',
+    };
+    try {
+      const blocked = preflightCheckNodeForWorkDir(fakeNode, '/untrusted/project', { codeartsSettingsPath: settingsFile });
+      expect(blocked.ok).toBe(false);
+      expect(blocked.reason).toContain('尚未信任目录');
+
+      const allowed = preflightCheckNodeForWorkDir(fakeNode, '/trusted/workspace/sub-app', { codeartsSettingsPath: settingsFile });
+      expect(allowed.ok).toBe(true);
+    } finally {
+      if (prevAk === undefined) delete process.env.CODEARTS_CLI_AK; else process.env.CODEARTS_CLI_AK = prevAk;
+      if (prevSk === undefined) delete process.env.CODEARTS_CLI_SK; else process.env.CODEARTS_CLI_SK = prevSk;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

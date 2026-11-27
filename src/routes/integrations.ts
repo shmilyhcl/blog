@@ -16,6 +16,7 @@ import {
 import { listAgentExecutors, DISCOVERY_CANDIDATES, detectBinary } from '../integrations/agentExecutors';
 import { diagnoseNodeLastError } from '../services/agentDiagnostics';
 import { getNodeLiveQuota, syncNodeUsage, syncAllNodesUsage } from '../services/usageSyncService';
+import { detectNodeModel } from '../services/agentModelDetector';
 import { checkNodeQuota, probeAgentNode } from '../services/agentFleetService';
 import { boardDispatchQueue } from '../services/boardDispatchQueue';
 import { syncTaskSource } from '../integrations/taskSources';
@@ -351,6 +352,7 @@ router.get('/agent-nodes', (_req, res) => {
       role_stats: getNodeRoleStats(n.id),
       error_diagnostic: diagnoseNodeLastError(n.last_error, n.executor, n.host),
       live_quota: getNodeLiveQuota(n.id),
+      model_profile: detectNodeModel(n),
     };
   });
   res.json({ nodes, activeCounts });

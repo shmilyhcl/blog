@@ -3,6 +3,9 @@
  * Capability Router, Connectivity Probe & SSH / Multi-Instance Executor)
  */
 import { execSync, spawn } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
 import {
   listAgentNodes,
   getAgentNode,
@@ -22,6 +25,15 @@ import { findDangerousMarkers } from '../safetyRules';
 import { trackRunOutcome } from '../agent/metrics';
 import { getExecutorDefaultArgs, resolveExecutorBinary } from '../integrations/agentExecutors';
 import { classifyAgentError, isSoftFailureOutput } from './agentDiagnostics';
+import {
+  detectNodeModel,
+  inferCardComplexity,
+  scoreModelFitness,
+  classifyModelTier,
+  getTierLabel,
+  saveCachedNodeModel,
+  type AgentModelProfile,
+} from './agentModelDetector';
 
 export interface QuotaCheckResult {
   allowed: boolean;
@@ -81,6 +93,7 @@ export interface NodeSelectionOutcome {
   node: AgentNode;
   failoverFrom?: string;
   reason: string;
+  modelProfile?: AgentModelProfile;
 }
 
 /**
@@ -108,11 +121,80 @@ export function inferCardRole(card: Partial<Card>): AgentRole {
  * 5. Per-role historical success rate & speed (node_role_stats — 分角色画像),
  *    falling back to the global rate when the role has no history yet.
  */
+export interface PreflightCheckResult {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * Deterministic pre-flight check before dispatching a card to a node:
+ * catches environment-specific traps (e.g., CodeArts untrusted workingDir or
+ * missing AK/SK, ZCode missing provider config) BEFORE wasting a run.
+ */
+export function preflightCheckNodeForWorkDir(
+  node: AgentNode,
+  workingDir?: string | null,
+  opts?: { codeartsSettingsPath?: string }
+): PreflightCheckResult {
+  if (node.transport !== 'local') return { ok: true };
+  const ex = (node.executor || '').toLowerCase();
+
+  if (ex === 'codearts') {
+    const cmdOverride = node.command_override || '';
+    const hasAk = Boolean(process.env.CODEARTS_CLI_AK || /CODEARTS_CLI_AK=/.test(cmdOverride));
+    const hasSk = Boolean(process.env.CODEARTS_CLI_SK || /CODEARTS_CLI_SK=/.test(cmdOverride));
+    if (!hasAk || !hasSk) {
+      return {
+        ok: false,
+        reason: `节点「${node.name}」缺少环境变量 CODEARTS_CLI_AK/SK，无法无头执行`,
+      };
+    }
+    if (workingDir) {
+      const settingsPath = opts?.codeartsSettingsPath || path.join(os.homedir(), '.codeartsdoer', 'cli-data', 'settings.json');
+      try {
+        if (fs.existsSync(settingsPath)) {
+          const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+          const trusted: string[] = Array.isArray(parsed?.security?.trustedFolders)
+            ? parsed.security.trustedFolders
+            : Array.isArray(parsed?.trustedFolders)
+              ? parsed.trustedFolders
+              : [];
+          const resolvedDir = path.resolve(workingDir);
+          const isTrusted = trusted.some((t) => {
+            if (typeof t !== 'string' || !t.trim()) return false;
+            const norm = path.resolve(t.trim());
+            return resolvedDir === norm || resolvedDir.startsWith(norm + path.sep);
+          });
+          if (!isTrusted) {
+            return {
+              ok: false,
+              reason: `CodeArts 尚未信任目录 ${resolvedDir}（请先在该目录运行一次 codearts 确认信任）`,
+            };
+          }
+        }
+      } catch { /* ignore unreadable settings */ }
+    }
+  }
+
+  if (ex === 'zcode') {
+    const cfgPath = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE || '/Applications/ZCode.app/Contents/Resources/config/provider/zcode-builtin.json';
+    const hasOverride = /ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=/.test(node.command_override || '');
+    if (!hasOverride && !fs.existsSync(cfgPath)) {
+      return {
+        ok: false,
+        reason: `节点「${node.name}」缺少 ZCode 内置 provider 配置 (${cfgPath})`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
 export function selectBestNodeForCard(
   card: Partial<Card>,
   preferredNodeId?: string | null,
   activeCountByNode: Map<string, number> = new Map(),
-  options?: { excludeNodeIds?: string[] }
+  options?: { excludeNodeIds?: string[]; workingDir?: string | null }
 ): NodeSelectionOutcome {
   const allNodes = listAgentNodes();
   if (allNodes.length === 0) {
@@ -121,6 +203,7 @@ export function selectBestNodeForCard(
 
   const requiredRole = inferCardRole(card);
   const board = card.board_id ? getBoard(card.board_id) : undefined;
+  const effectiveWorkingDir = options?.workingDir || board?.working_dir || null;
   const enabledNodeIds: string[] = Array.isArray(board?.enabled_node_ids) ? board.enabled_node_ids : [];
   const roleBindings: Record<string, string> =
     board?.role_node_bindings && typeof board.role_node_bindings === 'object'
@@ -151,22 +234,26 @@ export function selectBestNodeForCard(
     const explicitNode = allNodes.find(n => n.id === targetNodeId);
     if (explicitNode) {
       const q = checkNodeQuota(explicitNode);
-      if (q.allowed) {
+      const pf = q.allowed ? preflightCheckNodeForWorkDir(explicitNode, effectiveWorkingDir) : { ok: false, reason: q.reason };
+      if (q.allowed && pf.ok) {
+        const modelProfile = detectNodeModel(explicitNode);
         return {
           node: explicitNode,
+          modelProfile,
           reason: boardRoleBoundId === targetNodeId && !preferredNodeId && !card.assigned_node_id
-            ? `使用项目「${requiredRole}」角色绑定节点「${explicitNode.name}」`
-            : `使用指定节点「${explicitNode.name}」`,
+            ? `使用项目「${requiredRole}」角色绑定节点「${explicitNode.name}」[${modelProfile.model} · ${modelProfile.tierLabel}]`
+            : `使用指定节点「${explicitNode.name}」[${modelProfile.model} · ${modelProfile.tierLabel}]`,
         };
       }
-      // Explicit node is exhausted/offline -> trigger automatic failover!
+      // Explicit node is exhausted/offline/failed preflight -> trigger automatic failover!
       failoverFrom = explicitNode.name;
-      failoverReason = q.reason || '节点不可用';
+      failoverReason = pf.reason || q.reason || '节点不可用';
     }
   }
 
   // Score all eligible nodes in the project's candidate pool
-  const candidates: Array<{ node: AgentNode; score: number; quotaRatio: number }> = [];
+  const complexity = inferCardComplexity(card);
+  const candidates: Array<{ node: AgentNode; score: number; quotaRatio: number; modelProfile: AgentModelProfile }> = [];
   const exhaustedReasons: string[] = [];
   const excluded = new Set(options?.excludeNodeIds || []);
 
@@ -177,6 +264,13 @@ export function selectBestNodeForCard(
       if (q.reason) exhaustedReasons.push(q.reason);
       continue;
     }
+    const pf = preflightCheckNodeForWorkDir(node, effectiveWorkingDir);
+    if (!pf.ok) {
+      if (pf.reason) exhaustedReasons.push(pf.reason);
+      continue;
+    }
+
+    const modelProfile = detectNodeModel(node);
 
     let score = 0;
     // 1. Role capability match (+100 for exact role match, +30 for general)
@@ -186,7 +280,11 @@ export function selectBestNodeForCard(
       score += 30;
     }
 
-    // 2. Concurrency availability (+50 if free slot immediately available)
+    // 2. Model-to-Task complexity fitness (+6..45 pts):
+    //    complex tasks prefer flagship models; lightweight tasks prefer fast/flash models.
+    score += scoreModelFitness(modelProfile.tier, complexity);
+
+    // 3. Concurrency availability (+50 if free slot immediately available)
     const activeOnNode = activeCountByNode.get(node.id) || 0;
     if (activeOnNode < node.max_concurrency) {
       score += 50 - Math.min(20, activeOnNode * 10);
@@ -194,10 +292,10 @@ export function selectBestNodeForCard(
       score -= (activeOnNode - node.max_concurrency + 1) * 15;
     }
 
-    // 3. Quota headroom (+0..30 pts for nodes with more remaining daily quota)
+    // 4. Quota headroom (+0..30 pts for nodes with more remaining daily quota)
     score += Math.round((1 - q.usageRatio) * 30);
 
-    // 4. Per-role historical performance (+0..30 pts): success rate & speed for
+    // 5. Per-role historical performance (+0..30 pts): success rate & speed for
     //    THIS role from node_role_stats; global rate as fallback when the role
     //    has no history (M5 分角色画像).
     const roleStats = getNodeRoleStats(node.id)[requiredRole];
@@ -211,7 +309,7 @@ export function selectBestNodeForCard(
       score += Math.round(successRate * 20);
     }
 
-    candidates.push({ node, score, quotaRatio: q.usageRatio });
+    candidates.push({ node, score, quotaRatio: q.usageRatio, modelProfile });
   }
 
   if (candidates.length === 0) {
@@ -222,6 +320,7 @@ export function selectBestNodeForCard(
 
   candidates.sort((a, b) => b.score - a.score);
   const chosen = candidates[0].node;
+  const chosenModel = candidates[0].modelProfile;
 
   const roleLabels: Record<AgentRole, string> = {
     frontend: '前端开发',
@@ -231,14 +330,20 @@ export function selectBestNodeForCard(
     architect: '架构设计',
     general: '通用研发',
   };
+  const complexityLabels = {
+    complex: '复杂研发',
+    standard: '常规研发',
+    lightweight: '轻量任务',
+  };
 
   const baseReason = failoverFrom
-    ? `原节点「${failoverFrom}」不可用（${failoverReason}），已自动故障转移至「${chosen.name}」`
-    : `按角色【${roleLabels[requiredRole]}】与剩余额度智能匹配至「${chosen.name}」`;
+    ? `原节点「${failoverFrom}」不可用（${failoverReason}），已自动故障转移至「${chosen.name}」[${chosenModel.model} · ${chosenModel.tierLabel}]`
+    : `按【${complexityLabels[complexity]} + ${roleLabels[requiredRole]}】结合模型「${chosenModel.model} (${chosenModel.tierLabel})」与实时可用额度自动匹配至「${chosen.name}」`;
 
   return {
     node: chosen,
     failoverFrom,
+    modelProfile: chosenModel,
     reason: baseReason,
   };
 }
@@ -286,20 +391,43 @@ export function probeAgentNode(nodeId: string): NodeProbeResult {
       if (node.ssh_options?.trim()) {
         sshArgs.push(...node.ssh_options.trim().split(/\s+/));
       }
-      sshArgs.push(node.host, `command -v ${JSON.stringify(binary)} 2>/dev/null || echo "MISSING_BIN"`);
+      const remoteProbeCmd = [
+        `command -v ${JSON.stringify(binary)} 2>/dev/null || echo "MISSING_BIN"`,
+        `echo "---MODEL---"`,
+        `grep -E '"ANTHROPIC_MODEL"|"ANTHROPIC_DEFAULT_SONNET_MODEL"|"model"' ~/.claude/settings.json 2>/dev/null | head -n 4 || true`,
+      ].join('; ');
+      sshArgs.push(node.host, remoteProbeCmd);
       const out = execSync(`ssh ${sshArgs.map(a => JSON.stringify(a)).join(' ')}`, {
         encoding: 'utf8',
         timeout: 7000,
         stdio: 'pipe',
       }).trim();
       const latencyMs = Date.now() - start;
-      if (out.includes('MISSING_BIN') || !out) {
+      const [binPart, modelPart = ''] = out.split('---MODEL---');
+      const binLine = (binPart || '').trim().split('\n')[0] || '';
+      if (binLine.includes('MISSING_BIN') || !binLine) {
         const msg = `SSH 连通成功 (${latencyMs}ms)，但远端未找到命令: ${binary} —— 可到「发现新 Agent」区扫描后远程安装`;
         updateAgentNode(node.id, {
           last_heartbeat_at: new Date().toISOString(),
           last_error: msg,
         });
         return { ok: false, latencyMs, message: msg };
+      }
+      // Extract & cache remote model from ~/.claude/settings.json in the same probe round-trip
+      let detectedRemoteModel: string | null = null;
+      const am = modelPart.match(/"ANTHROPIC_MODEL"\s*:\s*"([^"]+)"/)
+        || modelPart.match(/"ANTHROPIC_DEFAULT_SONNET_MODEL"\s*:\s*"([^"]+)"/)
+        || modelPart.match(/"model"\s*:\s*"([^"]+)"/);
+      if (am?.[1]) {
+        detectedRemoteModel = am[1];
+        const tier = classifyModelTier(detectedRemoteModel, node.executor);
+        saveCachedNodeModel(node.id, {
+          model: detectedRemoteModel,
+          tier,
+          tierLabel: getTierLabel(tier),
+          source: `SSH ${node.host}:~/.claude/settings.json`,
+          detectedAt: new Date().toISOString(),
+        });
       }
       // Evaluate numeric quota assuming the node is back online (unless explicitly disabled)
       const q = checkNodeQuota({ ...node, status: node.status === 'disabled' ? 'disabled' : 'online' });
@@ -312,8 +440,8 @@ export function probeAgentNode(nodeId: string): NodeProbeResult {
       return {
         ok: true,
         latencyMs,
-        binaryPath: out.split('\n')[0],
-        message: `远程 SSH 节点在线 (${latencyMs}ms) · ${out.split('\n')[0]}`,
+        binaryPath: binLine,
+        message: `远程 SSH 节点在线 (${latencyMs}ms) · ${binLine}${detectedRemoteModel ? ` · 模型 ${detectedRemoteModel}` : ''}`,
       };
     } else {
       // Local transport

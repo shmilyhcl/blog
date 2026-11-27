@@ -44,7 +44,7 @@ function formatMarkdown(md) {
 }
 
 // ─── Liquid Glass Layout ─────────────────────────────────────────────────────
-function layout(title, content, isAuthed = false) {
+function layout(title, content, isAuthed = false, isAdminPage = false) {
   return `<!DOCTYPE html>
 <html lang="zh-CN" class="dark">
 <head>
@@ -205,18 +205,14 @@ function layout(title, content, isAuthed = false) {
       </a>
       <div class="flex items-center gap-3 sm:gap-4 text-xs font-medium">
         <a href="/" class="glass-desc hover:text-indigo-500 transition-colors">文章库</a>
-        ${isAuthed ? `
+        ${isAdminPage && isAuthed ? `
           <a href="/admin" class="text-indigo-400 hover:text-indigo-300 transition-colors flex items-center gap-1.5 px-3 py-1.5 rounded-lg glass-pill">
             <i class="fa-solid fa-shield-halved text-xs"></i> 创作后台
           </a>
           <a href="/logout" class="glass-desc hover:text-rose-400 transition-colors" title="退出登录">
             <i class="fa-solid fa-arrow-right-from-bracket"></i>
           </a>
-        ` : `
-          <a href="/login" class="glass-desc hover:text-indigo-500 transition-colors flex items-center gap-1 px-3 py-1.5 rounded-lg glass-pill">
-            <i class="fa-solid fa-lock text-xs text-indigo-400"></i> 管理员登录
-          </a>
-        `}
+        ` : ''}
         <button type="button" onclick="toggleTheme()" id="theme-toggle-btn"
           class="w-8 h-8 rounded-lg glass-pill flex items-center justify-center text-xs transition-transform active:scale-95 cursor-pointer shadow-xs"
           title="切换日间 / 夜间风格">
@@ -236,14 +232,53 @@ function layout(title, content, isAuthed = false) {
       <div class="flex items-center gap-3 text-[11px]">
         <span><i class="fa-solid fa-circle-half-stroke text-indigo-400 mr-1"></i>日夜双模</span>
         <span>·</span>
-        <span><i class="fa-solid fa-box-archive text-amber-400 mr-1"></i>草稿箱系统</span>
+        <span><i class="fa-solid fa-layer-group text-indigo-400 mr-1"></i>分类归档</span>
         <span>·</span>
         <span><i class="fa-solid fa-heart text-rose-400 mr-1"></i>实时互动点赞</span>
       </div>
     </div>
   </footer>
 
+  <div id="blog-toast" class="fixed bottom-6 right-6 z-50 hidden px-4 py-2.5 rounded-xl text-xs font-medium shadow-xl backdrop-blur-md border transition-all"></div>
+
   <script>
+    function getBrowserFingerprint() {
+      try {
+        var cid = localStorage.getItem('blog_fp_id');
+        if (!cid) {
+          cid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+          localStorage.setItem('blog_fp_id', cid);
+        }
+        var raw = [
+          cid,
+          navigator.userAgent || '',
+          navigator.language || '',
+          (screen && screen.width) + 'x' + (screen && screen.height),
+          Intl.DateTimeFormat().resolvedOptions().timeZone || ''
+        ].join('|');
+        var hash = 0;
+        for (var i = 0; i < raw.length; i++) {
+          hash = ((hash << 5) - hash) + raw.charCodeAt(i);
+          hash |= 0;
+        }
+        return 'fp_' + Math.abs(hash).toString(36) + '_' + cid.slice(0, 8);
+      } catch (e) {
+        return 'fp_fallback';
+      }
+    }
+    var _toastTimer = null;
+    function showBlogToast(msg, type) {
+      var el = document.getElementById('blog-toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.className = 'fixed bottom-6 right-6 z-50 px-4 py-2.5 rounded-xl text-xs font-medium shadow-xl backdrop-blur-md border transition-all ' + (
+        type === 'error'
+          ? 'bg-rose-500/90 text-white border-rose-300/50'
+          : 'bg-indigo-600/90 text-white border-indigo-300/50'
+      );
+      if (_toastTimer) clearTimeout(_toastTimer);
+      _toastTimer = setTimeout(function() { el.classList.add('hidden'); }, 3000);
+    }
     function updateThemeUI() {
       const isDark = document.documentElement.classList.contains('dark');
       const icon = document.getElementById('theme-toggle-icon');
@@ -413,7 +448,7 @@ app.get('/', (req, res) => {
   body += '<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono font-semibold bg-indigo-500/10 text-indigo-500 dark:text-indigo-300 border border-indigo-500/30 mb-2 shadow-[0_0_12px_rgba(99,102,241,0.2)]">';
   body += '<span class="w-1.5 h-1.5 rounded-full bg-indigo-500 dark:bg-indigo-400 animate-ping"></span>Liquid Glass UI · 沉浸光感</span>';
   body += '<h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight article-title text-slate-900 dark:text-white">思想流光 · 沉浸交互写作</h1>';
-  body += '<p class="article-summary text-slate-600 dark:text-slate-400 text-sm mt-1">单作者现代博客 · 后台登录 · 草稿箱 · 分类管理 · 实时点赞</p>';
+  body += '<p class="article-summary text-slate-600 dark:text-slate-400 text-sm mt-1">液态玻璃现代博客 · 分类归档 · 日夜双模 · 实时点赞与留言</p>';
   body += '</div></div>';
 
   body += '<form action="/" method="GET" class="relative my-6 max-w-2xl">';
@@ -440,7 +475,7 @@ app.get('/', (req, res) => {
   }
   body += '</div>';
 
-  body += '<script>async function handleLike(e,id){e.preventDefault();e.stopPropagation();try{var r=await fetch("/api/posts/"+id+"/like",{method:"POST"});var d=await r.json();if(d.ok){var c=document.getElementById("like-count-"+id);if(c)c.innerText=d.likes;var b=document.getElementById("like-btn-"+id);if(b){b.classList.add("scale-110");setTimeout(function(){b.classList.remove("scale-110")},200)}}}catch(e){}}</script>';
+  body += '<script>async function handleLike(e,id){e.preventDefault();e.stopPropagation();try{var r=await fetch("/api/posts/"+id+"/like",{method:"POST",headers:{"X-Fingerprint":getBrowserFingerprint()}});var d=await r.json();if(r.status===429){showBlogToast((d.error||"点赞过于频繁")+(d.retryAfter?"（"+d.retryAfter+" 秒后再试）":""),"error");return;}if(d.ok){var c=document.getElementById("like-count-"+id);if(c)c.innerText=d.likes;var b=document.getElementById("like-btn-"+id);if(b){b.classList.add("scale-110");setTimeout(function(){b.classList.remove("scale-110")},200)}showBlogToast("点赞成功 ❤️","info");}else{showBlogToast(d.error||"点赞失败","error");}}catch(e){showBlogToast("网络异常，请重试","error");}}</script>';
 
   res.send(layout('首页', body, isAuthed));
 });
@@ -560,13 +595,25 @@ app.get('/posts/:slug', (req, res) => {
     <script>
       async function handleDetailLike(id) {
         try {
-          const r = await fetch('/api/posts/' + id + '/like', { method: 'POST' });
+          const r = await fetch('/api/posts/' + id + '/like', {
+            method: 'POST',
+            headers: { 'X-Fingerprint': getBrowserFingerprint() }
+          });
           const d = await r.json();
+          if (r.status === 429) {
+            showBlogToast((d.error || '点赞过于频繁') + (d.retryAfter ? '（' + d.retryAfter + ' 秒后再试）' : ''), 'error');
+            return;
+          }
           if (d.ok) {
             const el = document.getElementById('detail-like-count');
             if (el) el.innerText = d.likes;
+            showBlogToast('点赞成功 ❤️', 'info');
+          } else {
+            showBlogToast(d.error || '点赞失败', 'error');
           }
-        } catch {}
+        } catch {
+          showBlogToast('网络异常，请重试', 'error');
+        }
       }
       async function handleComment(e, postId) {
         e.preventDefault();
@@ -578,10 +625,17 @@ app.get('/posts/:slug', (req, res) => {
         try {
           const r = await fetch('/api/posts/' + postId + '/comments', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-Fingerprint': getBrowserFingerprint() },
             body: JSON.stringify({ author_name: author, content })
           });
           const d = await r.json();
+          if (r.status === 429) {
+            const msg = (d.error || '留言过于频繁') + (d.retryAfter ? '（' + d.retryAfter + ' 秒后再试）' : '');
+            errEl.textContent = msg;
+            errEl.classList.remove('hidden');
+            showBlogToast(msg, 'error');
+            return;
+          }
           if (d.ok) {
             document.getElementById('comment-content').value = '';
             alert('留言已提交，审核通过后将显示');
@@ -661,7 +715,7 @@ app.get('/login', (req, res) => {
     </script>
   `;
 
-  res.send(layout('管理员登录', content, false));
+  res.send(layout('管理员登录', content, false, true));
 });
 
 app.get('/logout', (req, res) => {
@@ -968,7 +1022,7 @@ app.get('/admin', requirePageAuth, (req, res) => {
     </script>
   `;
 
-  res.send(layout('创作中心', content, true));
+  res.send(layout('创作中心', content, true, true));
 });
 
 // ─── RSS Feed ────────────────────────────────────────────────────────────────
