@@ -5,6 +5,20 @@ import os from 'os';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import { parseApiKeys, getKeyPoolStatus, resetProviderCooldowns, callUnifiedLlm, extractJsonFromLlm, selectModelForTask, Type } from './src/llm';
+import {
+  getConfiguredAuthToken,
+  isAuthEnabled,
+  isRequestAuthenticated,
+  timingSafeEqualStr,
+  createSessionToken,
+  buildSessionCookieHeader,
+  buildClearSessionCookieHeader,
+  isHttpsRequest,
+  getClientIp,
+  checkLoginRateLimit,
+  recordLoginFailure,
+  resetLoginFailures,
+} from './src/services/authService';
 
 // Load environmental parameters (.env.local takes precedence over .env)
 dotenv.config({ path: '.env.local' });
@@ -115,34 +129,99 @@ import('./src/integrations/larkEventListener').then(({ startLarkEventListener })
 
 
 const app = express();
+// Trust first reverse proxy (Cloudflare Tunnel / Nginx / Caddy / frp) for accurate req.ip & req.secure
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '10mb' }));
 
-// Optional token auth: when AUTH_TOKEN is set, every /api request must carry
-// it via `Authorization: Bearer <token>` or `?token=<token>` (EventSource
-// cannot send headers). /api/status stays public so the bundled UI can
-// detect that a token is required. Leave unset for local single-user use.
-const AUTH_TOKEN = process.env.AUTH_TOKEN || '';
+// Baseline security headers for public-facing deployments
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  next();
+});
+
+// Single-user public access auth (powered by ONE config: AUTH_TOKEN in .env.local).
+// Browser uses signed HttpOnly cookie (`dao_session`); CLI/webhooks use `Authorization: Bearer <AUTH_TOKEN>`.
+const AUTH_TOKEN = getConfiguredAuthToken();
+
+app.get('/api/auth/status', (req, res) => {
+  res.json({
+    authRequired: isAuthEnabled(),
+    authenticated: isRequestAuthenticated(req),
+  });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const secret = getConfiguredAuthToken();
+  if (!secret) {
+    return res.json({ ok: true, authRequired: false });
+  }
+  const ip = getClientIp(req);
+  const limit = checkLoginRateLimit(ip);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSec || 60));
+    return res.status(429).json({
+      ok: false,
+      error: `失败次数过多，请 ${limit.retryAfterSec} 秒后再试`,
+      retryAfterSec: limit.retryAfterSec,
+    });
+  }
+  const password = String(req.body?.password ?? req.body?.token ?? '').trim();
+  if (!password || !timingSafeEqualStr(password, secret)) {
+    recordLoginFailure(ip);
+    const next = checkLoginRateLimit(ip);
+    return res.status(401).json({
+      ok: false,
+      error: next.remaining !== undefined && next.remaining <= 3
+        ? `访问密钥错误（还可尝试 ${next.remaining} 次）`
+        : '访问密钥错误，请重试',
+    });
+  }
+  resetLoginFailures(ip);
+  const ttlDays = req.body?.remember === false ? 1 : 30;
+  const { token, maxAgeSec } = createSessionToken(secret, ttlDays);
+  res.setHeader('Set-Cookie', buildSessionCookieHeader(token, maxAgeSec, isHttpsRequest(req)));
+  return res.json({ ok: true, expiresInDays: ttlDays });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  res.setHeader('Set-Cookie', buildClearSessionCookieHeader(isHttpsRequest(req)));
+  return res.json({ ok: true });
+});
+
 app.use((req, res, next) => {
-  if (!AUTH_TOKEN) return next();
-  if (!req.path.startsWith('/api') || req.path === '/api/status') return next();
-  const provided = (req.headers.authorization || '').replace(/^Bearer\s+/i, '')
-    || (typeof req.query.token === 'string' ? req.query.token : '');
-  if (provided && provided === AUTH_TOKEN) return next();
-  return res.status(401).json({ error: 'Unauthorized: missing or invalid AUTH_TOKEN' });
+  if (!isAuthEnabled()) return next();
+  if (!req.path.startsWith('/api') || req.path === '/api/status' || req.path.startsWith('/api/auth/')) {
+    return next();
+  }
+  if (isRequestAuthenticated(req)) return next();
+  return res.status(401).json({ error: 'Unauthorized: please sign in', authRequired: true });
 });
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 
-// API Route 1: Base Status
+// API Route 1: Base Status (when auth is enabled & caller is unauthenticated, do not leak operational counts)
 app.get('/api/status', (req, res) => {
+  const authReq = isAuthEnabled();
+  const authed = isRequestAuthenticated(req);
+  if (authReq && !authed) {
+    return res.json({
+      dbConnected: true,
+      authRequired: true,
+      authenticated: false,
+    });
+  }
+
   const runs = getRuns();
   const schedules = getCronSchedules();
   const collected = getCollectedItems();
 
   res.json({
     dbConnected: true,
-    authRequired: !!AUTH_TOKEN,
+    authRequired: authReq,
+    authenticated: authed,
     activeRuns: runs.filter(r => r.status === 'running' || r.status === 'awaiting_approval').length,
     // Per-type approval counts so the nav can badge the owning panel
     awaitingClaudeDev: runs.filter(r => r.agentType === 'claude-developer' && r.status === 'awaiting_approval').length,
@@ -1786,7 +1865,7 @@ async function bootstrap() {
   // No default webhook URL is set — users must configure their own.
 
 
-  const isLoopbackHost = HOST === '127.0.0.1' || HOST === 'localhost' || HOST === '::1' || HOST === '::';
+  const isLoopbackHost = HOST === '127.0.0.1' || HOST === 'localhost' || HOST === '::1';
   if (!isLoopbackHost && !AUTH_TOKEN) {
     if (process.env.ALLOW_INSECURE_BIND !== '1') {
       console.error('\n❌ Refusing to start: HOST=' + HOST + ' binds a network-reachable address while AUTH_TOKEN is not set.');

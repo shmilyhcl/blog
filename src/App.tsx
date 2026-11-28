@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useState, useEffect } from 'react';
-import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library, LayoutGrid, ChevronDown, ChevronUp } from 'lucide-react';
+import { Terminal, Shield, FileCode, Cpu, Settings, Database, Activity, RefreshCw, Layers, Server, FolderOpen, BookOpen, Code2, Library, LayoutGrid, ChevronDown, ChevronUp, LogOut } from 'lucide-react';
 import { ToastHost, ConfirmHost } from './components/feedback';
 import ErrorBoundary from './components/ErrorBoundary';
 
@@ -318,6 +318,20 @@ export default function App() {
               <ChevronUp className="w-3.5 h-3.5 text-slate-500" />
               <span className="hidden sm:inline text-[11px] font-medium">收起菜单</span>
             </button>
+
+            {status?.authRequired && (
+              <button
+                onClick={async () => {
+                  try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch {}
+                  window.dispatchEvent(new Event('dao:logout'));
+                }}
+                title="退出登录并锁定控制台"
+                className="flex items-center gap-1 px-2 py-1 bg-white hover:bg-rose-50 text-slate-600 hover:text-rose-700 rounded-lg border border-slate-200 hover:border-rose-200 transition-all cursor-pointer text-xs hover:shadow-sm"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline text-[11px] font-medium">退出</span>
+              </button>
+            )}
           </div>
 
         </div>
