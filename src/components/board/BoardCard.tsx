@@ -434,11 +434,16 @@ export default function BoardCard({ card, onEdit, onDelete, onStatusChange, onIn
           )}
           {card.assigned_node_id && card.assigned_node_id !== 'auto' && (
             <span
-              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 font-medium"
-              title={`指定执行节点: ${card.assigned_node_id}`}
+              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 font-medium max-w-[160px] truncate"
+              title={`执行节点: ${card.assigned_node_id}`}
             >
-              <Cpu className="w-2.5 h-2.5" />
-              <span>{card.assigned_node_id}</span>
+              <Cpu className="w-2.5 h-2.5 shrink-0" />
+              <span className="truncate">{card.assigned_node_id}</span>
+            </span>
+          )}
+          {card.agent_status === 'completed' && card.acceptance_results && card.acceptance_results.length > 0 && card.acceptance_results.every(r => r.passed) && (
+            <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+              ✅ 已达标
             </span>
           )}
           {card.git_branch ? (

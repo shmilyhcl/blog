@@ -108,12 +108,71 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
 
   // Workbench drawer vs modal layout
   const [isDrawer, setIsDrawer] = useState(true);
+  const [detailTab, setDetailTab] = useState<'overview' | 'execution' | 'acceptance' | 'delivery' | 'all'>(
+    () => (autoOpenLogs || card.agent_status === 'awaiting_approval' ? 'execution' : 'overview')
+  );
+
+  useEffect(() => {
+    if (autoOpenLogs || card.agent_status === 'awaiting_approval') {
+      setDetailTab('execution');
+    }
+  }, [autoOpenLogs, card.agent_status]);
 
   // 工程目录与生命周期
   const targetDir = (card as any).run_working_dir || (card as any).execution_target?.cwd || board.working_dir || '';
   const [copiedDir, setCopiedDir] = useState(false);
   const [quickBranchInput, setQuickBranchInput] = useState('');
   const [showQuickBranchInput, setShowQuickBranchInput] = useState(false);
+  const [mergingToMain, setMergingToMain] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+
+  const handleMergeToMain = async () => {
+    if (!card.git_branch) return;
+    const ok = await confirmDialog({
+      title: '合并分支回主干并清理',
+      message: `确定将分支「${card.git_branch}」合并回 main，并清理本地特性分支吗？`,
+      confirmText: '确认合并',
+    });
+    if (!ok) return;
+    setMergingToMain(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/merge-to-main`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deleteBranch: true }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '合并失败');
+      showToast(`已合并回 ${d.baseBranch}${d.deletedBranch ? ' 并清理分支' : ''}`, 'success');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`合并失败: ${e?.message || e}`, 'error');
+    } finally {
+      setMergingToMain(false);
+    }
+  };
+
+  const handleRollbackChanges = async () => {
+    const ok = await confirmDialog({
+      title: '一键安全回滚',
+      message: '将撤销当前未提交修改，或对最新一次提交生成安全的 git revert 回滚提交（可逆）。确定继续？',
+      confirmText: '确认回滚',
+      danger: true,
+    });
+    if (!ok) return;
+    setRollingBack(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/rollback`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '回滚失败');
+      showToast(d.message || '回滚成功', 'success');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`回滚失败: ${e?.message || e}`, 'error');
+    } finally {
+      setRollingBack(false);
+    }
+  };
 
   const handleCopyDir = async () => {
     if (!targetDir) return;
@@ -1522,9 +1581,44 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
           </div>
         )}
 
+        {/* Sticky 4-Tab Bar for Card Details */}
+        <div className="px-4 py-2 border-b border-slate-200 bg-white flex items-center gap-1.5 overflow-x-auto shrink-0">
+          {([
+            { id: 'overview', label: '概览 & 清单', badge: items.length > 0 ? `${doneCount}/${items.length}` : undefined },
+            { id: 'execution', label: '执行 & 审批', badge: agentStatus === 'awaiting_approval' ? '待审批' : agentStatus === 'running' ? '运行中' : undefined, alert: agentStatus === 'awaiting_approval' || agentStatus === 'failed' },
+            { id: 'acceptance', label: '验收 & 用例', badge: (card.acceptance?.length ?? 0) > 0 ? `${(card.acceptance_results || []).filter(r => r.passed).length}/${card.acceptance.length}` : undefined },
+            { id: 'delivery', label: '交付 & 部署', badge: card.git_branch ? 'Git' : undefined },
+            { id: 'all', label: '全部展开' },
+          ] as const).map(t => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setDetailTab(t.id)}
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-all ${
+                detailTab === t.id
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+              }`}
+            >
+              <span>{t.label}</span>
+              {'badge' in t && t.badge && (
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                  detailTab === t.id
+                    ? 'bg-white/25 text-white'
+                    : ('alert' in t && t.alert)
+                    ? 'bg-amber-200 text-amber-900 font-bold'
+                    : 'bg-white text-slate-600'
+                }`}>
+                  {t.badge}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+
         <div className="p-4 flex flex-col gap-3 overflow-y-auto">
           {/* 研发全生命周期与交付验收看板 (Engineering Lifecycle & Delivery Acceptance) */}
-          <div className="p-3.5 bg-gradient-to-r from-slate-50 via-indigo-50/40 to-purple-50/40 border border-slate-200 rounded-xl space-y-2.5 shadow-2xs">
+          <div className={`p-3.5 bg-gradient-to-r from-slate-50 via-indigo-50/40 to-purple-50/40 border border-slate-200 rounded-xl space-y-2.5 shadow-2xs ${(detailTab === 'delivery' || detailTab === 'all') ? '' : 'hidden'}`}>
             <div className="flex items-center justify-between flex-wrap gap-2 pb-2 border-b border-slate-200/80">
               <span className="font-semibold text-slate-800 text-xs flex items-center gap-1.5">
                 <Box className="w-4 h-4 text-indigo-600" />
@@ -1733,6 +1827,26 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                   >
                     <GitPullRequest className="w-3 h-3" />
                     <span>生成 PR</span>
+                  </button>
+                  {card.git_branch && card.git_branch !== 'main' && card.git_branch !== 'master' && (
+                    <button
+                      type="button"
+                      disabled={mergingToMain}
+                      onClick={() => void handleMergeToMain()}
+                      className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 px-2 py-0.5 rounded font-medium disabled:opacity-50 cursor-pointer"
+                      title="将当前特性分支合并回 main 并清理本地分支"
+                    >
+                      {mergingToMain ? '合并中…' : '合并回 main'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={rollingBack}
+                    onClick={() => void handleRollbackChanges()}
+                    className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 px-2 py-0.5 rounded font-medium disabled:opacity-50 cursor-pointer"
+                    title="安全回滚本轮最新提交或未提交改动"
+                  >
+                    {rollingBack ? '回滚中…' : '一键回滚'}
                   </button>
                 </div>
               </div>
@@ -2044,7 +2158,8 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
               </div>
             )}
           </div>
-          {/* 元数据 */}
+          {/* 元数据 + 描述 + 清单 + 评论 (概览 & 清单 Tab) */}
+          <div className={`flex flex-col gap-3 ${(detailTab === 'overview' || detailTab === 'all') ? '' : 'hidden'}`}>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="text-xs text-slate-500">状态</label>
@@ -2369,10 +2484,11 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
           <section className="border-t border-slate-200 pt-3 mt-1">
             <CardCommentsSection boardId={board.id} card={card} />
           </section>
+          </div>
 
-          {/* Agent 区块 */}
-          <section className="border-t border-slate-200 pt-3 mt-1">
-            <div className="flex items-center justify-between mb-2">
+          {/* Agent 执行 / 验收 / 交付区块 */}
+          <section className={`border-t border-slate-200 pt-3 mt-1 ${(detailTab === 'execution' || detailTab === 'acceptance' || detailTab === 'delivery' || detailTab === 'all') ? '' : 'hidden'}`}>
+            <div className={`flex items-center justify-between mb-2 ${(detailTab === 'execution' || detailTab === 'all') ? '' : 'hidden'}`}>
               <h4 className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5 text-indigo-600" />
                 <span>Super-Agent 角色路由与执行节点</span>
@@ -2394,7 +2510,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
 
             {/* 角色标签 + 目标机器 Agent 节点 + Git 分支 + 部署命令 */}
             <div className="bg-indigo-50/40 border border-indigo-100 rounded-lg p-2.5 mb-3 space-y-2">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              <div className={`grid grid-cols-1 md:grid-cols-2 gap-2 ${(detailTab === 'execution' || detailTab === 'all') ? '' : 'hidden'}`}>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-600 mb-0.5">任务角色 (Role)</label>
                   <select
@@ -2444,7 +2560,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              <div className={`grid grid-cols-1 md:grid-cols-2 gap-2 ${(detailTab === 'delivery' || detailTab === 'all') ? '' : 'hidden'}`}>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-600 mb-0.5">关联 Git 分支 (feat/int/main)</label>
                   <input
@@ -2531,7 +2647,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
               )}
 
               {/* Deploy Matrix: per-machine deploy targets */}
-              <div className="mt-2.5 pt-2.5 border-t border-slate-100">
+              <div className={`mt-2.5 pt-2.5 border-t border-slate-100 ${(detailTab === 'delivery' || detailTab === 'all') ? '' : 'hidden'}`}>
                 <div className="flex items-center justify-between flex-wrap gap-1.5 mb-1.5">
                   <label className="block text-[11px] font-medium text-slate-600">
                     部署矩阵 Deploy Targets（验收通过后在对应机器逐台拉取最新并执行）
@@ -2618,7 +2734,8 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
               </div>
             </div>
 
-            {/* AI 拆解与多角色协同拆卡 */}
+            {/* AI 拆解与验收标准 (验收 & 用例 Tab) */}
+            <div className={(detailTab === 'acceptance' || detailTab === 'all') ? '' : 'hidden'}>
             <div className="mb-3 flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <button
@@ -2780,6 +2897,9 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
               </div>
             </div>
 
+            {/* 执行控制、实时日志与审批 (执行 & 审批 Tab) */}
+            </div>
+            <div className={(detailTab === 'execution' || detailTab === 'all') ? '' : 'hidden'}>
             {card.source && card.source !== 'local' && (
               <div className="mb-3 text-[11px] text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-2 py-1">
                 导入自外部数据源{card.external_url ? <> · <a href={card.external_url} target="_blank" rel="noreferrer" className="underline">查看来源</a></> : null}
@@ -2933,6 +3053,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                 </div>
               </div>
             )}
+            </div>
           </section>
         </div>
 
@@ -2966,6 +3087,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
       {showWebviewModal && (
         <WebviewPreviewModal
           initialUrl={serverStatus?.url || (serverStatus?.port ? `http://localhost:${serverStatus.port}` : previewUrl)}
+          boardId={board.id}
           onClose={() => setShowWebviewModal(false)}
         />
       )}

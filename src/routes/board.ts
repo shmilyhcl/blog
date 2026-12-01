@@ -26,6 +26,7 @@ import {
   startDevServer, stopDevServer, restartDevServer,
   getDevServerStatus, getDevServerLogs, clearDevServerLogs,
   subscribeDevServerLogs, detectAvailableScripts, checkDevServerHealth,
+  detectExpectedPort,
 } from '../services/devServerService';
 import {
   runAiCodeReview, getLatestCodeReviewReport, adoptReviewIssueToChecklist,
@@ -1294,6 +1295,111 @@ router.post('/:boardId/repo/git-init', async (req, res) => {
   }
 });
 
+// Merge a card's feature branch into main (or master) and optionally delete the local branch
+router.post('/:boardId/cards/:id/merge-to-main', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card || card.board_id !== req.params.boardId) {
+      return res.status(404).json({ ok: false, error: '卡片不存在' });
+    }
+    const branch = (card.git_branch || '').trim();
+    if (!branch) {
+      return res.status(400).json({ ok: false, error: '该卡片尚未关联 Git 分支' });
+    }
+    if (branch === 'main' || branch === 'master') {
+      return res.status(400).json({ ok: false, error: `当前分支已是主干 (${branch})` });
+    }
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const { withGitTreeLock } = await import('../services/gitTreeMutex');
+    const deleteBranch = req.body?.deleteBranch !== false;
+
+    const result = await withGitTreeLock(workingDir, async () => {
+      const st = await runProjectGitCommand(workingDir, 'status --porcelain');
+      if (st.success && st.stdout.trim()) {
+        await runProjectGitCommand(workingDir, 'add -A');
+        await runProjectGitCommand(workingDir, `commit -m "chore(${card.id}): pre-merge commit"`);
+      }
+      const hasMain = await runProjectGitCommand(workingDir, 'rev-parse --verify main');
+      const baseBranch = hasMain.success ? 'main' : 'master';
+      const co = await runProjectGitCommand(workingDir, `checkout ${baseBranch}`);
+      if (!co.success) {
+        throw new Error(`切换到主干 ${baseBranch} 失败: ${co.stderr || co.stdout}`);
+      }
+      const merge = await runProjectGitCommand(workingDir, `merge --no-ff ${JSON.stringify(branch)} -m ${JSON.stringify(`merge: ${branch} (${card.title})`)}`);
+      if (!merge.success) {
+        await runProjectGitCommand(workingDir, 'merge --abort').catch(() => {});
+        await runProjectGitCommand(workingDir, `checkout ${JSON.stringify(branch)}`).catch(() => {});
+        throw new Error(`合并冲突或失败，已自动中止: ${(merge.stderr || merge.stdout).slice(0, 200)}`);
+      }
+      const shaRes = await runProjectGitCommand(workingDir, 'rev-parse HEAD');
+      let deletedBranch = false;
+      if (deleteBranch) {
+        const del = await runProjectGitCommand(workingDir, `branch -d ${JSON.stringify(branch)}`);
+        deletedBranch = del.success;
+      }
+      return { baseBranch, mergedBranch: branch, deletedBranch, commitSha: shaRes.stdout.trim() };
+    });
+
+    try {
+      addCardComment(
+        card.id,
+        '系统',
+        `🔀 已将分支 \`${result.mergedBranch}\` 合并回 \`${result.baseBranch}\`（${result.commitSha.slice(0, 8)}）${result.deletedBranch ? '，并已清理本地特性分支' : ''}。`
+      );
+    } catch {}
+
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '合并主干失败' });
+  }
+});
+
+// Safe one-click rollback for the latest commit or dirty working-tree changes
+router.post('/:boardId/cards/:id/rollback', async (req, res) => {
+  try {
+    const card = getCard(req.params.id);
+    if (!card || card.board_id !== req.params.boardId) {
+      return res.status(404).json({ ok: false, error: '卡片不存在' });
+    }
+    const workingDir = resolveCardWorkingDir(card, req.params.boardId);
+    const { withGitTreeLock } = await import('../services/gitTreeMutex');
+
+    const result = await withGitTreeLock(workingDir, async () => {
+      const st = await runProjectGitCommand(workingDir, 'status --porcelain');
+      if (st.success && st.stdout.trim()) {
+        await runProjectGitCommand(workingDir, 'checkout -- .');
+        return { mode: 'working_tree', message: '已撤销工作区未提交的跟踪文件改动' };
+      }
+      const headRes = await runProjectGitCommand(workingDir, 'rev-parse HEAD');
+      const revertedSha = headRes.stdout.trim();
+      const rev = await runProjectGitCommand(workingDir, 'revert --no-edit HEAD');
+      if (!rev.success) {
+        await runProjectGitCommand(workingDir, 'revert --abort').catch(() => {});
+        throw new Error(`回滚失败（可能存在合并提交或冲突）: ${(rev.stderr || rev.stdout).slice(0, 200)}`);
+      }
+      const newHead = await runProjectGitCommand(workingDir, 'rev-parse HEAD');
+      return {
+        mode: 'revert_commit',
+        revertedSha,
+        commitSha: newHead.stdout.trim(),
+        message: `已安全回滚提交 ${revertedSha.slice(0, 8)}（生成回滚提交 ${newHead.stdout.trim().slice(0, 8)}）`,
+      };
+    });
+
+    try {
+      addCardComment(
+        card.id,
+        '系统',
+        `⏪ 代码回滚：${result.message}`
+      );
+    } catch {}
+
+    res.json({ ok: true, ...result });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '回滚失败' });
+  }
+});
+
 // ─── Local Dev Server & Process Management ────────────────────────────────
 
 router.get('/:boardId/dev-server', (req, res) => {
@@ -1381,6 +1487,80 @@ router.get('/:boardId/dev-server/stream', (req, res) => {
     clearInterval(ping);
     unsubscribe();
   });
+});
+
+// Same-origin reverse proxy for remote/ngrok preview of the board's local DevServer
+router.use('/:boardId/preview', async (req, res) => {
+  try {
+    const boardId = req.params.boardId;
+    const workingDir = resolveBoardWorkingDir(boardId);
+    const st = getDevServerStatus(boardId, workingDir);
+    const port = st.port || detectExpectedPort(workingDir, st.command || 'npm run dev') || 4001;
+    const orchestratorPort = Number(process.env.PORT) || 3000;
+    if (port === orchestratorPort) {
+      return res.status(400).send('不能将编排器自身端口作为预览代理目标');
+    }
+
+    const subPath = req.url && req.url.startsWith('/') ? req.url : `/${req.url || ''}`;
+    const targetUrl = `http://127.0.0.1:${port}${subPath}`;
+
+    const fwdHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (!v) continue;
+      const lower = k.toLowerCase();
+      if (['host', 'connection', 'content-length', 'accept-encoding', 'cookie', 'authorization'].includes(lower)) continue;
+      fwdHeaders[k] = Array.isArray(v) ? v.join(', ') : String(v);
+    }
+
+    const hasBody = !['GET', 'HEAD'].includes(req.method.toUpperCase());
+    let body: any = undefined;
+    if (hasBody && req.body !== undefined) {
+      body = typeof req.body === 'string' || Buffer.isBuffer(req.body) ? req.body : JSON.stringify(req.body);
+      if (!fwdHeaders['content-type']) fwdHeaders['content-type'] = 'application/json';
+    }
+
+    const upstream = await fetch(targetUrl, {
+      method: req.method,
+      headers: fwdHeaders,
+      body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const prefix = `/api/boards/${encodeURIComponent(boardId)}/preview`;
+    upstream.headers.forEach((val, key) => {
+      const lower = key.toLowerCase();
+      if (['transfer-encoding', 'content-encoding', 'content-length', 'connection'].includes(lower)) return;
+      if (lower === 'location' && val.startsWith('/')) {
+        res.setHeader('Location', `${prefix}${val}`);
+        return;
+      }
+      res.setHeader(key, val);
+    });
+
+    const contentType = upstream.headers.get('content-type') || '';
+    res.status(upstream.status);
+
+    if (contentType.includes('text/html')) {
+      let html = await upstream.text();
+      // Rewrite root-relative links & fetch/form paths so SSR pages & client fetches work under /preview/
+      html = html
+        .replace(/(href|src|action)=(["'])\/(?!\/)/gi, `$1=$2${prefix}/`)
+        .replace(/fetch\(\s*(["'])\/(?!\/)/g, `fetch($1${prefix}/`);
+      return res.send(html);
+    }
+
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    return res.send(buf);
+  } catch (e: any) {
+    return res.status(502).send(`
+      <div style="font-family:sans-serif;padding:32px;text-align:center;color:#475569">
+        <h3 style="color:#e11d48">本地预览服务未就绪</h3>
+        <p style="font-size:13px">${String(e?.message || e)}</p>
+        <p style="font-size:12px;color:#94a3b8">请先在看板按 D 启动本地服务，或等待服务端口就绪后刷新。</p>
+      </div>
+    `);
+  }
 });
 
 // ─── AI Code Review Gate ──────────────────────────────────────────────────

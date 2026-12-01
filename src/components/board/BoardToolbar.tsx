@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown, Archive, Download, Upload, Link2 } from 'lucide-react';
+import { Plus, Search, X, SlidersHorizontal, RefreshCw, FolderGit, ChevronDown, Archive, Download, Upload, Link2, BellRing } from 'lucide-react';
 import type { Board, BoardAgentType } from '../../types';
 import { showToast } from '../feedback';
 
@@ -9,9 +9,10 @@ export interface Filter {
   priority: string;
   tags: string;
   source?: string;
+  needsActionOnly?: boolean;
 }
 
-export const EMPTY_FILTER: Filter = { query: '', status: '', priority: '', tags: '', source: '' };
+export const EMPTY_FILTER: Filter = { query: '', status: '', priority: '', tags: '', source: '', needsActionOnly: false };
 
 interface Props {
   board: Board;
@@ -25,6 +26,8 @@ interface Props {
   searchInputRef?: React.Ref<HTMLInputElement>;
   /** 筛选生效时显示的匹配计数 */
   resultCount?: { shown: number; total: number };
+  /** 待审批 / 待验收 / 失败的卡片总数 */
+  needsDecisionCount?: number;
   onSyncSources?: () => void;
   isSyncingSources?: boolean;
   lastSyncedText?: string | null;
@@ -45,7 +48,7 @@ const AGENT_LABELS: Record<BoardAgentType, { emoji: string; name: string }> = {
 
 export default function BoardToolbar({
   board, onAddCard, onRenameBoard, onChangeAgent, filter, onFilterChange,
-  newCardInputRef, newCardButtonRef, searchInputRef, resultCount,
+  newCardInputRef, newCardButtonRef, searchInputRef, resultCount, needsDecisionCount = 0,
   onSyncSources, isSyncingSources, lastSyncedText, larkListenerStatus,
   onOpenSources, sourcesAlert,
   isImmersive, onToggleImmersive, onOpenArchiveTrash, onImportBoard
@@ -81,7 +84,7 @@ export default function BoardToolbar({
   };
   const localFilter = filter ?? EMPTY_FILTER;
   const setFilter = onFilterChange ?? (() => {});
-  const hasFilter = Boolean(localFilter.query || localFilter.status || localFilter.priority || localFilter.tags || localFilter.source);
+  const hasFilter = Boolean(localFilter.query || localFilter.status || localFilter.priority || localFilter.tags || localFilter.source || localFilter.needsActionOnly);
 
   const commitTitle = () => {
     if (titleDraft.trim() && titleDraft !== board.title) {
@@ -262,6 +265,32 @@ export default function BoardToolbar({
         >
           <Upload className="w-3.5 h-3.5 text-slate-500" />
           <span className="hidden md:inline">导入</span>
+        </button>
+
+        {/* Needs Decision Quick Filter */}
+        <button
+          type="button"
+          onClick={() => setFilter({ ...localFilter, needsActionOnly: !localFilter.needsActionOnly })}
+          className={`h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border transition-all font-medium whitespace-nowrap shadow-xs cursor-pointer ${
+            localFilter.needsActionOnly
+              ? 'border-amber-500 bg-amber-500 text-white shadow-amber-200'
+              : needsDecisionCount > 0
+              ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+          }`}
+          title="仅看需要你审批、验收或处理的卡片（待审批 / 待验收 / 失败 / 待澄清）"
+        >
+          <BellRing className={`w-3.5 h-3.5 ${needsDecisionCount > 0 && !localFilter.needsActionOnly ? 'text-amber-600 animate-pulse' : ''}`} />
+          <span className="hidden lg:inline">待我决策</span>
+          <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold ${
+            localFilter.needsActionOnly
+              ? 'bg-white/25 text-white'
+              : needsDecisionCount > 0
+              ? 'bg-amber-200/80 text-amber-900'
+              : 'bg-slate-100 text-slate-500'
+          }`}>
+            {needsDecisionCount}
+          </span>
         </button>
 
         {/* Filter Toggle */}

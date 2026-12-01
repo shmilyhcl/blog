@@ -7,6 +7,7 @@ import { showToast } from '../feedback';
 
 interface Props {
   initialUrl?: string;
+  boardId?: string;
   onClose: () => void;
 }
 
@@ -19,18 +20,36 @@ const DEVICE_SPECS: Record<DeviceMode, { name: string; width: string; height: st
   tablet: { name: 'iPad (768x1024)', width: '768px', height: '900px' },
 };
 
-export default function WebviewPreviewModal({ initialUrl = 'http://localhost:4001', onClose }: Props) {
-  const [url, setUrl] = useState(initialUrl);
-  const [inputUrl, setInputUrl] = useState(initialUrl);
+function resolveEffectivePreviewUrl(rawUrl: string, boardId?: string): { effectiveUrl: string; isProxied: boolean } {
+  if (typeof window === 'undefined' || !boardId) return { effectiveUrl: rawUrl, isProxied: false };
+  const host = window.location.hostname;
+  const isLocalClient = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const pointsToLoopback = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(rawUrl);
+  if (!isLocalClient && pointsToLoopback) {
+    return {
+      effectiveUrl: `${window.location.origin}/api/boards/${encodeURIComponent(boardId)}/preview/`,
+      isProxied: true,
+    };
+  }
+  return { effectiveUrl: rawUrl, isProxied: false };
+}
+
+export default function WebviewPreviewModal({ initialUrl = 'http://localhost:4001', boardId, onClose }: Props) {
+  const initialResolved = resolveEffectivePreviewUrl(initialUrl, boardId);
+  const [url, setUrl] = useState(initialResolved.effectiveUrl);
+  const [inputUrl, setInputUrl] = useState(initialResolved.effectiveUrl);
+  const [isProxied, setIsProxied] = useState(initialResolved.isProxied);
   const [deviceMode, setDeviceMode] = useState<DeviceMode>('responsive');
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [copied, setCopied] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
-    setUrl(initialUrl);
-    setInputUrl(initialUrl);
-  }, [initialUrl]);
+    const next = resolveEffectivePreviewUrl(initialUrl, boardId);
+    setUrl(next.effectiveUrl);
+    setInputUrl(next.effectiveUrl);
+    setIsProxied(next.isProxied);
+  }, [initialUrl, boardId]);
 
   const isSelf = typeof window !== 'undefined' && (
     url === window.location.origin ||
@@ -90,6 +109,11 @@ export default function WebviewPreviewModal({ initialUrl = 'http://localhost:400
             <div className="hidden sm:flex items-center gap-1.5 ml-2 text-xs font-semibold text-slate-700">
               <Globe className="w-4 h-4 text-indigo-600" />
               <span>本地服务实时预览</span>
+              {isProxied && (
+                <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200 font-medium">
+                  公网同源穿透
+                </span>
+              )}
             </div>
           </div>
 

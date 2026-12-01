@@ -1,4 +1,4 @@
-import React, { useCallback, useState, useMemo, useEffect, useRef } from 'react';
+import React, { lazy, Suspense, useCallback, useState, useMemo, useEffect, useRef } from 'react';
 import { Cpu, Server, ShieldAlert, Settings2, ArrowUpRight, QrCode } from 'lucide-react';
 import { useBoards } from './hooks/useBoards';
 import { useCards } from './hooks/useCards';
@@ -10,24 +10,27 @@ import BoardCanvas from './BoardCanvas';
 import BoardColumnView from './BoardColumnView';
 import SprintSidebar from './SprintSidebar';
 import SprintTimeline from './SprintTimeline';
-import CardDetailModal from './CardDetailModal';
-import BoardChatDrawer from './BoardChatDrawer';
-import SourcesModal from './SourcesModal';
-import ShortcutsHelp from './ShortcutsHelp';
-import ProjectRepoModal from './ProjectRepoModal';
-import DevServerModal, { type DevServerStatus } from './DevServerModal';
-import WebviewPreviewModal from './WebviewPreviewModal';
-import ReleaseApprovalModal from './ReleaseApprovalModal';
-import TrendingHubModal from './TrendingHubModal';
-import ArchiveTrashModal from './ArchiveTrashModal';
+import { type DevServerStatus } from './DevServerModal';
 import { ROLE_META, type AgentNodeWithQuota } from './fleetMeta';
-import BoardAgentBindingModal from './BoardAgentBindingModal';
-import ProjectMemoryModal from './ProjectMemoryModal';
 import BoardActivityBar from './BoardActivityBar';
 import ErrorBoundary from '../ErrorBoundary';
 import { showToast } from '../feedback';
 import { pickDefaultSprintId } from './sprintHelpers';
 import type { BoardAgentType, Card, CardStatus } from '../../types';
+
+// Code-split heavy modals & drawers so initial board load stays fast
+const CardDetailModal = lazy(() => import('./CardDetailModal'));
+const BoardChatDrawer = lazy(() => import('./BoardChatDrawer'));
+const SourcesModal = lazy(() => import('./SourcesModal'));
+const ShortcutsHelp = lazy(() => import('./ShortcutsHelp'));
+const ProjectRepoModal = lazy(() => import('./ProjectRepoModal'));
+const DevServerModal = lazy(() => import('./DevServerModal'));
+const WebviewPreviewModal = lazy(() => import('./WebviewPreviewModal'));
+const ReleaseApprovalModal = lazy(() => import('./ReleaseApprovalModal'));
+const TrendingHubModal = lazy(() => import('./TrendingHubModal'));
+const ArchiveTrashModal = lazy(() => import('./ArchiveTrashModal'));
+const BoardAgentBindingModal = lazy(() => import('./BoardAgentBindingModal'));
+const ProjectMemoryModal = lazy(() => import('./ProjectMemoryModal'));
 
 interface Props {
   isImmersive?: boolean;
@@ -145,19 +148,25 @@ export default function BoardWorkspace({ isImmersive, onToggleImmersive }: Props
   }, [activeBoardId]);
 
   useEffect(() => {
-    loadLarkStatus();
-    loadDevServerStatus();
-    loadAgentNodes();
-    checkSourcesHealth();
-    const t = setInterval(loadLarkStatus, 15000);
-    const dt = setInterval(loadDevServerStatus, 5000);
-    const nt = setInterval(loadAgentNodes, 8000);
-    const st = setInterval(checkSourcesHealth, 10000);
+    const runAll = () => {
+      loadLarkStatus();
+      loadDevServerStatus();
+      loadAgentNodes();
+      checkSourcesHealth();
+    };
+    runAll();
+    const t = setInterval(() => { if (!document.hidden) loadLarkStatus(); }, 15000);
+    const dt = setInterval(() => { if (!document.hidden) loadDevServerStatus(); }, 5000);
+    const nt = setInterval(() => { if (!document.hidden) loadAgentNodes(); }, 8000);
+    const st = setInterval(() => { if (!document.hidden) checkSourcesHealth(); }, 10000);
+    const onVisible = () => { if (!document.hidden) runAll(); };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       clearInterval(t);
       clearInterval(dt);
       clearInterval(nt);
       clearInterval(st);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [loadLarkStatus, loadDevServerStatus, loadAgentNodes, checkSourcesHealth]);
 
@@ -388,6 +397,15 @@ function generateRandomCardTitle(count: number): string {
     setFilter(EMPTY_FILTER);
   }, [activeBoardId]);
 
+  const needsDecisionCount = useMemo(() => {
+    return cards.filter(c =>
+      c.agent_status === 'awaiting_approval' ||
+      c.agent_status === 'failed' ||
+      c.status === 'review' ||
+      c.clarify_state === 'waiting'
+    ).length;
+  }, [cards]);
+
   const filteredCards = useMemo(() => {
     const q = filter.query.trim().toLowerCase();
     const tagFilter = filter.tags
@@ -396,6 +414,14 @@ function generateRandomCardTitle(count: number): string {
       .filter(Boolean);
     return cards.filter(c => {
       if (selectedSprintId !== null && c.sprint_id !== selectedSprintId) return false;
+      if (filter.needsActionOnly) {
+        const needsAction =
+          c.agent_status === 'awaiting_approval' ||
+          c.agent_status === 'failed' ||
+          c.status === 'review' ||
+          c.clarify_state === 'waiting';
+        if (!needsAction) return false;
+      }
       if (q && !c.title.toLowerCase().includes(q)) return false;
       if (filter.status && c.status !== filter.status) return false;
       if (filter.priority !== '' && c.priority !== Number(filter.priority)) return false;
@@ -421,7 +447,7 @@ function generateRandomCardTitle(count: number): string {
   }, [cards, selectedSprintId, filter]);
 
   const isFiltered = selectedSprintId !== null
-    || Boolean(filter.query.trim() || filter.status || filter.priority !== '' || filter.tags.trim() || filter.source);
+    || Boolean(filter.query.trim() || filter.status || filter.priority !== '' || filter.tags.trim() || filter.source || filter.needsActionOnly);
 
 
   // Keyboard shortcuts
@@ -560,6 +586,7 @@ function generateRandomCardTitle(count: number): string {
         newCardButtonRef={newCardButtonRef}
         searchInputRef={searchInputRef}
         resultCount={{ shown: filteredCards.length, total: cards.length }}
+        needsDecisionCount={needsDecisionCount}
         onSyncSources={handleSyncAllSources}
         isSyncingSources={isSyncingSources}
         lastSyncedText={lastSyncedText}
@@ -776,8 +803,9 @@ function generateRandomCardTitle(count: number): string {
           />
         )}
       </div>
-      {editingCard && activeBoard && (
-        <CardDetailModal
+      <Suspense fallback={null}>
+        {editingCard && activeBoard && (
+          <CardDetailModal
           card={editingCard}
           autoOpenLogs={editingOpenLogs}
           board={activeBoard}
@@ -865,6 +893,7 @@ function generateRandomCardTitle(count: number): string {
       {showWebviewModal && (
         <WebviewPreviewModal
           initialUrl={devServerStatus?.url || 'http://localhost:4001'}
+          boardId={activeBoard?.id}
           onClose={() => setShowWebviewModal(false)}
         />
       )}
@@ -886,6 +915,7 @@ function generateRandomCardTitle(count: number): string {
         </ErrorBoundary>
       )}
       <BoardChatDrawer boardId={activeBoard?.id ?? null} />
+      </Suspense>
     </div>
   );
 }
