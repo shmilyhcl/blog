@@ -104,7 +104,7 @@ export default function ProjectMemoryModal({ board, onClose }: Props) {
       const r = await fetch(`/api/boards/${board.id}/memory/bootstrap`, { method: 'POST' });
       const d = await r.json();
       if (!r.ok || d.ok === false) throw new Error(d.error || '生成失败');
-      showToast('✅ 已生成/同步 .ai-knowledge 设计、实现与流程文档，并初始化项目记忆', 'success');
+      showToast('✅ 已生成/同步 .knowledge 设计、实现与流程文档，并初始化项目记忆', 'success');
       await load();
     } catch (e: any) {
       showToast(`生成失败: ${e?.message || e}`, 'error');
@@ -158,7 +158,7 @@ export default function ProjectMemoryModal({ board, onClose }: Props) {
               onClick={() => void bootstrapDocs()}
               disabled={bootstrapping}
               className="text-[11px] px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 font-medium flex items-center gap-1 cursor-pointer"
-              title="扫描当前工作目录，自动生成/同步 .ai-knowledge（架构、实现方案、基础流程）并初始化决策账本"
+              title="扫描当前工作目录，自动生成/同步 .knowledge（架构、实现方案、基础流程）并初始化决策账本"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>{bootstrapping ? '生成中…' : '生成/同步设计文档'}</span>
@@ -281,7 +281,7 @@ export default function ProjectMemoryModal({ board, onClose }: Props) {
                 </div>
                 {!data.knowledgeDocs || data.knowledgeDocs.length === 0 ? (
                   <p className="text-[11px] text-slate-400">
-                    暂无本地设计文档——点击右上角「生成/同步设计文档」即可自动生成 <code>.ai-knowledge/README.md</code>、<code>architecture.md</code>、<code>workflows.md</code>，后续新任务派发会自动带上。
+                    暂无本地设计文档——点击右上角「生成/同步设计文档」即可自动生成 <code>.knowledge/README.md</code>、<code>architecture.md</code>、<code>workflows.md</code>，后续新任务派发会自动带上。
                   </p>
                 ) : (
                   <div className="space-y-1.5">

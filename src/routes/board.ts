@@ -1796,13 +1796,13 @@ router.get('/:boardId/memory', (req, res) => {
 
     const knowledgeDocs: Array<{ name: string; source: 'ai-knowledge' | 'docs'; preview: string }> = [];
     if (workingDir) {
-      const kDir = path.join(workingDir, '.ai-knowledge');
+      const kDir = path.join(workingDir, '.knowledge');
       for (const fname of ['README.md', 'architecture.md', 'workflows.md']) {
         const fp = path.join(kDir, fname);
         if (fs.existsSync(fp)) {
           try {
             const raw = fs.readFileSync(fp, 'utf8').trim();
-            if (raw) knowledgeDocs.push({ name: `.ai-knowledge/${fname}`, source: 'ai-knowledge', preview: raw.slice(0, 1200) });
+            if (raw) knowledgeDocs.push({ name: `.knowledge/${fname}`, source: 'ai-knowledge', preview: raw.slice(0, 1200) });
           } catch { /* ignore */ }
         }
       }
@@ -1870,7 +1870,7 @@ router.post('/:boardId/memory/bootstrap', async (req, res) => {
         } catch { /* ignore */ }
       }
       if (seedDecisions.length === 0) {
-        seedDecisions.push(`项目 ${board.title} 已初始化本地知识库（.ai-knowledge/README.md、architecture.md、workflows.md）`);
+        seedDecisions.push(`项目 ${board.title} 已初始化本地知识库（.knowledge/README.md、architecture.md、workflows.md）`);
       }
       cm.appendMemoryLedger(workingDir, 'bootstrap', { decisions: seedDecisions, lessons: [] });
     }
