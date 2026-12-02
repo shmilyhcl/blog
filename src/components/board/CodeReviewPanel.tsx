@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import {
   ShieldCheck, AlertTriangle, AlertCircle, Info, Sparkles,
-  CheckCircle2, PlusCircle, Check, RotateCw, FileCode, ChevronDown, ChevronRight
+  CheckCircle2, PlusCircle, Check, RotateCw, FileCode, ChevronDown, ChevronRight, Send
 } from 'lucide-react';
 import { showToast } from '../feedback';
 
@@ -42,6 +42,7 @@ interface Props {
   onRefreshReview: () => Promise<void>;
   isReviewing?: boolean;
   onIssueAdopted?: () => void;
+  onSendIssuesToAgent?: (issues: CodeReviewIssue[]) => Promise<void> | void;
 }
 
 export default function CodeReviewPanel({
@@ -51,8 +52,10 @@ export default function CodeReviewPanel({
   onRefreshReview,
   isReviewing = false,
   onIssueAdopted,
+  onSendIssuesToAgent,
 }: Props) {
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
+  const [sendingToAgent, setSendingToAgent] = useState(false);
   const [expandedIssueIds, setExpandedIssueIds] = useState<Set<string>>(new Set());
 
   const toggleExpand = (id: string) => {
@@ -168,7 +171,28 @@ export default function CodeReviewPanel({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 sm:self-center">
+        <div className="flex items-center gap-2 sm:self-center flex-wrap">
+          {onSendIssuesToAgent && report.issues.some((i) => i.severity !== 'suggestion') && (
+            <button
+              type="button"
+              disabled={sendingToAgent}
+              onClick={async () => {
+                const targets = report.issues.filter((i) => i.severity !== 'suggestion');
+                if (targets.length === 0) return;
+                setSendingToAgent(true);
+                try {
+                  await onSendIssuesToAgent(targets);
+                } finally {
+                  setSendingToAgent(false);
+                }
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-medium rounded-lg shadow-sm transition-all cursor-pointer whitespace-nowrap"
+              title="将所有阻断与警告问题打包写入卡片评论并打回 Agent 修正重派"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{sendingToAgent ? '回派中...' : `回派阻断/警告 (${report.issues.filter((i) => i.severity !== 'suggestion').length})`}</span>
+            </button>
+          )}
           <button
             onClick={onRefreshReview}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg border border-slate-200 shadow-sm transition-all cursor-pointer whitespace-nowrap"
@@ -270,6 +294,25 @@ export default function CodeReviewPanel({
 
                   {cardId && (
                     <div className="flex items-center gap-1.5 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+                      {onSendIssuesToAgent && (
+                        <button
+                          type="button"
+                          disabled={sendingToAgent}
+                          onClick={async () => {
+                            setSendingToAgent(true);
+                            try {
+                              await onSendIssuesToAgent([issue]);
+                            } finally {
+                              setSendingToAgent(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-xs px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg border border-rose-200 font-medium transition-colors cursor-pointer disabled:opacity-50"
+                          title="将此条问题写入评论并打回 Agent 修正"
+                        >
+                          <Send className="w-3 h-3" />
+                          <span>回派</span>
+                        </button>
+                      )}
                       {issue.adopted ? (
                         <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200 font-medium">
                           <Check className="w-3 h-3" />

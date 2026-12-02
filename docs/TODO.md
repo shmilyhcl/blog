@@ -39,7 +39,7 @@
 
 ## P1 体验增强（低成本、日常感知强）
 
-- [ ] **结算自动补提交的仓库边界（2026-11-21 实证 bug）**：卡片 workingDir 兜底到 agent-projects（在编排器仓库内部）时，`ensureCleanWorktreeCommitted` 的 `git add -A` 会向上吞掉**编排器仓库自身**的未提交改动（实证：`bc98969` 把当时工作区的 llm.ts 修复卷进了卡片自动提交）。修法方向：auto-commit 前校验 `git rev-parse --show-toplevel` === workingDir（workingDir 必须自身是独立仓库根），否则跳过并注记；顺带审视该路径对敏感文件的暴露面
+- [x] **结算自动补提交的仓库边界（2026-11-21 实证 bug）**（已修复）：`verifyGitRepoRootBoundary` 在 `ensureCleanWorktreeCommitted` 前校验 `git rev-parse --show-toplevel === workingDir`（必须自身是独立仓库根），否则跳过 `git add -A` 并记日志。
 - [x] **`.env.example` 补 `FEISHU_APP_TOKEN` / `LARK_ACCESS_TOKEN`**（2026-11-17）：飞书评论回流通道①的配置入口已入示例
 - [ ] **review 场景主动节流**：免费档 ~1 RPM 下「拆解 + 验收 + 评审」连环调用仍会排队等 429 退避；给 review 类调用加每分钟 ≤N 次的主动限速（预防优于退避）
 - [ ] **卡片模板**：同类任务（修 bug / 加小功能）反复建卡；把 E1 验收模板库推广为卡片级模板（描述 + checklist + verify_command 一键套用）

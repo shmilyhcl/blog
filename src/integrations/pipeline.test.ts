@@ -347,3 +347,31 @@ describe('auto PR on acceptance (settleDispatchedCard)', () => {
     expect(notify!.lines.join('\n')).toContain('自动创建失败');
   });
 });
+
+describe('verifyGitRepoRootBoundary', () => {
+  it('allows auto-commit when workingDir matches git rev-parse --show-toplevel', async () => {
+    const res = await pipeline.verifyGitRepoRootBoundary('/tmp/proj-a', async () => ({
+      success: true,
+      stdout: '/tmp/proj-a\n',
+    }));
+    expect(res.allowed).toBe(true);
+  });
+
+  it('blocks auto-commit when workingDir is a subdirectory inside an outer repo', async () => {
+    const res = await pipeline.verifyGitRepoRootBoundary('/tmp/orchestrator/agent-projects/sub', async () => ({
+      success: true,
+      stdout: '/tmp/orchestrator\n',
+    }));
+    expect(res.allowed).toBe(false);
+    expect(res.reason).toContain('非独立仓库根');
+  });
+
+  it('blocks auto-commit when workingDir is not a git repo', async () => {
+    const res = await pipeline.verifyGitRepoRootBoundary('/tmp/plain-dir', async () => ({
+      success: false,
+      stdout: '',
+      stderr: 'not a git repository',
+    }));
+    expect(res.allowed).toBe(false);
+  });
+});

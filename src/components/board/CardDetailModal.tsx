@@ -12,7 +12,7 @@ import type { Board, Card, Sprint, AgentRole } from '../../types';
 import { ROLE_META, type AgentNodeWithQuota } from './fleetMeta';
 import { useCardDispatch } from './hooks/useCardDispatch';
 import { useCardChecklist } from './hooks/useCardChecklist';
-import CodeReviewPanel, { type CodeReviewReport } from './CodeReviewPanel';
+import CodeReviewPanel, { type CodeReviewReport, type CodeReviewIssue } from './CodeReviewPanel';
 import PullRequestModal from './PullRequestModal';
 import LarkBroadcastModal from './LarkBroadcastModal';
 import DevServerModal, { type DevServerStatus } from './DevServerModal';
@@ -567,6 +567,145 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [copiedDiff, setCopiedDiff] = useState(false);
   const [currentBranch, setCurrentBranch] = useState<string>('');
   const [branchLoading, setBranchLoading] = useState(false);
+  const [diffAnnotations, setDiffAnnotations] = useState<Array<{
+    id: string;
+    idx: number;
+    file: string;
+    lineNum?: number;
+    code: string;
+    comment: string;
+  }>>([]);
+  const [annotatingIdx, setAnnotatingIdx] = useState<number | null>(null);
+  const [annotationDraft, setAnnotationDraft] = useState('');
+  const [sendingAnnotations, setSendingAnnotations] = useState(false);
+
+  const parseDiffLines = useCallback((diffText: string) => {
+    const lines = diffText.split('\n');
+    let currentFile = '';
+    let newLine = 0;
+    return lines.map((raw, idx) => {
+      let kind: 'add' | 'del' | 'hunk' | 'meta' | 'ctx' = 'ctx';
+      let lineNum: number | undefined;
+      if (raw.startsWith('diff --git ')) {
+        const m = raw.match(/\s+b\/(.+)$/);
+        if (m) currentFile = m[1];
+        kind = 'meta';
+      } else if (raw.startsWith('+++ b/')) {
+        currentFile = raw.slice(6);
+        kind = 'meta';
+      } else if (raw.startsWith('--- ') || raw.startsWith('index ') || raw.startsWith('commit ')) {
+        kind = 'meta';
+      } else if (raw.startsWith('@@')) {
+        const m = raw.match(/\+(\d+)/);
+        newLine = m ? parseInt(m[1], 10) : 1;
+        kind = 'hunk';
+      } else if (raw.startsWith('+')) {
+        kind = 'add';
+        lineNum = newLine++;
+      } else if (raw.startsWith('-')) {
+        kind = 'del';
+      } else {
+        kind = 'ctx';
+        lineNum = newLine++;
+      }
+      return { idx, raw, file: currentFile || 'diff', lineNum, kind };
+    });
+  }, []);
+
+  const submitDiffAnnotations = async (redispatch: boolean) => {
+    if (diffAnnotations.length === 0) return;
+    if (redispatch) {
+      const ok = await confirmDialog({
+        title: '打包 Diff 批注并驳回重派',
+        message: `将把 ${diffAnnotations.length} 条行级代码批注写入卡片评论，并将卡片打回 todo 重新派发给 Agent 修正。`,
+        confirmText: '回派修正',
+      });
+      if (!ok) return;
+    }
+    setSendingAnnotations(true);
+    try {
+      const markdown = [
+        '### 代码 Diff 行级审查批注（请逐条修正）',
+        ...diffAnnotations.map((a, i) => [
+          `${i + 1}. **\`${a.file}${a.lineNum ? `:${a.lineNum}` : ''}\`**`,
+          `   - 代码: \`${a.code.trim().slice(0, 140)}\``,
+          `   - 批注: ${a.comment}`,
+        ].join('\n')),
+      ].join('\n');
+
+      const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ author: '用户', content: markdown }),
+      });
+      if (!r.ok) throw new Error('写入批注评论失败');
+
+      if (redispatch) {
+        const summary = diffAnnotations.map(a => `${a.file}${a.lineNum ? `:${a.lineNum}` : ''} (${a.comment})`).join('；');
+        await onSave({
+          status: 'todo',
+          agent_status: 'idle',
+          agent_summary: `Diff 行级审查驳回（${diffAnnotations.length} 处）：请对照评论逐条修正`,
+          acceptance_results: [
+            ...(Array.isArray(card.acceptance_results) ? card.acceptance_results : []),
+            { criterion: `Diff 行级审查修正 (${diffAnnotations.length} 处)`, passed: false, reason: summary.slice(0, 300) },
+          ],
+        });
+        await dispatch(executor, workingDirDraft || null, assignedNodeId);
+        showToast(`已将 ${diffAnnotations.length} 条 Diff 批注回派给 Agent 修正`, 'success');
+      } else {
+        showToast(`已将 ${diffAnnotations.length} 条 Diff 批注写入卡片评论`, 'success');
+      }
+      setDiffAnnotations([]);
+      setAnnotatingIdx(null);
+      setAnnotationDraft('');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`提交批注失败: ${e?.message || e}`, 'error');
+    } finally {
+      setSendingAnnotations(false);
+    }
+  };
+
+  const handleSendReviewIssuesToAgent = async (issues: CodeReviewIssue[]) => {
+    if (issues.length === 0) return;
+    const ok = await confirmDialog({
+      title: '将 AI 审查问题回派 Agent',
+      message: `将把选中的 ${issues.length} 条代码审查问题写入评论，并将卡片打回 todo 重新派发修正。`,
+      confirmText: '回派修正',
+    });
+    if (!ok) return;
+    try {
+      const markdown = [
+        '### AI Code Review 问题回派（请逐条修正）',
+        ...issues.map((iss, i) => [
+          `${i + 1}. **[${iss.severity.toUpperCase()}] \`${iss.file}${iss.line ? `:${iss.line}` : ''}\` — ${iss.title}**`,
+          `   - 问题: ${iss.description}`,
+          iss.suggestion ? `   - 建议: ${iss.suggestion}` : '',
+        ].filter(Boolean).join('\n')),
+      ].join('\n');
+
+      await fetch(`/api/boards/${board.id}/cards/${card.id}/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ author: 'CodeReview', content: markdown }),
+      });
+      await onSave({
+        status: 'todo',
+        agent_status: 'idle',
+        agent_summary: `Code Review 回派修正（${issues.length} 项）`,
+        acceptance_results: [
+          ...(Array.isArray(card.acceptance_results) ? card.acceptance_results : []),
+          { criterion: `Code Review 修正 (${issues.length} 项)`, passed: false, reason: issues.map(i => i.title).join('；').slice(0, 300) },
+        ],
+      });
+      await dispatch(executor, workingDirDraft || null, assignedNodeId);
+      showToast(`已回派 ${issues.length} 条审查问题给 Agent 修正`, 'success');
+      onRefreshBoard?.();
+    } catch (e: any) {
+      showToast(`回派失败: ${e?.message || e}`, 'error');
+    }
+  };
 
   const loadGitBranch = useCallback(async () => {
     try {
@@ -1442,6 +1581,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
               report={reviewReport}
               onRefreshReview={() => loadCardCodeReview(true)}
               isReviewing={reviewLoading}
+              onSendIssuesToAgent={handleSendReviewIssuesToAgent}
             />
           </div>
         )}
@@ -1508,24 +1648,165 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
                 <span>分析 Git 代码改动中…</span>
               </div>
             ) : diffData?.diff ? (
-              <div className="bg-slate-950 border border-slate-800 rounded p-2.5 font-mono text-[11px] max-h-60 overflow-auto leading-relaxed select-text">
-                {diffData.diff.split('\n').map((line, idx) => {
-                  let lineClass = 'text-slate-300';
-                  if (line.startsWith('+') && !line.startsWith('+++')) {
-                    lineClass = 'text-emerald-400 bg-emerald-950/40 px-1 rounded-xs';
-                  } else if (line.startsWith('-') && !line.startsWith('---')) {
-                    lineClass = 'text-rose-400 bg-rose-950/40 px-1 rounded-xs';
-                  } else if (line.startsWith('@@')) {
-                    lineClass = 'text-indigo-400 font-semibold bg-indigo-950/50 px-1 my-0.5 block rounded-xs';
-                  } else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('commit ')) {
-                    lineClass = 'text-amber-300/80 font-bold';
-                  }
-                  return (
-                    <div key={idx} className={`${lineClass} whitespace-pre-wrap break-all`}>
-                      {line || ' '}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>悬停代码行点击 <code className="text-amber-300">+ 批注</code> 可添加行级审查意见</span>
+                  {diffAnnotations.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-amber-300 font-medium">已批注 {diffAnnotations.length} 处</span>
+                      <button
+                        type="button"
+                        onClick={() => setDiffAnnotations([])}
+                        className="text-slate-400 hover:text-slate-200 underline cursor-pointer"
+                      >
+                        清空
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sendingAnnotations}
+                        onClick={() => void submitDiffAnnotations(false)}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer disabled:opacity-50"
+                      >
+                        仅存评论
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sendingAnnotations}
+                        onClick={() => void submitDiffAnnotations(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>{sendingAnnotations ? '回派中...' : '打包批注并驳回重派'}</span>
+                      </button>
                     </div>
-                  );
-                })}
+                  )}
+                </div>
+
+                <div className="bg-slate-950 border border-slate-800 rounded p-2 font-mono text-[11px] max-h-72 overflow-auto leading-relaxed select-text">
+                  {parseDiffLines(diffData.diff).map((item) => {
+                    let lineClass = 'text-slate-300';
+                    if (item.kind === 'add') {
+                      lineClass = 'text-emerald-400 bg-emerald-950/40';
+                    } else if (item.kind === 'del') {
+                      lineClass = 'text-rose-400 bg-rose-950/40';
+                    } else if (item.kind === 'hunk') {
+                      lineClass = 'text-indigo-400 font-semibold bg-indigo-950/50 my-0.5';
+                    } else if (item.kind === 'meta') {
+                      lineClass = 'text-amber-300/80 font-bold';
+                    }
+                    const canAnnotate = item.kind === 'add' || item.kind === 'del' || item.kind === 'ctx';
+                    const lineAnns = diffAnnotations.filter(a => a.idx === item.idx);
+                    const isEditing = annotatingIdx === item.idx;
+
+                    return (
+                      <div key={item.idx}>
+                        <div className={`group flex items-start justify-between gap-2 px-1 rounded-xs hover:bg-slate-800/50 ${lineClass}`}>
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <span className="w-8 shrink-0 text-right text-[10px] text-slate-600 select-none">
+                              {item.lineNum ?? ''}
+                            </span>
+                            <span className="whitespace-pre-wrap break-all flex-1">
+                              {item.raw || ' '}
+                            </span>
+                          </div>
+                          {canAnnotate && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAnnotatingIdx(isEditing ? null : item.idx);
+                                setAnnotationDraft('');
+                              }}
+                              className="opacity-0 group-hover:opacity-100 shrink-0 text-[10px] px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 border border-amber-500/30 transition-opacity cursor-pointer"
+                            >
+                              + 批注
+                            </button>
+                          )}
+                        </div>
+
+                        {lineAnns.map(ann => (
+                          <div key={ann.id} className="ml-9 my-1 px-2.5 py-1.5 rounded bg-amber-950/60 border border-amber-600/40 text-amber-100 flex items-start justify-between gap-2 text-[11px]">
+                            <div>
+                              <span className="text-[10px] text-amber-400 font-semibold mr-1.5">
+                                [{ann.file}{ann.lineNum ? `:${ann.lineNum}` : ''}]
+                              </span>
+                              <span>{ann.comment}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setDiffAnnotations(prev => prev.filter(x => x.id !== ann.id))}
+                              className="text-amber-400 hover:text-amber-200 shrink-0 cursor-pointer"
+                              title="删除此批注"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))}
+
+                        {isEditing && (
+                          <div className="ml-9 my-1 p-2 rounded bg-slate-900 border border-indigo-500/50 flex items-center gap-2">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={annotationDraft}
+                              onChange={e => setAnnotationDraft(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter' && annotationDraft.trim()) {
+                                  setDiffAnnotations(prev => [
+                                    ...prev,
+                                    {
+                                      id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                      idx: item.idx,
+                                      file: item.file,
+                                      lineNum: item.lineNum,
+                                      code: item.raw,
+                                      comment: annotationDraft.trim(),
+                                    },
+                                  ]);
+                                  setAnnotatingIdx(null);
+                                  setAnnotationDraft('');
+                                } else if (e.key === 'Escape') {
+                                  setAnnotatingIdx(null);
+                                }
+                              }}
+                              placeholder={`针对 ${item.file}${item.lineNum ? `:${item.lineNum}` : ''} 输入修改意见，回车保存…`}
+                              className="flex-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-indigo-400"
+                            />
+                            <button
+                              type="button"
+                              disabled={!annotationDraft.trim()}
+                              onClick={() => {
+                                if (!annotationDraft.trim()) return;
+                                setDiffAnnotations(prev => [
+                                  ...prev,
+                                  {
+                                    id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                    idx: item.idx,
+                                    file: item.file,
+                                    lineNum: item.lineNum,
+                                    code: item.raw,
+                                    comment: annotationDraft.trim(),
+                                  },
+                                ]);
+                                setAnnotatingIdx(null);
+                                setAnnotationDraft('');
+                              }}
+                              className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[10px] font-medium cursor-pointer"
+                            >
+                              添加
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAnnotatingIdx(null)}
+                              className="px-1.5 py-1 text-slate-400 hover:text-slate-200 text-[10px] cursor-pointer"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             ) : (
               <div className="text-slate-400 italic py-2">暂无代码改动</div>
@@ -3088,6 +3369,20 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
         <WebviewPreviewModal
           initialUrl={serverStatus?.url || (serverStatus?.port ? `http://localhost:${serverStatus.port}` : previewUrl)}
           boardId={board.id}
+          onSendToAgent={async (snippet) => {
+            try {
+              const r = await fetch(`/api/boards/${board.id}/cards/${card.id}/comments`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ author: '用户', content: snippet }),
+              });
+              if (!r.ok) throw new Error('写入评论失败');
+              showToast('已将拾取元素写入卡片评论，Agent 下轮执行将自动参考', 'success');
+              onRefreshBoard?.();
+            } catch (e: any) {
+              showToast(`写入失败: ${e?.message || e}`, 'error');
+            }
+          }}
           onClose={() => setShowWebviewModal(false)}
         />
       )}

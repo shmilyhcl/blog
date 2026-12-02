@@ -1,14 +1,25 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import {
   X, RotateCw, ExternalLink, Smartphone, Tablet, Monitor,
-  Maximize2, Minimize2, Copy, Check, Globe
+  Maximize2, Minimize2, Copy, Check, Globe, Crosshair, Send
 } from 'lucide-react';
 import { showToast } from '../feedback';
 
 interface Props {
   initialUrl?: string;
   boardId?: string;
+  onSendToAgent?: (snippet: string) => void;
   onClose: () => void;
+}
+
+interface PickedElementInfo {
+  selector: string;
+  tag: string;
+  text: string;
+  rect: string;
+  styles: Record<string, string>;
+  html: string;
+  markdown: string;
 }
 
 type DeviceMode = 'responsive' | 'mobile-sm' | 'mobile-lg' | 'tablet';
@@ -34,7 +45,7 @@ function resolveEffectivePreviewUrl(rawUrl: string, boardId?: string): { effecti
   return { effectiveUrl: rawUrl, isProxied: false };
 }
 
-export default function WebviewPreviewModal({ initialUrl = 'http://localhost:4001', boardId, onClose }: Props) {
+export default function WebviewPreviewModal({ initialUrl = 'http://localhost:4001', boardId, onSendToAgent, onClose }: Props) {
   const initialResolved = resolveEffectivePreviewUrl(initialUrl, boardId);
   const [url, setUrl] = useState(initialResolved.effectiveUrl);
   const [inputUrl, setInputUrl] = useState(initialResolved.effectiveUrl);
@@ -42,6 +53,9 @@ export default function WebviewPreviewModal({ initialUrl = 'http://localhost:400
   const [deviceMode, setDeviceMode] = useState<DeviceMode>('responsive');
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [designMode, setDesignMode] = useState(false);
+  const [pickedElement, setPickedElement] = useState<PickedElementInfo | null>(null);
+  const [iframeLoadTick, setIframeLoadTick] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
@@ -50,6 +64,159 @@ export default function WebviewPreviewModal({ initialUrl = 'http://localhost:400
     setInputUrl(next.effectiveUrl);
     setIsProxied(next.isProxied);
   }, [initialUrl, boardId]);
+
+  const buildSelector = (el: Element): string => {
+    const parts: string[] = [];
+    let cur: Element | null = el;
+    while (cur && cur.nodeType === 1 && parts.length < 4) {
+      let part = cur.tagName.toLowerCase();
+      if (cur.id) {
+        part += `#${cur.id}`;
+        parts.unshift(part);
+        break;
+      }
+      const cls = typeof cur.className === 'string'
+        ? cur.className.trim().split(/\s+/).filter(c => c && !c.startsWith('__orca')).slice(0, 2)
+        : [];
+      if (cls.length > 0) part += `.${cls.join('.')}`;
+      parts.unshift(part);
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ');
+  };
+
+  const toggleDesignMode = useCallback(() => {
+    setDesignMode(prev => {
+      const next = !prev;
+      if (next && boardId && typeof window !== 'undefined') {
+        const pointsToLoopback = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url);
+        if (pointsToLoopback && !url.startsWith(window.location.origin)) {
+          const proxied = `${window.location.origin}/api/boards/${encodeURIComponent(boardId)}/preview/`;
+          setUrl(proxied);
+          setInputUrl(proxied);
+          setIsProxied(true);
+          showToast('已自动切换为同源代理以启用元素拾取', 'info');
+        }
+      }
+      return next;
+    });
+  }, [boardId, url]);
+
+  useEffect(() => {
+    if (!designMode) return;
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+
+    let doc: Document | null = null;
+    try {
+      doc = iframe.contentDocument;
+    } catch {
+      doc = null;
+    }
+
+    if (!doc || !doc.body) {
+      showToast('当前预览页非同源或尚未加载完成，无法拾取 DOM 元素', 'info');
+      return;
+    }
+
+    const overlay = doc.createElement('div');
+    overlay.id = '__orca_design_overlay';
+    overlay.style.cssText = [
+      'position: fixed',
+      'pointer-events: none',
+      'z-index: 2147483647',
+      'border: 2px solid #6366f1',
+      'background: rgba(99, 102, 241, 0.12)',
+      'border-radius: 3px',
+      'transition: all 60ms ease-out',
+      'display: none',
+    ].join(';');
+
+    const label = doc.createElement('div');
+    label.style.cssText = [
+      'position: absolute',
+      'top: -20px',
+      'left: -2px',
+      'background: #4f46e5',
+      'color: #fff',
+      'font: 600 10px/16px ui-monospace, monospace',
+      'padding: 1px 6px',
+      'border-radius: 3px',
+      'white-space: nowrap',
+      'max-width: 280px',
+      'overflow: hidden',
+      'text-overflow: ellipsis',
+    ].join(';');
+    overlay.appendChild(label);
+    doc.body.appendChild(overlay);
+
+    const prevCursor = doc.body.style.cursor;
+    doc.body.style.cursor = 'crosshair';
+
+    const onMouseMove = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (!target || target === overlay || overlay.contains(target) || target === doc?.documentElement || target === doc?.body) {
+        overlay.style.display = 'none';
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      overlay.style.display = 'block';
+      overlay.style.top = `${rect.top}px`;
+      overlay.style.left = `${rect.left}px`;
+      overlay.style.width = `${rect.width}px`;
+      overlay.style.height = `${rect.height}px`;
+      label.textContent = `${target.tagName.toLowerCase()}${target.id ? `#${target.id}` : ''} (${Math.round(rect.width)}×${Math.round(rect.height)})`;
+    };
+
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (!target || target === overlay || overlay.contains(target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const win = doc?.defaultView;
+      const cs = win ? win.getComputedStyle(target) : null;
+      const rect = target.getBoundingClientRect();
+      const selector = buildSelector(target);
+      const tag = target.tagName.toLowerCase();
+      const text = (target.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+      const styles: Record<string, string> = cs
+        ? {
+            display: cs.display,
+            color: cs.color,
+            backgroundColor: cs.backgroundColor,
+            fontSize: cs.fontSize,
+            padding: cs.padding,
+            margin: cs.margin,
+            borderRadius: cs.borderRadius,
+          }
+        : {};
+      const html = (target.outerHTML || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+      const rectStr = `${Math.round(rect.width)}×${Math.round(rect.height)}`;
+      const markdown = [
+        `### 页面元素拾取 (${tag})`,
+        `- **Selector**: \`${selector}\``,
+        `- **尺寸**: \`${rectStr}\``,
+        text ? `- **文本**: ${text}` : '',
+        cs ? `- **关键样式**: \`font-size: ${styles.fontSize}; color: ${styles.color}; background: ${styles.backgroundColor}; padding: ${styles.padding}; border-radius: ${styles.borderRadius}\`` : '',
+        `- **HTML**:\n\`\`\`html\n${html}\n\`\`\``,
+      ].filter(Boolean).join('\n');
+
+      setPickedElement({ selector, tag, text, rect: rectStr, styles, html, markdown });
+      setDesignMode(false);
+      showToast(`已拾取元素 ${selector}`, 'success');
+    };
+
+    doc.addEventListener('mousemove', onMouseMove, true);
+    doc.addEventListener('click', onClick, true);
+
+    return () => {
+      doc?.removeEventListener('mousemove', onMouseMove, true);
+      doc?.removeEventListener('click', onClick, true);
+      if (doc?.body) doc.body.style.cursor = prevCursor;
+      overlay.remove();
+    };
+  }, [designMode, iframeLoadTick]);
 
   const isSelf = typeof window !== 'undefined' && (
     url === window.location.origin ||
@@ -166,6 +333,21 @@ export default function WebviewPreviewModal({ initialUrl = 'http://localhost:400
               </button>
             </div>
 
+            {/* Design Mode Element Picker */}
+            <button
+              type="button"
+              onClick={toggleDesignMode}
+              className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                designMode
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-slate-200/80 text-slate-700 hover:bg-slate-200'
+              }`}
+              title="Design Mode：点击预览页面中的元素，自动提取选择器、样式与 HTML 给 Agent"
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">{designMode ? '拾取中...' : '拾取元素'}</span>
+            </button>
+
             {/* External link */}
             <a
               href={url}
@@ -241,11 +423,70 @@ export default function WebviewPreviewModal({ initialUrl = 'http://localhost:400
               ref={iframeRef}
               src={url}
               title="Dev Server Live Preview"
+              onLoad={() => setIframeLoadTick(t => t + 1)}
               className="w-full h-full border-none bg-white"
               sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals"
             />
           </div>
         </div>
+
+        {/* Picked Element Drawer */}
+        {pickedElement && (
+          <div className="px-4 py-2.5 bg-indigo-50/90 border-t border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="px-1.5 py-0.5 rounded bg-indigo-600 text-white font-mono text-[10px] font-semibold">
+                  {pickedElement.tag}
+                </span>
+                <code className="font-mono text-[11px] text-indigo-950 font-semibold truncate">
+                  {pickedElement.selector}
+                </code>
+                <span className="text-[10px] text-indigo-600 font-mono">({pickedElement.rect})</span>
+              </div>
+              {pickedElement.text && (
+                <p className="text-[11px] text-slate-600 truncate">文本: {pickedElement.text}</p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(pickedElement.markdown);
+                    showToast('已复制元素上下文到剪贴板，可直接粘贴给 Agent', 'success');
+                  } catch {
+                    showToast('复制失败', 'error');
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100 font-medium cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>复制给 Agent</span>
+              </button>
+              {onSendToAgent && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSendToAgent(pickedElement.markdown);
+                    onClose();
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium shadow-xs cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>写入卡片评论并关闭</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setPickedElement(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                title="收起"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Footer info */}
         <div className="px-4 py-1.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-500">

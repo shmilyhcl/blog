@@ -32,6 +32,19 @@ function formatTokenCount(n: number): string {
   return String(Math.round(n));
 }
 
+function formatResetCountdown(iso?: string | null): string | null {
+  if (!iso) return null;
+  const targetMs = new Date(iso).getTime();
+  if (!Number.isFinite(targetMs)) return null;
+  const diffMs = targetMs - Date.now();
+  if (diffMs <= 0) return '已到重置点';
+  const totalMin = Math.ceil(diffMs / 60_000);
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hours > 0) return `${hours}h${mins > 0 ? `${mins}m` : ''}后重置`;
+  return `${mins}m后重置`;
+}
+
 /** Sync one node's real usage (multi-agent native ledger / ccusage / fleet runs). */
 async function syncUsage(id: string, name: string, onDone: () => void) {
   try {
@@ -1190,32 +1203,49 @@ export default function AgentFleetPanel() {
                     </span>
                   </div>
 
-                  {node.live_quota && (
-                    <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] text-slate-500 bg-slate-50 border border-slate-200/70 rounded-lg px-2.5 py-1">
-                      <span className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-medium text-slate-700">📊 {node.live_quota.source}</span>
-                        {node.live_quota.model && (
-                          <code className="px-1 py-0.2 rounded bg-white border border-slate-200 text-indigo-700 font-mono">
-                            {node.live_quota.model}
-                          </code>
-                        )}
-                        {node.live_quota.rateLimitPercent != null && (
-                          <span className={`px-1.5 py-0.2 rounded font-semibold ${
-                            node.live_quota.rateLimitPercent >= 90
-                              ? 'bg-rose-100 text-rose-700'
-                              : node.live_quota.rateLimitPercent >= 70
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-emerald-100 text-emerald-700'
-                          }`}>
-                            {node.live_quota.rateLimitWindow || '官方窗口'} {node.live_quota.rateLimitPercent}%
-                          </span>
-                        )}
-                      </span>
-                      <span className="text-slate-400 font-mono">
-                        同步于 {new Date(node.live_quota.syncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
-                      </span>
-                    </div>
-                  )}
+                  {node.live_quota && (() => {
+                    const resetCountdown = formatResetCountdown(node.live_quota.rateLimitResetAt);
+                    const isNearLimit = isExhausted || (node.live_quota.rateLimitPercent ?? 0) >= 90;
+                    const fallbackNode = isNearLimit
+                      ? nodes.find(c => c.id !== node.id && c.status === 'online' && c.quota_allowed !== false)
+                      : undefined;
+                    return (
+                      <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] text-slate-500 bg-slate-50 border border-slate-200/70 rounded-lg px-2.5 py-1">
+                        <span className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-medium text-slate-700">📊 {node.live_quota.source}</span>
+                          {node.live_quota.model && (
+                            <code className="px-1 py-0.2 rounded bg-white border border-slate-200 text-indigo-700 font-mono">
+                              {node.live_quota.model}
+                            </code>
+                          )}
+                          {node.live_quota.rateLimitPercent != null && (
+                            <span className={`px-1.5 py-0.2 rounded font-semibold ${
+                              node.live_quota.rateLimitPercent >= 90
+                                ? 'bg-rose-100 text-rose-700'
+                                : node.live_quota.rateLimitPercent >= 70
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-emerald-100 text-emerald-700'
+                            }`}>
+                              {node.live_quota.rateLimitWindow || '官方窗口'} {node.live_quota.rateLimitPercent}%
+                            </span>
+                          )}
+                          {resetCountdown && (
+                            <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80 font-medium">
+                              ⏳ {resetCountdown}
+                            </span>
+                          )}
+                          {fallbackNode && (
+                            <span className="px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80 font-medium">
+                              ↪ 可用备机: {fallbackNode.name}
+                            </span>
+                          )}
+                        </span>
+                        <span className="text-slate-400 font-mono">
+                          同步于 {new Date(node.live_quota.syncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      </div>
+                    );
+                  })()}
 
                   <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
                     <div

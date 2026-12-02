@@ -532,20 +532,60 @@ export async function generateDeliveryReport(cardId: string, runId?: string | nu
  * failover node) continues from the branch, not from this machine's tree.
  * Best-effort: failures are logged to the run but never break settlement.
  */
+/**
+ * P1 仓库边界校验：只有当 workingDir 自身就是独立 Git 仓库（或独立 git worktree）根路径时，
+ * 才允许执行结算前 `git add -A` 自动提交；若 workingDir 只是父仓库（例如编排器主仓库）的子目录，
+ * 则必须跳过，防止误把宿主仓库的未提交改动卷入卡片提交。
+ */
+export async function verifyGitRepoRootBoundary(
+  workingDir: string,
+  gitRunner: (dir: string, cmd: string) => Promise<{ success: boolean; stdout: string; stderr?: string }> = runProjectGitCommand,
+): Promise<{ allowed: boolean; repoRoot?: string; reason?: string }> {
+  let targetReal: string;
+  try {
+    targetReal = fs.realpathSync(path.resolve(workingDir));
+  } catch {
+    targetReal = path.resolve(workingDir);
+  }
+  const topLevel = await gitRunner(workingDir, 'rev-parse --show-toplevel');
+  if (!topLevel.success || !topLevel.stdout.trim()) {
+    return { allowed: false, reason: 'workingDir 不是有效的 Git 仓库' };
+  }
+  let repoRootReal: string;
+  try {
+    repoRootReal = fs.realpathSync(path.resolve(topLevel.stdout.trim()));
+  } catch {
+    repoRootReal = path.resolve(topLevel.stdout.trim());
+  }
+  if (repoRootReal !== targetReal) {
+    return {
+      allowed: false,
+      repoRoot: repoRootReal,
+      reason: `workingDir (${targetReal}) 属于上级仓库 (${repoRootReal}) 的子目录，非独立仓库根`,
+    };
+  }
+  return { allowed: true, repoRoot: repoRootReal };
+}
+
 async function ensureCleanWorktreeCommitted(card: Card, runId: string, workingDir?: string | null): Promise<void> {
   if (!workingDir) return;
   try {
-    const { runProjectGitCommand } = await import('../projectTooling');
     const { withGitTreeLock } = await import('../services/gitTreeMutex');
-    const status = await withGitTreeLock(workingDir, () => runProjectGitCommand(workingDir, 'status --porcelain'));
-    if (!status.success || !status.stdout.trim()) return;
-
     const log = (message: string, isSafe = true) => createLog({
       id: Math.random().toString(36).substring(2, 9),
       runId, sender: 'system', message,
       isSafe, requiresApproval: false, isApproved: true,
       timestamp: new Date().toISOString(),
     });
+
+    const boundary = await withGitTreeLock(workingDir, () => verifyGitRepoRootBoundary(workingDir, runProjectGitCommand));
+    if (!boundary.allowed) {
+      log(`⚠️ 跳过结算前自动提交：${boundary.reason}，避免误提交宿主仓库改动。`);
+      return;
+    }
+
+    const status = await withGitTreeLock(workingDir, () => runProjectGitCommand(workingDir, 'status --porcelain'));
+    if (!status.success || !status.stdout.trim()) return;
 
     const fileCount = status.stdout.trim().split('\n').length;
     log(`🧹 结算前发现 ${fileCount} 个未提交文件，自动提交并推送，保证跨机接力不丢代码。`);
