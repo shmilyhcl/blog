@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -17,6 +17,7 @@ import PullRequestModal from './PullRequestModal';
 import LarkBroadcastModal from './LarkBroadcastModal';
 import DevServerModal, { type DevServerStatus } from './DevServerModal';
 import WebviewPreviewModal from './WebviewPreviewModal';
+const CardTerminalModal = lazy(() => import('./CardTerminalModal'));
 import CardCommentsSection from './CardCommentsSection';
 import ApprovalPreviewCard from '../ApprovalPreviewCard';
 import { confirmDialog, showToast } from '../feedback';
@@ -196,6 +197,7 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
   const [serverLoading, setServerLoading] = useState(false);
   const [showDevServerModal, setShowDevServerModal] = useState(false);
   const [showWebviewModal, setShowWebviewModal] = useState(false);
+  const [showTerminalModal, setShowTerminalModal] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string>('http://localhost:4001');
 
   const fetchDevServerStatus = useCallback(async () => {
@@ -1424,6 +1426,15 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
           >
             <GitCompare className="w-3.5 h-3.5 text-indigo-600" />
             <span>代码变更 (Diff)</span>
+          </button>
+
+          <button
+            onClick={() => setShowTerminalModal(true)}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded border bg-slate-900 border-slate-700 text-emerald-300 hover:bg-slate-800 font-medium transition-colors shadow-xs cursor-pointer"
+            title="打开交互式 Web PTY 终端，自动进入卡片工作目录 / worktree"
+          >
+            <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+            <span>终端接管</span>
           </button>
 
           <button
@@ -3385,6 +3396,17 @@ export default function CardDetailModal({ card, board, sprints, allCards, autoOp
           }}
           onClose={() => setShowWebviewModal(false)}
         />
+      )}
+      {showTerminalModal && (
+        <Suspense fallback={null}>
+          <CardTerminalModal
+            boardId={board.id}
+            cardId={card.id}
+            cardTitle={card.title}
+            workingDir={targetDir || undefined}
+            onClose={() => setShowTerminalModal(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

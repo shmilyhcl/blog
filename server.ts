@@ -1879,14 +1879,25 @@ async function bootstrap() {
     console.warn('⚠️  ==============================================================\n');
   }
 
-  app.listen(PORT, HOST, () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`Server launched successfully at http://${HOST}:${PORT}`);
   });
+
+  try {
+    const { attachTerminalWebSocket } = await import('./src/services/ptyTerminalService');
+    attachTerminalWebSocket(httpServer);
+  } catch (err: any) {
+    console.warn('[Server] Web PTY terminal attach skipped:', err?.message || err);
+  }
 }
 
-// Graceful shutdown: Clean up child processes (e.g. dev servers) on exit signals
+// Graceful shutdown: Clean up child processes (e.g. dev servers & PTY sessions) on exit signals
 const gracefulShutdown = async (signal: string) => {
   console.log(`\n[Server] Received ${signal}, cleaning up background processes...`);
+  try {
+    const { closeAllPtySessions } = await import('./src/services/ptyTerminalService');
+    closeAllPtySessions();
+  } catch { /* ignore */ }
   try {
     const { stopAllDevServers } = await import('./src/services/devServerService');
     await stopAllDevServers();
