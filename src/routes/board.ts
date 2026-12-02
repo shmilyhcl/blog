@@ -12,7 +12,7 @@ import {
   addCronSchedule, getCronSchedules, deleteCronSchedule, listAcceptanceHistory,
   getRun, getLogs, updateCardAgent, addCardComment, setSetting,
 } from '../db/sqlite';
-import { buildTargetGoal, extractErrorMessage } from '../services/boardDispatch';
+import { buildTargetGoal, compressTargetGoalIfNeeded, extractErrorMessage } from '../services/boardDispatch';
 import { boardDispatchQueue, QueuedDispatchItem } from '../services/boardDispatchQueue';
 import { settleDispatchedCard, generateDeliveryReport } from '../integrations/pipeline';
 import { pushChecklistToSource, syncAllBoardSources, pushCardUpdateToSource } from '../integrations/taskSources';
@@ -642,6 +642,28 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
     } catch { /* best effort */ }
   }
 
+  // Cold-start enrichment: when a fresh Agent starts on a card/project with sparse
+  // local context (< 600 chars memory & no prior task-context), feed top-3 hits from
+  // the external/global knowledge base so it doesn't start blind.
+  if ((!memoryBlock || memoryBlock.length < 600) && !taskContext) {
+    try {
+      const { queryExternalKnowledge, formatKnowledgeBlock } = await import('../integrations/externalKnowledge');
+      const kbQuery = `${card.title}\n${card.description || ''}`.trim().slice(0, 600);
+      const kb = await Promise.race([
+        queryExternalKnowledge(kbQuery, 3),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+      ]);
+      if (kb) {
+        const kbBlock = formatKnowledgeBlock(kb);
+        if (kbBlock && kbBlock.trim()) {
+          memoryBlock = [memoryBlock, `【知识库冷启动上下文（项目前情稀疏，自动检索注入）】\n${kbBlock.trim()}`]
+            .filter(Boolean)
+            .join('\n\n');
+        }
+      }
+    } catch { /* best effort — never block dispatch */ }
+  }
+
   // Super-Agent Integration Orchestrator: merging upstream feature branches
   // into the integration branch is deterministic git work done in CODE before
   // the QA/Deploy agent starts. Conflicts block dispatch and surface for a
@@ -672,7 +694,7 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
     integrationNote = mergeOutcome.notes;
   }
 
-  const targetGoal = buildTargetGoal({
+  const rawTargetGoal = buildTargetGoal({
     ...card,
     checklist,
     upstream_branches: upstreamBranches.length > 0 ? upstreamBranches : null,
@@ -684,6 +706,23 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
     // is silently lost; the prompt keeps a truncation marker pointing here.
     spill.push({ label, content });
   });
+
+  const compressThreshold = Number(getSetting('dispatch_compress_threshold', '7500'));
+  const compressRes = await compressTargetGoalIfNeeded(rawTargetGoal, {
+    thresholdChars: Number.isFinite(compressThreshold) ? compressThreshold : 7500,
+  });
+  const targetGoal = compressRes.goal;
+  if (compressRes.compressed) {
+    try {
+      const savedPct = Math.round((1 - compressRes.finalChars / compressRes.originalChars) * 100);
+      addCardComment(
+        card.id,
+        '开发助手',
+        `🗜️ 派发前上下文压缩：${compressRes.originalChars} → ${compressRes.finalChars} 字符（压缩 ${savedPct}%）`,
+        'system'
+      );
+    } catch { /* best effort */ }
+  }
 
   if (spill.length > 0) {
     try {

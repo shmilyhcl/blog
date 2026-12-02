@@ -48,6 +48,26 @@ function budgetSection(
   return `${kept}\n[...${label}超出预算已截断，完整内容已外置到卡片评论]`;
 }
 
+/**
+ * Head + tail trimming for L1 task-context.md: keeps initial requirements/decisions
+ * AND the latest round memories, folding stale middle rounds instead of dropping the tail.
+ */
+function budgetTaskContext(
+  text: string,
+  maxChars: number,
+  onSpill?: (label: string, content: string) => void
+): string {
+  const clean = (text || '').trim();
+  if (!clean) return '';
+  if (clean.length <= maxChars) return clean;
+  const headBudget = Math.floor(maxChars * 0.42);
+  const tailBudget = Math.floor(maxChars * 0.52);
+  const head = clean.slice(0, headBudget);
+  const tail = clean.slice(clean.length - tailBudget);
+  try { onSpill?.('任务记忆', clean); } catch { /* best effort */ }
+  return `${head}\n\n[...中间早期轮次记忆已折叠，完整内容已外置到卡片评论...]\n\n${tail}`;
+}
+
 export function buildTargetGoal(card: {
   title: string;
   description: string | null;
@@ -82,12 +102,23 @@ export function buildTargetGoal(card: {
     parts.push(budgetSection('需求描述', card.description, BUDGET.description, onSpill));
   }
 
-  // Decomposed todo list — the agent should work through these.
-  const todos = (card.checklist || []).map(i => i.title).filter(Boolean);
-  if (todos.length > 0) {
+  // Decomposed todo list — only expand pending items so completed ones don't bloat prompt tokens.
+  const allTodos = (card.checklist || []).filter(i => Boolean(i?.title));
+  if (allTodos.length > 0) {
+    const pendingTodos = allTodos.filter(i => !i.done).map(i => i.title);
+    const doneCount = allTodos.length - pendingTodos.length;
+    const lines: string[] = ['【待办清单】'];
+    if (doneCount > 0) {
+      lines.push(`（已完成 ${doneCount}/${allTodos.length} 项，以下仅列待办项）`);
+    }
+    if (pendingTodos.length > 0) {
+      lines.push(...pendingTodos.map((t, i) => `${i + 1}. ${t}`));
+    } else {
+      lines.push('全部待办已勾选完成，请重点核验与收尾。');
+    }
     parts.push(budgetSection(
       '待办清单',
-      `【待办清单】\n${todos.map((t, i) => `${i + 1}. ${t}`).join('\n')}`,
+      lines.join('\n'),
       BUDGET.checklist,
       onSpill
     ));
@@ -118,7 +149,7 @@ export function buildTargetGoal(card: {
   }
 
   // L1 task memory read back from the branch (resume / failover continuation).
-  const taskContext = budgetSection('任务记忆', card.task_context || '', BUDGET.taskContext, onSpill);
+  const taskContext = budgetTaskContext(card.task_context || '', BUDGET.taskContext, onSpill);
   if (taskContext) {
     parts.push(`【任务记忆 · 分支 task-context.md 摘要（前情，勿重复已完成项）】\n${taskContext}`);
   }
@@ -147,6 +178,94 @@ export function buildTargetGoal(card: {
   }
 
   return parts.join('\n\n');
+}
+
+export interface CompressTargetGoalResult {
+  goal: string;
+  compressed: boolean;
+  originalChars: number;
+  finalChars: number;
+  reason?: string;
+}
+
+/**
+ * Layer-2 pre-dispatch context compression: only invokes a lightweight summary
+ * model when the assembled prompt exceeds `thresholdChars` (default 7500),
+ * keeping small/cold-start prompts untouched with zero extra LLM overhead.
+ */
+export async function compressTargetGoalIfNeeded(
+  targetGoal: string,
+  opts: {
+    thresholdChars?: number;
+    maxOutputChars?: number;
+    llmFn?: (prompt: string) => Promise<string>;
+  } = {},
+): Promise<CompressTargetGoalResult> {
+  const originalChars = targetGoal.length;
+  const threshold = opts.thresholdChars ?? 7500;
+  const maxOutputChars = opts.maxOutputChars ?? 2800;
+
+  if (threshold <= 0 || originalChars <= threshold) {
+    return {
+      goal: targetGoal,
+      compressed: false,
+      originalChars,
+      finalChars: originalChars,
+      reason: threshold <= 0 ? 'disabled' : 'below_threshold',
+    };
+  }
+
+  const compressionPrompt = [
+    '你是研发任务上下文压缩助手。请将下面较长的 Agent 派发指令压缩成一份高密度交接摘要（严格控制在 2400 字符以内，中文 Markdown）：',
+    '必须原样保留（不可丢失或改写）：',
+    '1. 卡片核心标题、角色指令（【当前角色…】）',
+    '2. Git 分支名、客观验证命令（verify_command）、部署命令（deploy_command）及 commit+push 协议',
+    '3. 所有未完成待办、上一轮验收未通过/驳回原因',
+    '4. 知识库与记忆块中的关键技术约束/接口契约/文件路径',
+    '可大幅合并压缩的内容：冗长背景描述、已完成历史过程、重复性措辞。',
+    '直接输出压缩后的指令正文，不要寒暄或解释。',
+    '',
+    '--- 待压缩上下文 ---',
+    targetGoal.slice(0, 24000),
+  ].join('\n');
+
+  try {
+    let summaryText = '';
+    if (opts.llmFn) {
+      summaryText = await opts.llmFn(compressionPrompt);
+    } else {
+      const { callUnifiedLlm, selectModelForTask } = await import('../llm');
+      const model = selectModelForTask('summary');
+      summaryText = await callUnifiedLlm(model, compressionPrompt, { timeoutMs: 18000 });
+    }
+    const trimmed = String(summaryText || '').trim();
+    if (!trimmed || trimmed.length >= originalChars * 0.85) {
+      return {
+        goal: targetGoal,
+        compressed: false,
+        originalChars,
+        finalChars: originalChars,
+        reason: 'no_meaningful_reduction',
+      };
+    }
+    const finalGoal = trimmed.length > maxOutputChars
+      ? `${trimmed.slice(0, maxOutputChars)}\n[...摘要已收紧至 ${maxOutputChars} 字符]`
+      : trimmed;
+    return {
+      goal: finalGoal,
+      compressed: true,
+      originalChars,
+      finalChars: finalGoal.length,
+    };
+  } catch (e: any) {
+    return {
+      goal: targetGoal,
+      compressed: false,
+      originalChars,
+      finalChars: originalChars,
+      reason: e?.message || 'compression_failed',
+    };
+  }
 }
 
 export function extractSummary(logs: Array<{ sender?: string; message?: string }>): string {
