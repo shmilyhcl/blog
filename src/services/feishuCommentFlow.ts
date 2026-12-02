@@ -17,7 +17,7 @@
  * summary hint on inbound context (never an automatic LLM call — quota
  * discipline; the recheck stays explicit/next-kickoff).
  */
-import { getCard, listBoards, listCards, addCardComment, updateCard, listCardComments } from '../db/sqlite';
+import { getCard, listBoards, listCards, addCardComment, updateCard, listCardComments, addFleetEvent } from '../db/sqlite';
 import type { Card } from '../types';
 
 const FEISHU_API_BASE = 'https://open.feishu.cn/open-apis';
@@ -50,17 +50,67 @@ export function resolveCardByFeishuRef(input: {
 
 export interface IngestFeishuCommentInput {
   card_id?: string;
+  cardId?: string;
   external_ref?: string;
   task_guid?: string;
   author?: string;
   content?: string;
+  /** Default true when card is waiting for clarification; set false to record comment only. */
+  autoWake?: boolean;
+  /** Force wake & dispatch even if card is not in clarify_state === 'waiting'. */
+  forceWake?: boolean;
 }
 
 export interface IngestResult {
   ok: boolean;
   cardId?: string;
   deduped?: boolean;
+  woken?: boolean;
+  wakeReason?: string;
   error?: string;
+}
+
+export interface FeishuWakeDeps {
+  dispatchFn?: (boardId: string, cardId: string) => Promise<{ ok: boolean; error?: string }>;
+  mergeFn?: (boardId: string, cardId: string) => Promise<{ ok: boolean; error?: string }>;
+}
+
+async function defaultDispatchCard(boardId: string, cardId: string): Promise<{ ok: boolean; error?: string }> {
+  const port = process.env.PORT || '3000';
+  const token = process.env.AUTH_TOKEN || '';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/dispatch`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || 'dispatch request failed' };
+  }
+}
+
+async function defaultMergeCard(boardId: string, cardId: string): Promise<{ ok: boolean; error?: string }> {
+  const port = process.env.PORT || '3000';
+  const token = process.env.AUTH_TOKEN || '';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/boards/${encodeURIComponent(boardId)}/cards/${encodeURIComponent(cardId)}/merge-to-main`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || 'merge request failed' };
+  }
 }
 
 /**
@@ -140,4 +190,179 @@ export async function syncFeishuCommentsForBoard(boardId: string, cap = 20): Pro
     } catch { /* best effort per card */ }
   }
   return { pulled };
+}
+
+/**
+ * Channel B+ wake handler: ingest a Feishu comment and, when the card is
+ * waiting for clarification (or `forceWake` is set), automatically clear
+ * `clarify_state` and dispatch the card so the Agent resumes immediately.
+ */
+export async function ingestFeishuCommentAndWake(
+  input: IngestFeishuCommentInput,
+  deps: FeishuWakeDeps = {},
+): Promise<IngestResult> {
+  const normalized: IngestFeishuCommentInput = {
+    ...input,
+    card_id: input.card_id || input.cardId,
+  };
+  const base = ingestFeishuComment(normalized);
+  if (!base.ok || base.deduped || !base.cardId) return base;
+
+  const card = getCard(base.cardId);
+  if (!card) return base;
+
+  const shouldWake = (card.clarify_state === 'waiting' && input.autoWake !== false) || Boolean(input.forceWake);
+  if (!shouldWake) return { ...base, woken: false };
+
+  updateCard(card.id, {
+    clarify_state: 'none',
+    agent_summary: '🟢 已收到飞书回复，正在唤醒 Agent 继续执行…',
+  });
+  addFleetEvent('feishu_wake', `飞书回复唤醒：${card.title}`, String(input.content || '').slice(0, 200), card.id, card.board_id);
+
+  const dispatchFn = deps.dispatchFn || defaultDispatchCard;
+  const dispatched = await dispatchFn(card.board_id, card.id);
+  if (!dispatched.ok) {
+    return {
+      ...base,
+      woken: false,
+      wakeReason: `已写入飞书评论，但自动唤醒派发失败: ${dispatched.error || '未知错误'}`,
+    };
+  }
+  return {
+    ...base,
+    woken: true,
+    wakeReason: card.clarify_state === 'waiting' ? '澄清等待中收到飞书回复，已自动唤醒派发' : '已按飞书指令强制唤醒派发',
+  };
+}
+
+export interface FeishuCardActionResult {
+  ok: boolean;
+  statusCode?: number;
+  challenge?: string;
+  toast?: { type: 'success' | 'info' | 'warning' | 'error'; content: string };
+  cardId?: string;
+  woken?: boolean;
+  error?: string;
+}
+
+/**
+ * Interactive Card callback handler (`POST /api/integrations/feishu/card-action`).
+ * Supports Feishu Open Platform `url_verification`, `card.action.trigger` payloads,
+ * and flat webhook JSON payloads to wake/resume/reject/merge a card from Feishu.
+ */
+export async function handleFeishuCardAction(
+  payload: any,
+  deps: FeishuWakeDeps = {},
+): Promise<FeishuCardActionResult> {
+  if (payload?.type === 'url_verification' && payload?.challenge) {
+    return { ok: true, challenge: String(payload.challenge) };
+  }
+
+  const val = payload?.action?.value && typeof payload.action.value === 'object'
+    ? payload.action.value
+    : (payload || {});
+  const action = String(val.action || payload?.action_type || '').trim();
+  const card = resolveCardByFeishuRef({
+    card_id: String(val.card_id || val.cardId || payload?.card_id || payload?.cardId || '').trim() || undefined,
+    external_ref: val.external_ref,
+    task_guid: val.task_guid,
+  });
+
+  if (!card) {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: '未找到匹配的卡片',
+      toast: { type: 'error', content: '未找到匹配的看板卡片' },
+    };
+  }
+
+  const operator = String(val.author || payload?.operator?.open_id || payload?.user_id || '飞书用户').trim();
+  const dispatchFn = deps.dispatchFn || defaultDispatchCard;
+  const mergeFn = deps.mergeFn || defaultMergeCard;
+
+  if (action === 'wake_clarify' || action === 'resume' || action === 'approve_dispatch') {
+    const extraNote = String(payload?.action?.form_value?.note || val.note || '').trim();
+    addCardComment(
+      card.id,
+      `飞书:${operator}`,
+      extraNote ? `✅ 飞书卡片确认唤醒：${extraNote}` : '✅ 飞书卡片确认唤醒 Agent 继续执行',
+      'feishu',
+    );
+    updateCard(card.id, {
+      clarify_state: 'none',
+      agent_summary: '🟢 飞书审批/确认唤醒，正在派发 Agent…',
+    });
+    addFleetEvent('feishu_wake', `飞书卡片唤醒：${card.title}`, `操作人: ${operator}`, card.id, card.board_id);
+    const dispatched = await dispatchFn(card.board_id, card.id);
+    if (!dispatched.ok) {
+      return {
+        ok: false,
+        statusCode: 500,
+        cardId: card.id,
+        woken: false,
+        error: dispatched.error,
+        toast: { type: 'error', content: `唤醒失败: ${dispatched.error}` },
+      };
+    }
+    return {
+      ok: true,
+      cardId: card.id,
+      woken: true,
+      toast: { type: 'success', content: `已唤醒「${card.title}」的 Agent` },
+    };
+  }
+
+  if (action === 'reject_redispatch') {
+    const reason = String(payload?.action?.form_value?.reason || val.reason || '飞书卡片驳回，请修正后重新交付').trim();
+    addCardComment(card.id, `飞书:${operator}`, `🔴 飞书卡片驳回重派：${reason}`, 'feishu');
+    updateCard(card.id, {
+      status: 'todo',
+      agent_status: 'idle',
+      clarify_state: 'none',
+      agent_summary: `飞书驳回重派：${reason.slice(0, 120)}`,
+      acceptance_results: [
+        ...(Array.isArray(card.acceptance_results) ? card.acceptance_results : []),
+        { criterion: '飞书卡片终审驳回', passed: false, reason },
+      ],
+    });
+    addFleetEvent('feishu_wake', `飞书卡片驳回重派：${card.title}`, reason.slice(0, 200), card.id, card.board_id);
+    const dispatched = await dispatchFn(card.board_id, card.id);
+    return {
+      ok: dispatched.ok,
+      statusCode: dispatched.ok ? 200 : 500,
+      cardId: card.id,
+      woken: dispatched.ok,
+      error: dispatched.error,
+      toast: dispatched.ok
+        ? { type: 'info', content: `已打回并重派「${card.title}」` }
+        : { type: 'error', content: `重派失败: ${dispatched.error}` },
+    };
+  }
+
+  if (action === 'approve_merge') {
+    const merged = await mergeFn(card.board_id, card.id);
+    if (merged.ok) {
+      addCardComment(card.id, `飞书:${operator}`, '🔀 飞书卡片已批准合并回主干', 'feishu');
+      addFleetEvent('feishu_wake', `飞书批准合并：${card.title}`, `操作人: ${operator}`, card.id, card.board_id);
+    }
+    return {
+      ok: merged.ok,
+      statusCode: merged.ok ? 200 : 500,
+      cardId: card.id,
+      error: merged.error,
+      toast: merged.ok
+        ? { type: 'success', content: `「${card.title}」已合并回 main` }
+        : { type: 'error', content: `合并失败: ${merged.error}` },
+    };
+  }
+
+  return {
+    ok: false,
+    statusCode: 400,
+    cardId: card.id,
+    error: `不支持的飞书卡片动作: ${action || '(empty)'}`,
+    toast: { type: 'warning', content: `未知动作: ${action || '空'}` },
+  };
 }

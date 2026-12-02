@@ -328,12 +328,33 @@ router.post('/agent-discovery/install', async (req, res) => {
  */
 router.post('/feishu/comments', async (req, res) => {
   try {
-    const { ingestFeishuComment } = await import('../services/feishuCommentFlow');
-    const result = ingestFeishuComment(req.body || {});
+    const { ingestFeishuCommentAndWake } = await import('../services/feishuCommentFlow');
+    const result = await ingestFeishuCommentAndWake(req.body || {});
     if (!result.ok) return res.status(result.error?.includes('未找到') ? 404 : 400).json(result);
     res.status(201).json(result);
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '飞书评论接收失败' });
+  }
+});
+
+/**
+ * Feishu Interactive Card callback (`card.action.trigger` / url_verification / flat JSON):
+ * directly wakes/resumes, rejects & redispatches, or merges a board card from Feishu.
+ */
+router.post('/feishu/card-action', async (req, res) => {
+  try {
+    const { handleFeishuCardAction } = await import('../services/feishuCommentFlow');
+    const result = await handleFeishuCardAction(req.body || {});
+    if (result.challenge) {
+      return res.json({ challenge: result.challenge });
+    }
+    return res.status(result.statusCode || (result.ok ? 200 : 400)).json(result);
+  } catch (e: any) {
+    res.status(500).json({
+      ok: false,
+      error: e?.message || '飞书卡片回调处理失败',
+      toast: { type: 'error', content: '服务端处理飞书卡片回调失败' },
+    });
   }
 });
 

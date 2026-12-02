@@ -111,3 +111,60 @@ describe('syncFeishuCommentsForBoard (Channel A)', () => {
     process.env.FEISHU_APP_TOKEN = 'test-token';
   });
 });
+
+describe('feishu bidirectional wake & card-action', () => {
+  it('ingestFeishuCommentAndWake clears clarify_state and dispatches waiting card', async () => {
+    const b = sqlite.createBoard({ title: 'FB-Wake', agent_type: 'claude' });
+    const cardId = sqlite.createCard({ board_id: b, title: '支付接口', status: 'todo' });
+    sqlite.updateCard(cardId, { clarify_state: 'waiting' });
+
+    const dispatchFn = vi.fn(async () => ({ ok: true }));
+    const res = await flow.ingestFeishuCommentAndWake(
+      { card_id: cardId, author: '李四', content: '使用沙箱环境 v2 接口' },
+      { dispatchFn },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.woken).toBe(true);
+    expect(dispatchFn).toHaveBeenCalledWith(b, cardId);
+    expect(sqlite.getCard(cardId)?.clarify_state).toBe('none');
+  });
+
+  it('handleFeishuCardAction responds to url_verification challenge', async () => {
+    const res = await flow.handleFeishuCardAction({ type: 'url_verification', challenge: 'abc-123' });
+    expect(res.ok).toBe(true);
+    expect(res.challenge).toBe('abc-123');
+  });
+
+  it('handleFeishuCardAction wakes and rejects cards via card.action.trigger payload', async () => {
+    const b = sqlite.createBoard({ title: 'FB-CardAction', agent_type: 'claude' });
+    const cardId = sqlite.createCard({ board_id: b, title: '登录页', status: 'review' });
+    const dispatchFn = vi.fn(async () => ({ ok: true }));
+
+    const wakeRes = await flow.handleFeishuCardAction(
+      {
+        operator: { open_id: 'ou_123' },
+        action: { value: { action: 'wake_clarify', cardId } },
+      },
+      { dispatchFn },
+    );
+    expect(wakeRes.ok).toBe(true);
+    expect(wakeRes.woken).toBe(true);
+    expect(dispatchFn).toHaveBeenCalledTimes(1);
+
+    const rejectRes = await flow.handleFeishuCardAction(
+      {
+        operator: { open_id: 'ou_123' },
+        action: {
+          value: { action: 'reject_redispatch', cardId },
+          form_value: { reason: '按钮颜色不对' },
+        },
+      },
+      { dispatchFn },
+    );
+    expect(rejectRes.ok).toBe(true);
+    expect(rejectRes.woken).toBe(true);
+    expect(sqlite.getCard(cardId)?.status).toBe('todo');
+    expect(dispatchFn).toHaveBeenCalledTimes(2);
+  });
+});
