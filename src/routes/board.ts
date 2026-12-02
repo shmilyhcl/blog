@@ -10,7 +10,7 @@ import {
   activateSprint, completeSprint, getBoardStats,
   createChecklistItem, listChecklistItems, updateChecklistItem, deleteChecklistItem,
   addCronSchedule, getCronSchedules, deleteCronSchedule, listAcceptanceHistory,
-  getRun, getLogs, updateCardAgent, addCardComment, setSetting,
+  getRun, getLogs, updateCardAgent, addCardComment, getSetting, setSetting,
 } from '../db/sqlite';
 import { buildTargetGoal, compressTargetGoalIfNeeded, extractErrorMessage } from '../services/boardDispatch';
 import { boardDispatchQueue, QueuedDispatchItem } from '../services/boardDispatchQueue';
@@ -1793,6 +1793,34 @@ router.get('/:boardId/memory', (req, res) => {
     const cm = contextMemoryShared;
     const proj = workingDir ? cm.readProjectMemory(workingDir) : { decisions: '', lessons: '', skillsIndex: [] };
     const count = (s: string) => s.split('\n').filter((l: string) => l.trim().startsWith('- ')).length;
+
+    const knowledgeDocs: Array<{ name: string; source: 'ai-knowledge' | 'docs'; preview: string }> = [];
+    if (workingDir) {
+      const kDir = path.join(workingDir, '.ai-knowledge');
+      for (const fname of ['README.md', 'architecture.md', 'workflows.md']) {
+        const fp = path.join(kDir, fname);
+        if (fs.existsSync(fp)) {
+          try {
+            const raw = fs.readFileSync(fp, 'utf8').trim();
+            if (raw) knowledgeDocs.push({ name: `.ai-knowledge/${fname}`, source: 'ai-knowledge', preview: raw.slice(0, 1200) });
+          } catch { /* ignore */ }
+        }
+      }
+      const docsDir = path.join(workingDir, 'docs');
+      if (fs.existsSync(docsDir)) {
+        try {
+          const mdFiles = fs.readdirSync(docsDir).filter(f => f.endsWith('.md')).sort().slice(0, 12);
+          for (const fname of mdFiles) {
+            const fp = path.join(docsDir, fname);
+            try {
+              const raw = fs.readFileSync(fp, 'utf8').trim();
+              if (raw) knowledgeDocs.push({ name: `docs/${fname}`, source: 'docs', preview: raw.slice(0, 600) });
+            } catch { /* ignore */ }
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
     res.json({
       ok: true,
       workingDir,
@@ -1802,9 +1830,75 @@ router.get('/:boardId/memory', (req, res) => {
       decisionsCount: count(proj.decisions),
       lessonsCount: count(proj.lessons),
       skills: proj.skillsIndex,
+      knowledgeDocs,
     });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '读取项目记忆失败' });
+  }
+});
+
+router.post('/:boardId/memory/bootstrap', async (req, res) => {
+  const board = listBoards().find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+  const workingDir = board.working_dir || '';
+  if (!workingDir) {
+    return res.status(400).json({ ok: false, error: '项目未配置工作目录，无法生成本地设计文档与记忆' });
+  }
+  try {
+    const { ensureProjectKnowledgeBase } = await import('../services/projectKnowledgeService');
+    const overview = await ensureProjectKnowledgeBase(board.id, workingDir);
+
+    const cm = contextMemoryShared;
+    const existing = cm.readProjectMemory(workingDir);
+    const seedDecisions: string[] = [];
+    if (!existing.decisions.trim()) {
+      const pkgPath = path.join(workingDir, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+          const deps = Object.keys(pkg.dependencies || {}).slice(0, 10).join(', ');
+          seedDecisions.push(`项目工程基线：${pkg.name || board.title}（依赖：${deps || '无'}），架构与流程归档于 .ai-knowledge/`);
+        } catch { /* ignore */ }
+      }
+      const docsDir = path.join(workingDir, 'docs');
+      if (fs.existsSync(docsDir)) {
+        try {
+          const mdFiles = fs.readdirSync(docsDir).filter(f => f.endsWith('.md')).sort().slice(0, 10);
+          if (mdFiles.length > 0) {
+            seedDecisions.push(`项目设计文档索引（docs/）：${mdFiles.join(', ')}`);
+          }
+        } catch { /* ignore */ }
+      }
+      if (seedDecisions.length === 0) {
+        seedDecisions.push(`项目 ${board.title} 已初始化本地知识库（.ai-knowledge/README.md、architecture.md、workflows.md）`);
+      }
+      cm.appendMemoryLedger(workingDir, 'bootstrap', { decisions: seedDecisions, lessons: [] });
+    }
+
+    res.json({ ok: true, overview, seededDecisions: seedDecisions.length });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '初始化项目设计文档与记忆失败' });
+  }
+});
+
+router.post('/:boardId/memory/entry', (req, res) => {
+  const board = listBoards().find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+  if (!board.working_dir) {
+    return res.status(400).json({ ok: false, error: '项目未配置工作目录' });
+  }
+  const type = req.body?.type === 'decision' ? 'decision' : 'lesson';
+  const text = String(req.body?.text || '').trim();
+  if (!text) return res.status(400).json({ ok: false, error: '内容不能为空' });
+
+  try {
+    contextMemoryShared.appendMemoryLedger(board.working_dir, 'manual', {
+      decisions: type === 'decision' ? [text.slice(0, 500)] : [],
+      lessons: type === 'lesson' ? [text.slice(0, 500)] : [],
+    });
+    res.json({ ok: true });
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '写入失败' });
   }
 });
 
