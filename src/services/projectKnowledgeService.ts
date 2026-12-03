@@ -643,9 +643,24 @@ export async function runDeepProjectAnalysis(
     const text = String(rawOut || '').trim();
     if (!text) return { ok: false, reason: '分析模型返回空内容' };
 
-    const archSplit = text.split('===WORKFLOWS===');
-    const archBody = archSplit[0].replace('===ARCHITECTURE===', '').trim();
-    const workflowsBody = (archSplit[1] || '').trim();
+    const unescapeMarkdown = (s: string) =>
+      s.includes('\n') ? s.trim() : s.replace(/\\n/g, '\n').replace(/\\"/g, '"').trim();
+
+    let archBody = '';
+    let workflowsBody = '';
+    const jsonCandidate = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    if (jsonCandidate.startsWith('{') && jsonCandidate.includes('"architecture"')) {
+      try {
+        const parsed = JSON.parse(jsonCandidate);
+        archBody = unescapeMarkdown(String(parsed.architecture || ''));
+        workflowsBody = unescapeMarkdown(String(parsed.workflows || ''));
+      } catch { /* fall through to marker split */ }
+    }
+    if (!archBody) {
+      const archSplit = text.split('===WORKFLOWS===');
+      archBody = unescapeMarkdown(archSplit[0].replace('===ARCHITECTURE===', ''));
+      workflowsBody = unescapeMarkdown(archSplit[1] || '');
+    }
 
     const nowIso = new Date().toISOString();
     const marker = `<!-- deep-analyzed: ${nowIso} analyst:${analystLabel.replace(/-->/g, '')} -->`;
