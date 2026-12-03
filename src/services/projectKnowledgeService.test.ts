@@ -29,9 +29,9 @@ describe('projectKnowledgeService lifecycle', () => {
       workingDir: workDir,
       llmFn: async () => [
         '===ARCHITECTURE===',
-        '1. 采用 Express + SQLite 分层架构',
+        '1. 采用 Express + SQLite 分层架构，路由层负责参数校验与鉴权，服务层负责业务逻辑与数据库持久化，并统一输出结构化响应。',
         '===WORKFLOWS===',
-        '1. 请求经路由校验后进入 service 层',
+        '1. 请求经路由校验后进入 service 层，执行完成后记录日志并触发验收与归档。',
       ].join('\n'),
     });
 

@@ -545,7 +545,9 @@ function collectCodebaseAnalysisSnapshot(workingDir: string): string {
     sections.push(`源码文件样本 (${srcFiles.length}):\n${srcFiles.slice(0, 60).join('\n')}`);
   }
   const keyCandidates = [
-    'README.md', 'server.ts', 'src/index.ts', 'src/index.tsx', 'src/App.tsx',
+    'README.md', 'pyproject.toml', 'Makefile', 'frontend/package.json',
+    'docs/01-architecture.md', 'docs/06-data-model.md',
+    'server.ts', 'src/index.ts', 'src/index.tsx', 'src/App.tsx',
     'src/db/sqlite.ts', 'src/types.ts',
   ];
   for (const rel of keyCandidates) {
@@ -633,10 +635,19 @@ export async function runDeepProjectAnalysis(
       rawOut = await opts.llmFn(prompt);
     } else {
       const { callUnifiedLlm, selectModelForTask } = await import('../llm');
+      const { Type } = await import('@google/genai');
       const model = selectModelForTask('research');
       analystLabel = `${analystLabel} · ${model}`;
+      const schema = {
+        type: Type.OBJECT,
+        properties: {
+          architecture: { type: Type.STRING },
+          workflows: { type: Type.STRING },
+        },
+        required: ['architecture', 'workflows'],
+      };
       rawOut = await Promise.race([
-        callUnifiedLlm({ prompt, schema: null, model }),
+        callUnifiedLlm({ prompt, schema, model }),
         new Promise<string>((_, reject) => setTimeout(() => reject(new Error('深度分析超时')), opts.timeoutMs ?? 28000)),
       ]);
     }
@@ -649,9 +660,12 @@ export async function runDeepProjectAnalysis(
     let archBody = '';
     let workflowsBody = '';
     const jsonCandidate = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-    if (jsonCandidate.startsWith('{') && jsonCandidate.includes('"architecture"')) {
+    if (jsonCandidate.startsWith('{')) {
       try {
         const parsed = JSON.parse(jsonCandidate);
+        if (parsed.error) {
+          return { ok: false, analyst: analystLabel, reason: String(parsed.error) };
+        }
         archBody = unescapeMarkdown(String(parsed.architecture || ''));
         workflowsBody = unescapeMarkdown(String(parsed.workflows || ''));
       } catch { /* fall through to marker split */ }
@@ -660,6 +674,9 @@ export async function runDeepProjectAnalysis(
       const archSplit = text.split('===WORKFLOWS===');
       archBody = unescapeMarkdown(archSplit[0].replace('===ARCHITECTURE===', ''));
       workflowsBody = unescapeMarkdown(archSplit[1] || '');
+    }
+    if (archBody.length < 60) {
+      return { ok: false, analyst: analystLabel, reason: '深度分析结果过短，已保留原文档' };
     }
 
     const nowIso = new Date().toISOString();
