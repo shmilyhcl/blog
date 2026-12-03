@@ -293,13 +293,28 @@ export async function ensureProjectKnowledgeBase(
   const archPath = path.join(kDir, 'architecture.md');
   const workflowsPath = path.join(kDir, 'workflows.md');
 
+  const isDeepAnalyzed = (fp: string): boolean => {
+    try {
+      return fs.existsSync(fp) && fs.readFileSync(fp, 'utf8').includes('<!-- deep-analyzed:');
+    } catch {
+      return false;
+    }
+  };
+
   writeIfChanged(readmePath, readmeContent);
-  writeIfChanged(archPath, archContent);
-  writeIfChanged(workflowsPath, workflowsContent);
+  if (!isDeepAnalyzed(archPath)) {
+    writeIfChanged(archPath, archContent);
+  }
+  if (!isDeepAnalyzed(workflowsPath)) {
+    writeIfChanged(workflowsPath, workflowsContent);
+  }
+
+  const finalArchContent = fs.existsSync(archPath) ? fs.readFileSync(archPath, 'utf8') : archContent;
+  const finalWorkflowsContent = fs.existsSync(workflowsPath) ? fs.readFileSync(workflowsPath, 'utf8') : workflowsContent;
 
   syncDocToGlobalKnowledgeUi(boardId, board.title, 'README.md', `${board.title} · 项目关键信息总览`, readmeContent, ['project-kb', 'overview']);
-  syncDocToGlobalKnowledgeUi(boardId, board.title, 'architecture.md', `${board.title} · 实现方式与架构规范`, archContent, ['project-kb', 'architecture']);
-  syncDocToGlobalKnowledgeUi(boardId, board.title, 'workflows.md', `${board.title} · 主要业务流程`, workflowsContent, ['project-kb', 'workflows']);
+  syncDocToGlobalKnowledgeUi(boardId, board.title, 'architecture.md', `${board.title} · 实现方式与架构规范`, finalArchContent, ['project-kb', 'architecture']);
+  syncDocToGlobalKnowledgeUi(boardId, board.title, 'workflows.md', `${board.title} · 主要业务流程`, finalWorkflowsContent, ['project-kb', 'workflows']);
 
   // Collect existing task archive dirs
   const taskArchives: TaskArchiveInfo[] = [];
@@ -460,6 +475,25 @@ export async function archiveTaskToProjectKnowledge(
   // Refresh project-level README/architecture/workflows index
   await ensureProjectKnowledgeBase(board.id, workingDir);
 
+  // Incremental maintenance: append concise evolution entry to workflows.md when deep-analyzed
+  try {
+    const workflowsPath = path.join(kDir, 'workflows.md');
+    if (fs.existsSync(workflowsPath)) {
+      const wfText = fs.readFileSync(workflowsPath, 'utf8');
+      if (wfText.includes('<!-- deep-analyzed:') && !wfText.includes(`[${card.id}]`)) {
+        const day = new Date().toISOString().slice(0, 10);
+        const filesNote = changedFiles.length > 0
+          ? `涉及 ${changedFiles.length} 个文件（${changedFiles.slice(0, 4).join(', ')}${changedFiles.length > 4 ? '…' : ''}）`
+          : `分支 ${card.git_branch || 'main'}`;
+        const entry = `- ${day} [${card.id}] **${card.title}**：${filesNote}`;
+        const updated = wfText.includes('## 近期演进记录')
+          ? `${wfText.trimEnd()}\n${entry}\n`
+          : `${wfText.trimEnd()}\n\n## 近期演进记录\n${entry}\n`;
+        fs.writeFileSync(workflowsPath, updated, 'utf8');
+      }
+    }
+  } catch { /* best effort */ }
+
   return {
     cardId: card.id,
     title: card.title,
@@ -488,4 +522,226 @@ export function readProjectKnowledgeSummary(workingDir: string): string {
     }
   }
   return parts.join('\n\n');
+}
+
+export function hasDeepProjectAnalysis(workingDir?: string | null): boolean {
+  if (!workingDir) return false;
+  const archPath = path.join(workingDir, KNOWLEDGE_DIR_NAME, 'architecture.md');
+  try {
+    return fs.existsSync(archPath) && fs.readFileSync(archPath, 'utf8').includes('<!-- deep-analyzed:');
+  } catch {
+    return false;
+  }
+}
+
+function collectCodebaseAnalysisSnapshot(workingDir: string): string {
+  const sections: string[] = [];
+  const { packageJson, topEntries, srcFiles } = scanProjectStructure(workingDir);
+  sections.push(`顶层目录: ${topEntries.join(', ') || '(空)'}`);
+  if (packageJson) {
+    sections.push(`package.json: name=${packageJson.name}, scripts=${Object.keys(packageJson.scripts || {}).join(',')}, deps=${Object.keys(packageJson.dependencies || {}).slice(0, 20).join(',')}`);
+  }
+  if (srcFiles.length > 0) {
+    sections.push(`源码文件样本 (${srcFiles.length}):\n${srcFiles.slice(0, 60).join('\n')}`);
+  }
+  const keyCandidates = [
+    'README.md', 'server.ts', 'src/index.ts', 'src/index.tsx', 'src/App.tsx',
+    'src/db/sqlite.ts', 'src/types.ts',
+  ];
+  for (const rel of keyCandidates) {
+    const fp = path.join(workingDir, rel);
+    if (fs.existsSync(fp)) {
+      try {
+        const snippet = fs.readFileSync(fp, 'utf8').slice(0, 1400).trim();
+        if (snippet) sections.push(`--- ${rel} ---\n${snippet}`);
+      } catch { /* ignore */ }
+    }
+  }
+  const docsDir = path.join(workingDir, 'docs');
+  if (fs.existsSync(docsDir)) {
+    try {
+      const mds = fs.readdirSync(docsDir).filter(f => f.endsWith('.md')).slice(0, 8);
+      if (mds.length > 0) sections.push(`已有 docs/ 文档: ${mds.join(', ')}`);
+    } catch { /* ignore */ }
+  }
+  return sections.join('\n\n').slice(0, 12000);
+}
+
+/**
+ * Lifecycle Stage 1 (First-Change / Deep Analysis):
+ * Picks the best analyst node/model (`architect` role) to analyze an existing
+ * codebase before dispatching changes, generating rich `.knowledge/architecture.md`,
+ * `.knowledge/workflows.md`, and seeding `memory/DECISIONS.md`.
+ */
+export async function runDeepProjectAnalysis(
+  boardId: string,
+  opts: {
+    workingDir?: string | null;
+    force?: boolean;
+    timeoutMs?: number;
+    llmFn?: (prompt: string) => Promise<string>;
+  } = {},
+): Promise<{ ok: boolean; skipped?: boolean; analyst?: string; reason?: string }> {
+  const board = getBoard(boardId);
+  if (!board) return { ok: false, reason: 'board not found' };
+  const workingDir = path.resolve(opts.workingDir || board.working_dir || path.join(process.cwd(), 'agent-projects'));
+
+  if (!fs.existsSync(workingDir)) {
+    return { ok: false, reason: '工作目录不存在' };
+  }
+
+  await ensureProjectKnowledgeBase(boardId, workingDir);
+
+  if (!opts.force && hasDeepProjectAnalysis(workingDir)) {
+    return { ok: true, skipped: true, reason: 'already_analyzed' };
+  }
+
+  let analystLabel = 'architect-llm';
+  try {
+    const { selectBestNodeForCard } = await import('./agentFleetService');
+    const best = selectBestNodeForCard({
+      title: '项目架构与上下文深度分析',
+      description: '分析项目架构、设计模式与基础流程',
+      agent_role: 'architect',
+    } as any);
+    if (best?.node) {
+      analystLabel = `${best.node.name}${best.reason ? ` (${best.reason.slice(0, 40)})` : ''}`;
+    }
+  } catch { /* fallback label */ }
+
+  const snapshot = collectCodebaseAnalysisSnapshot(workingDir);
+  const prompt = [
+    `你是资深软件架构师。请基于下面项目的真实文件结构与代码片段，生成结构化的项目知识文档，方便后续研发 Agent 在不盲猜的情况下直接接手改造。`,
+    `请严格使用如下两个分隔标记输出两部分内容（中文 Markdown）：`,
+    `===ARCHITECTURE===`,
+    `1. 系统架构与技术栈定位`,
+    `2. 核心目录与模块职责`,
+    `3. 关键数据模型 / 接口约定 / 工程约束（如必须遵守的规范或边界）`,
+    `===WORKFLOWS===`,
+    `1. 核心业务链路与端到端数据流`,
+    `2. 本地开发、构建、测试与验证命令`,
+    `3. 常见修改落点与注意事项`,
+    ``,
+    `项目名称: ${board.title}`,
+    `工作目录: ${workingDir}`,
+    snapshot,
+  ].join('\n');
+
+  try {
+    let rawOut = '';
+    if (opts.llmFn) {
+      rawOut = await opts.llmFn(prompt);
+    } else {
+      const { callUnifiedLlm, selectModelForTask } = await import('../llm');
+      const model = selectModelForTask('research');
+      analystLabel = `${analystLabel} · ${model}`;
+      rawOut = await Promise.race([
+        callUnifiedLlm({ prompt, schema: null, model }),
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('深度分析超时')), opts.timeoutMs ?? 28000)),
+      ]);
+    }
+    const text = String(rawOut || '').trim();
+    if (!text) return { ok: false, reason: '分析模型返回空内容' };
+
+    const archSplit = text.split('===WORKFLOWS===');
+    const archBody = archSplit[0].replace('===ARCHITECTURE===', '').trim();
+    const workflowsBody = (archSplit[1] || '').trim();
+
+    const nowIso = new Date().toISOString();
+    const marker = `<!-- deep-analyzed: ${nowIso} analyst:${analystLabel.replace(/-->/g, '')} -->`;
+    const kDir = path.join(workingDir, KNOWLEDGE_DIR_NAME);
+    safeMkdir(kDir);
+
+    const archFull = `${marker}\n# ${board.title} — 架构与实现方案（AI 深度分析）\n\n> 分析执行：\`${analystLabel}\` · 更新于 ${nowIso}\n\n${archBody}\n`;
+    fs.writeFileSync(path.join(kDir, 'architecture.md'), archFull, 'utf8');
+    syncDocToGlobalKnowledgeUi(boardId, board.title, 'architecture.md', `${board.title} · 实现方式与架构规范`, archFull, ['project-kb', 'architecture']);
+
+    if (workflowsBody) {
+      const wfFull = `${marker}\n# ${board.title} — 基础流程与开发规范（AI 深度分析）\n\n> 分析执行：\`${analystLabel}\` · 更新于 ${nowIso}\n\n${workflowsBody}\n`;
+      fs.writeFileSync(path.join(kDir, 'workflows.md'), wfFull, 'utf8');
+      syncDocToGlobalKnowledgeUi(boardId, board.title, 'workflows.md', `${board.title} · 主要业务流程`, wfFull, ['project-kb', 'workflows']);
+    }
+
+    try {
+      const cm = await import('./contextMemory');
+      cm.appendMemoryLedger(workingDir, 'deep-analysis', {
+        decisions: [`[架构基线] 已由 ${analystLabel} 完成首次深度分析，架构与流程文档沉淀于 .knowledge/`],
+        lessons: [],
+      });
+    } catch { /* best effort */ }
+
+    return { ok: true, analyst: analystLabel };
+  } catch (e: any) {
+    return { ok: false, analyst: analystLabel, reason: e?.message || '深度分析失败' };
+  }
+}
+
+/**
+ * Lifecycle Stage 3 (Export):
+ * Packages project memory (L3/L2/SOPs) + `.knowledge/` docs + task archives
+ * into a single portable Markdown handbook for backup or team handoff.
+ */
+export async function buildProjectKnowledgeBundleMarkdown(boardId: string): Promise<{ filename: string; markdown: string }> {
+  const board = getBoard(boardId);
+  if (!board) throw new Error('board not found');
+  const workingDir = board.working_dir || '';
+  const safeSlug = String(board.title || board.id).replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '-').replace(/^-+|-+$/g, '') || board.id;
+
+  const cm = await import('./contextMemory');
+  const userMem = cm.getUserMemory();
+  const projMem = workingDir ? cm.readProjectMemory(workingDir) : { decisions: '', lessons: '', skillsIndex: [] };
+
+  const sections: string[] = [
+    `# ${board.title} — 项目知识与记忆全量导出`,
+    `- **看板 ID**: \`${board.id}\``,
+    `- **工作目录**: \`${workingDir || '(未配置)'}\``,
+    `- **导出时间**: ${new Date().toISOString()}`,
+    '',
+    '---',
+    '## 一、L3 全局记忆（用户铁律与偏好）',
+    userMem || '（暂无）',
+    '',
+    '## 二、L2 决策账本（DECISIONS.md）',
+    projMem.decisions || '（暂无）',
+    '',
+    '## 三、L2 踩坑账本（LESSONS.md）',
+    projMem.lessons || '（暂无）',
+  ];
+
+  if (workingDir) {
+    const kDir = path.join(workingDir, KNOWLEDGE_DIR_NAME);
+    for (const [label, fname] of [
+      ['四、项目总览 (.knowledge/README.md)', 'README.md'],
+      ['五、架构与实现方案 (.knowledge/architecture.md)', 'architecture.md'],
+      ['六、基础流程与演进 (.knowledge/workflows.md)', 'workflows.md'],
+    ]) {
+      const fp = path.join(kDir, fname);
+      if (fs.existsSync(fp)) {
+        try {
+          sections.push('', `## ${label}`, fs.readFileSync(fp, 'utf8').trim());
+        } catch { /* ignore */ }
+      }
+    }
+
+    const tasksDir = path.join(kDir, 'tasks');
+    if (fs.existsSync(tasksDir)) {
+      try {
+        const taskIds = fs.readdirSync(tasksDir).filter(d => fs.statSync(path.join(tasksDir, d)).isDirectory()).slice(0, 30);
+        if (taskIds.length > 0) {
+          sections.push('', '## 七、已完成任务归档摘要');
+          for (const tid of taskIds) {
+            const sumPath = path.join(tasksDir, tid, 'summary.md');
+            if (fs.existsSync(sumPath)) {
+              sections.push('', `### 任务 ${tid}`, fs.readFileSync(sumPath, 'utf8').trim());
+            }
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
+  return {
+    filename: `${safeSlug}-knowledge-export.md`,
+    markdown: sections.join('\n'),
+  };
 }

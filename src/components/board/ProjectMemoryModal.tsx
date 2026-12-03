@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Brain, RefreshCw, Save, Scissors, BookOpen, FileText, Wrench, Sparkles, Plus, ChevronDown, ChevronRight } from 'lucide-react';
+import { X, Brain, RefreshCw, Save, Scissors, BookOpen, FileText, Wrench, Sparkles, Plus, ChevronDown, ChevronRight, Download, Cpu } from 'lucide-react';
 import type { Board } from '../../types';
 import { showToast, confirmDialog } from '../feedback';
 
@@ -32,6 +32,7 @@ export default function ProjectMemoryModal({ board, onClose }: Props) {
   const [savingUser, setSavingUser] = useState(false);
   const [consolidating, setConsolidating] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
+  const [deepAnalyzing, setDeepAnalyzing] = useState(false);
   const [decisionDraft, setDecisionDraft] = useState('');
   const [lessonDraft, setLessonDraft] = useState('');
   const [addingEntry, setAddingEntry] = useState<'decision' | 'lesson' | null>(null);
@@ -113,6 +114,31 @@ export default function ProjectMemoryModal({ board, onClose }: Props) {
     }
   };
 
+  const deepAnalyzeProject = async () => {
+    const ok = await confirmDialog({
+      title: 'AI 深度分析项目上下文',
+      message: '将优先选用「架构师 (architect)」角色节点/模型阅读当前仓库结构、核心源码与已有文档，生成深度架构与业务流程文档（.knowledge/architecture.md 与 workflows.md）。',
+      confirmText: '开始深度分析',
+    });
+    if (!ok) return;
+    setDeepAnalyzing(true);
+    try {
+      const r = await fetch(`/api/boards/${board.id}/memory/deep-analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d.reason || d.error || '深度分析失败');
+      showToast(`✅ 已由 ${d.analyst || '架构分析 Agent'} 完成项目深度分析`, 'success');
+      await load();
+    } catch (e: any) {
+      showToast(`深度分析失败: ${e?.message || e}`, 'error');
+    } finally {
+      setDeepAnalyzing(false);
+    }
+  };
+
   const addLedgerEntry = async (type: 'decision' | 'lesson') => {
     const text = (type === 'decision' ? decisionDraft : lessonDraft).trim();
     if (!text) return;
@@ -152,7 +178,7 @@ export default function ProjectMemoryModal({ board, onClose }: Props) {
               <p className="text-xs text-slate-500 mt-0.5">三层记忆的查看与治理：账本由结算自动提炼追加（去重），整理为手动操作</p>
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
             <button
               type="button"
               onClick={() => void bootstrapDocs()}
@@ -161,8 +187,27 @@ export default function ProjectMemoryModal({ board, onClose }: Props) {
               title="扫描当前工作目录，自动生成/同步 .knowledge（架构、实现方案、基础流程）并初始化决策账本"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>{bootstrapping ? '生成中…' : '生成/同步设计文档'}</span>
+              <span>{bootstrapping ? '同步中…' : '快速同步文档'}</span>
             </button>
+            <button
+              type="button"
+              onClick={() => void deepAnalyzeProject()}
+              disabled={deepAnalyzing}
+              className="text-[11px] px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 font-medium flex items-center gap-1 cursor-pointer"
+              title="调用擅长架构分析的 Agent/模型深度阅读仓库代码，生成高质量架构与流程上下文"
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              <span>{deepAnalyzing ? '分析中…' : 'AI 深度分析'}</span>
+            </button>
+            <a
+              href={`/api/boards/${board.id}/memory/export`}
+              download
+              className="text-[11px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 font-medium flex items-center gap-1 cursor-pointer"
+              title="将三层记忆、.knowledge 设计文档与任务归档导出为完整 Markdown 手册"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>导出 .md</span>
+            </a>
             <button type="button" onClick={() => void load()} className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer" title="刷新">
               <RefreshCw className="w-4 h-4" />
             </button>

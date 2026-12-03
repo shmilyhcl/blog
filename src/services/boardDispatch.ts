@@ -235,8 +235,11 @@ export async function compressTargetGoalIfNeeded(
       summaryText = await opts.llmFn(compressionPrompt);
     } else {
       const { callUnifiedLlm, selectModelForTask } = await import('../llm');
-      const model = selectModelForTask('summary');
-      summaryText = await callUnifiedLlm(model, compressionPrompt, { timeoutMs: 18000 });
+      const model = selectModelForTask('research');
+      summaryText = await Promise.race([
+        callUnifiedLlm({ prompt: compressionPrompt, schema: null, model }),
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('上下文压缩超时')), 18000)),
+      ]);
     }
     const trimmed = String(summaryText || '').trim();
     if (!trimmed || trimmed.length >= originalChars * 0.85) {

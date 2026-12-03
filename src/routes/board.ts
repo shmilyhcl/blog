@@ -623,6 +623,20 @@ async function executeCardDispatch(item: QueuedDispatchItem): Promise<{
   let taskContext: string | null = null;
   const spill: Array<{ label: string; content: string }> = [];
   try {
+    if (workingDir && getSetting('auto_deep_analyze_on_first_change', '1') !== '0') {
+      const { hasDeepProjectAnalysis, runDeepProjectAnalysis } = await import('../services/projectKnowledgeService');
+      if (!hasDeepProjectAnalysis(workingDir)) {
+        const deepRes = await runDeepProjectAnalysis(board.id, { workingDir, timeoutMs: 22000 });
+        if (deepRes.ok && !deepRes.skipped) {
+          addCardComment(
+            card.id,
+            '开发助手',
+            `🔍 首次变更前已由 ${deepRes.analyst || '架构分析 Agent'} 完成项目上下文深度分析，并写入 .knowledge/`,
+            'system'
+          );
+        }
+      }
+    }
     const cm = await import('../services/contextMemory');
     const proj = cm.readProjectMemory(workingDir);
     const { readProjectKnowledgeSummary } = await import('../services/projectKnowledgeService');
@@ -1878,6 +1892,37 @@ router.post('/:boardId/memory/bootstrap', async (req, res) => {
     res.json({ ok: true, overview, seededDecisions: seedDecisions.length });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e?.message || '初始化项目设计文档与记忆失败' });
+  }
+});
+
+router.post('/:boardId/memory/deep-analyze', async (req, res) => {
+  const board = listBoards().find(b => b.id === req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'board not found' });
+  const workingDir = board.working_dir || '';
+  if (!workingDir) {
+    return res.status(400).json({ ok: false, error: '项目未配置工作目录，无法执行深度分析' });
+  }
+  try {
+    const { runDeepProjectAnalysis } = await import('../services/projectKnowledgeService');
+    const result = await runDeepProjectAnalysis(board.id, {
+      workingDir,
+      force: req.body?.force !== false,
+    });
+    res.status(result.ok ? 200 : 500).json(result);
+  } catch (e: any) {
+    res.status(500).json({ ok: false, error: e?.message || '深度分析失败' });
+  }
+});
+
+router.get('/:boardId/memory/export', async (req, res) => {
+  try {
+    const { buildProjectKnowledgeBundleMarkdown } = await import('../services/projectKnowledgeService');
+    const { filename, markdown } = await buildProjectKnowledgeBundleMarkdown(req.params.boardId);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    res.send(markdown);
+  } catch (e: any) {
+    res.status(e?.message === 'board not found' ? 404 : 500).json({ ok: false, error: e?.message || '导出失败' });
   }
 });
 
