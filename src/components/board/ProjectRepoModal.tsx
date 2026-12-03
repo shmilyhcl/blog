@@ -156,6 +156,7 @@ export default function ProjectRepoModal({ board, isOpen, onClose, onUpdateBoard
   // Doc viewing
   const [selectedDoc, setSelectedDoc] = useState<ProjectDocument | null>(null);
   const [docContent, setDocContent] = useState<string | null>(null);
+  const [docRawMode, setDocRawMode] = useState(false);
   const [docLoading, setDocLoading] = useState(false);
 
   // Git Diff
@@ -710,7 +711,7 @@ export default function ProjectRepoModal({ board, isOpen, onClose, onUpdateBoard
               </div>
 
               {/* Right Doc Viewer */}
-              <div className="flex-1 p-6 overflow-y-auto bg-white">
+              <div className="flex-1 flex flex-col min-w-0 bg-white overflow-hidden">
                 {selectedDoc ? (
                   docLoading ? (
                     <div className="flex items-center justify-center py-12 gap-2 text-slate-400 text-xs">
@@ -718,11 +719,40 @@ export default function ProjectRepoModal({ board, isOpen, onClose, onUpdateBoard
                       <span>渲染文档中…</span>
                     </div>
                   ) : (
-                    <div className="prose prose-slate max-w-none text-sm leading-relaxed">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {docContent || '*（空文档）*'}
-                      </ReactMarkdown>
-                    </div>
+                    <>
+                      <div className="px-6 py-2.5 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2 shrink-0">
+                        <span className="font-mono text-[11px] text-slate-500 truncate">{selectedDoc.path}</span>
+                        <div className="flex items-center gap-1 bg-slate-200/70 p-0.5 rounded-md text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setDocRawMode(false)}
+                            className={`px-2 py-0.5 rounded cursor-pointer ${!docRawMode ? 'bg-white text-indigo-700 font-medium shadow-2xs' : 'text-slate-600 hover:text-slate-900'}`}
+                          >
+                            Markdown 渲染
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDocRawMode(true)}
+                            className={`px-2 py-0.5 rounded cursor-pointer ${docRawMode ? 'bg-white text-indigo-700 font-medium shadow-2xs' : 'text-slate-600 hover:text-slate-900'}`}
+                          >
+                            原文源码
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex-1 p-6 overflow-y-auto">
+                        {docRawMode ? (
+                          <pre className="text-xs font-mono bg-slate-900 text-slate-100 rounded-lg p-4 overflow-x-auto whitespace-pre-wrap leading-relaxed">
+                            {docContent || '（空文档）'}
+                          </pre>
+                        ) : (
+                          <div className="prose max-w-none text-sm">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                              {docContent || '*（空文档）*'}
+                            </ReactMarkdown>
+                          </div>
+                        )}
+                      </div>
+                    </>
                   )
                 ) : (
                   <div className="flex-1 flex flex-col items-center justify-center py-20 text-slate-400 text-xs">

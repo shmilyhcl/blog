@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { X, Brain, RefreshCw, Save, Scissors, BookOpen, FileText, Wrench, Sparkles, Plus, ChevronDown, ChevronRight, Download, Cpu } from 'lucide-react';
 import type { Board } from '../../types';
 import { showToast, confirmDialog } from '../feedback';
@@ -350,9 +352,11 @@ export default function ProjectMemoryModal({ board, onClose }: Props) {
                             </span>
                           </button>
                           {expanded && (
-                            <pre className="px-3 py-2 text-[10px] font-mono bg-slate-900 text-slate-200 max-h-52 overflow-auto whitespace-pre-wrap border-t border-slate-200">
-                              {doc.preview}
-                            </pre>
+                            <div className="px-4 py-3 text-xs bg-white max-h-64 overflow-auto border-t border-slate-200 prose max-w-none">
+                              <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                                {doc.preview}
+                              </ReactMarkdown>
+                            </div>
                           )}
                         </div>
                       );
