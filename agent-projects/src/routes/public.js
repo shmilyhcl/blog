@@ -108,7 +108,7 @@ function createPublicRoutes(db) {
     res.json({ ok: true, categories });
   });
 
-  // ─── Like a Post (rate limited) ──────────────────────────────────────────
+  // ─── Like a Post (rate limited, transactional) ────────────────────────────
   router.post('/posts/:id/like', rateLimitAction('like'), (req, res) => {
     const postId = parseInt(req.params.id);
     const post = db.prepare("SELECT id FROM posts WHERE id = ? AND status = 'published'").get(postId);
@@ -119,23 +119,31 @@ function createPublicRoutes(db) {
     const fingerprint = req.headers['x-fingerprint'] || req.headers['user-agent'] || 'unknown';
     const ip = req.ip || req.connection?.remoteAddress || '127.0.0.1';
 
-    try {
-      // Record the like
-      db.prepare('INSERT INTO likes (post_id, fingerprint, ip) VALUES (?, ?, ?)').run(postId, fingerprint, ip);
-      // Increment like count
-      db.prepare('UPDATE posts SET likes = likes + 1 WHERE id = ?').run(postId);
+    // Use transaction for atomicity: INSERT like + UPDATE count must be all-or-nothing
+    const likeTransaction = db.transaction((pId, fp, ipAddr) => {
+      try {
+        db.prepare('INSERT INTO likes (post_id, fingerprint, ip) VALUES (?, ?, ?)').run(pId, fp, ipAddr);
+        db.prepare('UPDATE posts SET likes = likes + 1 WHERE id = ?').run(pId);
+        return { ok: true, isDuplicate: false };
+      } catch (e) {
+        if (e.message.includes('UNIQUE')) {
+          // Same fingerprint already liked — return current count without incrementing
+          return { ok: true, isDuplicate: true };
+        }
+        throw e;
+      }
+    });
 
+    try {
+      const result = likeTransaction(postId, fingerprint, ip);
       const updated = db.prepare('SELECT likes FROM posts WHERE id = ?').get(postId);
+
+      if (result.isDuplicate) {
+        return res.json({ ok: true, likes: updated.likes, duplicate: true });
+      }
       res.json({ ok: true, likes: updated.likes });
     } catch (e) {
-      // Duplicate or other error
-      if (e.message.includes('UNIQUE')) {
-        // Still count it, just don't duplicate the record
-        db.prepare('UPDATE posts SET likes = likes + 1 WHERE id = ?').run(postId);
-        const updated = db.prepare('SELECT likes FROM posts WHERE id = ?').get(postId);
-        return res.json({ ok: true, likes: updated.likes });
-      }
-      res.status(400).json({ ok: false, error: e.message });
+      res.status(500).json({ ok: false, error: e.message });
     }
   });
 
@@ -156,14 +164,17 @@ function createPublicRoutes(db) {
     const ip = req.ip || req.connection?.remoteAddress || '127.0.0.1';
 
     try {
-      const result = db.prepare(`
-        INSERT INTO comments (post_id, fingerprint, ip, author_name, content)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(postId, fingerprint, ip, author_name || '匿名', content.trim());
+      const insertComment = db.transaction((pId, fp, ipAddr, author, body) => {
+        return db.prepare(`
+          INSERT INTO comments (post_id, fingerprint, ip, author_name, content)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(pId, fp, ipAddr, author, body);
+      });
 
+      const result = insertComment(postId, fingerprint, ip, author_name || '匿名', content.trim());
       res.json({ ok: true, comment_id: result.lastInsertRowid });
     } catch (e) {
-      res.status(400).json({ ok: false, error: e.message });
+      res.status(500).json({ ok: false, error: e.message });
     }
   });
 
