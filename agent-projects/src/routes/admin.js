@@ -28,12 +28,17 @@ function createAdminRoutes(db) {
 
     const token = generateToken({ id: user.id, username: user.username, role: 'admin' });
 
-    // Also store session for cookie-based page auth (delete any prior session for this token first)
+    // Use transaction for atomicity: delete old session + insert new session
+    const sessionTransaction = db.transaction((tk, uname) => {
+      db.prepare('DELETE FROM admin_sessions WHERE token = ?').run(tk);
+      db.prepare('INSERT INTO admin_sessions (token, username) VALUES (?, ?)').run(tk, uname);
+    });
+
     try {
-      db.prepare('DELETE FROM admin_sessions WHERE token = ?').run(token);
-      db.prepare('INSERT INTO admin_sessions (token, username) VALUES (?, ?)').run(token, username);
+      sessionTransaction(token, username);
     } catch (e) {
-      // Session insert may fail on unique constraint; ignore
+      // Session insert may fail on unique constraint; non-critical, continue
+      console.warn('[auth] Session storage warning:', e.message);
     }
 
     // Set cookie for page-based auth

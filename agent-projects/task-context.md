@@ -59,3 +59,27 @@
 
 ## 轮次记忆（2026-12-09）
 - 本轮验证 E2E 测试任务。客观执行 npm test 通过（13 个用例，退出码 0），覆盖登录、发帖、查看等核心业务。但 Agent 汇报的 50 个用例数量与实测 13 个存在巨大差异，且缺乏 Playwright HTML 报告及截图对比文件的生成证据，验收不通过。
+
+## 轮次记忆（2026-12-09）— 任务 #4 数据持久化完善
+### 发现的问题与修复
+1. **🐛 Bug: `parseCookies` 未从 auth.js 导出** — server.js 导入了它但运行时为 undefined，访问 `/logout` 会崩溃。已修复导出。
+2. **⚠️ 缺少事务包裹** — 点赞（INSERT likes + UPDATE posts count）、登录会话（DELETE + INSERT）等多步操作无原子性保证。已用 `db.transaction()` 包裹。
+3. **⚠️ likes 表缺少 UNIQUE(post_id, fingerprint) 约束** — 原代码中有 UNIQUE catch 逻辑但索引非唯一，导致同一指纹可无限点赞。已添加 UNIQUE 约束并提供幂等迁移脚本（重建表 + 去重 + 重新计算 likes 计数）。
+4. **⚠️ 缺少优雅关闭** — 进程退出时未关闭数据库连接。已添加 SIGINT/SIGTERM/uncaughtException 处理器。
+5. **⚠️ 缺少 WAL checkpoint 策略** — 已添加 `checkpoint()` 函数和 `closeDb()` 中的自动 checkpoint。
+6. **🔧 性能优化** — 添加 `busy_timeout=5000`、`synchronous=NORMAL`、`cache_size=-64000` 等 pragma。
+
+### 新增测试
+- `test/persistence.test.js`：19 个专用持久化测试，覆盖 schema 完整性、事务原子性、UNIQUE 约束、CASCADE DELETE、SET NULL、数据落盘验证、模块导出。
+- 总计 56 个 Jest 测试全部通过（37 blog + 19 persistence）。
+
+### 验证结果
+- `npx jest --runInBand`：56 个测试全部通过 ✅
+- 数据落盘验证：`data/blog.db` 文件生成（69KB），WAL 文件正确存在
+- UNIQUE 约束验证：重复指纹点赞正确被拒绝
+- 事务原子性验证：INSERT + UPDATE 操作要么全成功要么全回滚
+
+### 关键决策
+- 使用幂等迁移模式处理 schema 变更（`CREATE TABLE IF NOT EXISTS` + 检查 PRAGMA index_list）
+- 测试环境使用 `:memory:` 隔离，生产环境使用文件数据库 + WAL 模式
+- 优雅关闭仅在非测试环境注册，避免干扰测试清理

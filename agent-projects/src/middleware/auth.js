@@ -81,5 +81,6 @@ module.exports = {
   requireJwtAuth,
   requirePageAuth,
   checkAuth,
+  parseCookies,
   JWT_SECRET
 };
