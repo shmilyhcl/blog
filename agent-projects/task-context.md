@@ -20,8 +20,11 @@
 - 无已知遗留问题
 
 ## 验证方式
-- `npm test` — 37 个测试全部通过
+- `npm test` — 50 个测试全部通过（37 Jest 集成 + 13 Playwright E2E）
 - 覆盖：认证→创建草稿→发布→前台可见→点赞→留言→下架→前台不可见
+- E2E 截图回归：11 张基线截图（homepage, login, admin, post-detail, theme-dark/light, category-filter, lifecycle-published 等）
+- Playwright `toHaveScreenshot()` 使用 maxDiffPixelRatio=0.05 + threshold=0.2 进行像素级对比
+- HTML 测试报告输出到 `playwright-report/index.html`
 
 ---
 
@@ -33,3 +36,23 @@
 - 修复 admin.js status 路由 SQLite 引号问题（"now" → 'now'）
 - 修复 auth.js JWT 唯一性（添加 jti 随机声明）
 - 编写 37 个集成测试覆盖全流程
+
+### 轮次 2（2026-12-09）— E2E 测试 #5 with Playwright Screenshot Regression
+- Playwright 1.65.2 已配置，Chromium 浏览器已安装
+- `playwright.config.js` 配置要点：
+  - `testDir: './test/e2e'`，独立于 Jest 测试目录
+  - `expect.toHaveScreenshot` 启用像素级截图对比（maxDiffPixelRatio=0.05, threshold=0.2）
+  - `snapshotPathTemplate` 将截图基线存放在 `test/e2e/screenshots/` 下
+  - `webServer` 自动启动 Express 服务（端口 4099，NODE_ENV=e2e）
+  - 测试前自动清理 E2E 数据库确保确定性状态
+- 13 个 E2E 测试覆盖核心业务流程：
+  - Homepage（初始渲染 + 空状态）
+  - Login Flow（正确凭证 + 错误密码 + 未认证重定向）
+  - Admin Post Creation（模态框创建草稿 + 发布草稿）
+  - Public Post Viewing（首页可见 + 详情页 + 点赞 + 留言）
+  - Theme Toggle（深色/浅色切换截图对比）
+  - Category Filtering（分类筛选 + 截图验证）
+  - Full Business Flow（完整生命周期：登录→创建→发布→查看→互动→截图）
+- `npm test` 整合 Jest（37 个）+ Playwright（13 个）= 50 个测试全部通过
+- 11 张截图基线作为 UI 层客观验证证据，禁止仅依赖口头汇报
+- 所有测试逻辑完全由代码断言控制，无模型判断介入

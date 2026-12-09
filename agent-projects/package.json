@@ -7,7 +7,9 @@
     "start": "node src/server.js",
     "dev": "node src/server.js",
     "seed": "node src/db/seed.js",
-    "test": "jest --runInBand --detectOpenHandles"
+    "test": "jest --runInBand --detectOpenHandles && npx playwright test",
+    "test:unit": "jest --runInBand --detectOpenHandles",
+    "test:e2e": "npx playwright test"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -18,8 +20,15 @@
     "sql.js": "^1.10.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "jest": "^29.7.0",
     "supertest": "^6.3.3"
+  },
+  "jest": {
+    "testPathIgnorePatterns": [
+      "/node_modules/",
+      "/test/e2e/"
+    ]
   },
   "engines": {
     "node": ">=18.0.0"
