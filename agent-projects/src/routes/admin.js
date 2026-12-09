@@ -228,6 +228,31 @@ function createAdminRoutes(db) {
     });
   });
 
+  // ─── Database Health & Backup (admin only) ─────────────────────────────────
+  const { healthCheck, backup, getStats } = require('../db/init');
+
+  router.get('/health', requireJwtAuth, (req, res) => {
+    const result = healthCheck();
+    const statusCode = result.ok ? 200 : 503;
+    res.status(statusCode).json(result);
+  });
+
+  router.get('/db/stats', requireJwtAuth, (req, res) => {
+    const stats = getStats();
+    if (!stats) {
+      return res.status(503).json({ ok: false, error: 'Database not available' });
+    }
+    res.json({ ok: true, stats });
+  });
+
+  router.post('/db/backup', requireJwtAuth, (req, res) => {
+    const result = backup();
+    if (!result.ok) {
+      return res.status(500).json({ ok: false, error: result.error });
+    }
+    res.json({ ok: true, backup: result });
+  });
+
   return router;
 }
 

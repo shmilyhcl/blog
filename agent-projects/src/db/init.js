@@ -1,24 +1,25 @@
 const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
+const { resolveConfig, ensureDirectories, getPragmaStatements } = require('./config');
 
-const DATA_DIR = path.join(__dirname, '..', '..', 'data');
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+// Resolve configuration (supports env var overrides)
+const config = resolveConfig();
+ensureDirectories(config);
 
-// Use memory DB for testing, file-based for production
-const DB_PATH = process.env.NODE_ENV === 'test' ? ':memory:' : path.join(DATA_DIR, 'blog.db');
+const DB_PATH = config.dbPath;
 
 let db;
+let healthCheckInterval = null;
 
 function getDb() {
   if (!db) {
     db = new Database(DB_PATH);
-    // Performance & safety pragmas
-    db.pragma('journal_mode = WAL');
-    db.pragma('foreign_keys = ON');
-    db.pragma('busy_timeout = 5000');   // Wait up to 5s if DB is locked
-    db.pragma('synchronous = NORMAL');  // Balanced safety/performance for WAL mode
-    db.pragma('cache_size = -64000');   // 64MB cache (negative = KB)
+    // Apply pragmas from configuration
+    const pragmas = getPragmaStatements(config);
+    for (const pragma of pragmas) {
+      db.pragma(pragma);
+    }
     initializeSchema(db);
   }
   return db;
@@ -172,7 +173,7 @@ function seedDefaultAdmin(database) {
  * Call this periodically or before shutdown to prevent WAL file growth.
  */
 function checkpoint() {
-  if (db && DB_PATH !== ':memory:') {
+  if (db && !config.isMemory) {
     try {
       db.pragma('wal_checkpoint(TRUNCATE)');
     } catch (e) {
@@ -183,10 +184,216 @@ function checkpoint() {
 }
 
 /**
+ * Health check: verify the database connection is operational.
+ * Checks: connection alive, schema tables exist, can execute read/write.
+ *
+ * @returns {{ ok: boolean, details: object }} Health status
+ */
+function healthCheck() {
+  const details = {
+    timestamp: new Date().toISOString(),
+    dbPath: DB_PATH,
+    isMemory: config.isMemory,
+    connection: false,
+    schema: false,
+    readWrite: false,
+    errors: [],
+  };
+
+  try {
+    if (!db) {
+      details.errors.push('Database connection is null');
+      return { ok: false, details };
+    }
+
+    // Check 1: Connection alive — execute a simple query
+    db.prepare('SELECT 1').get();
+    details.connection = true;
+
+    // Check 2: Schema integrity — verify core tables exist
+    const requiredTables = ['users', 'posts', 'categories', 'likes', 'comments', 'admin_sessions'];
+    const existingTables = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table'"
+    ).all().map(r => r.name);
+
+    const missingTables = requiredTables.filter(t => !existingTables.includes(t));
+    if (missingTables.length > 0) {
+      details.errors.push(`Missing tables: ${missingTables.join(', ')}`);
+    } else {
+      details.schema = true;
+    }
+
+    // Check 3: Read/write capability — write a test value and read it back
+    // Use a transaction to ensure atomicity
+    const healthTestTable = '_health_check';
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ${healthTestTable} (key TEXT PRIMARY KEY, value TEXT);
+      `);
+      db.transaction(() => {
+        db.prepare(`INSERT OR REPLACE INTO ${healthTestTable} (key, value) VALUES ('last_check', ?)`)
+          .run(new Date().toISOString());
+        const row = db.prepare(`SELECT value FROM ${healthTestTable} WHERE key = 'last_check'`).get();
+        if (!row || !row.value) {
+          throw new Error('Health check read-back failed');
+        }
+      })();
+      details.readWrite = true;
+      // Clean up: drop the health check table
+      db.exec(`DROP TABLE IF EXISTS ${healthTestTable}`);
+    } catch (rwErr) {
+      details.errors.push(`Read/write check failed: ${rwErr.message}`);
+      db.exec(`DROP TABLE IF EXISTS ${healthTestTable}`);
+    }
+
+    // Check 4: Integrity check (lightweight)
+    try {
+      const integrityResult = db.prepare('PRAGMA quick_check(10)').all();
+      const isOk = integrityResult.length === 1 && integrityResult[0].quick_check === 'ok';
+      if (!isOk) {
+        details.errors.push('Integrity check failed');
+      }
+    } catch (integrityErr) {
+      details.errors.push(`Integrity check error: ${integrityErr.message}`);
+    }
+
+  } catch (e) {
+    details.errors.push(`General health check error: ${e.message}`);
+  }
+
+  const ok = details.connection && details.schema && details.readWrite && details.errors.length === 0;
+  return { ok, details };
+}
+
+/**
+ * Start periodic health checks.
+ * @param {number} [intervalMs] — Check interval (defaults to config value)
+ * @param {function} [onUnhealthy] — Callback when health check fails
+ * @returns {function} Stop function to cancel the interval
+ */
+function startHealthChecks(intervalMs, onUnhealthy) {
+  const interval = intervalMs || config.healthCheckIntervalMs;
+
+  if (healthCheckInterval) {
+    clearInterval(healthCheckInterval);
+  }
+
+  healthCheckInterval = setInterval(() => {
+    const result = healthCheck();
+    if (!result.ok && onUnhealthy) {
+      onUnhealthy(result);
+    }
+  }, interval);
+
+  return () => {
+    if (healthCheckInterval) {
+      clearInterval(healthCheckInterval);
+      healthCheckInterval = null;
+    }
+  };
+}
+
+/**
+ * Create a backup of the database using SQLite's VACUUM INTO.
+ * This is an online backup — it doesn't block normal read/write operations.
+ *
+ * @param {string} [backupPath] — Destination path (defaults to timestamped file in backup dir)
+ * @returns {{ ok: boolean, path: string, size: number, error?: string }}
+ */
+function backup(backupPath) {
+  if (config.isMemory) {
+    return { ok: false, path: '', size: 0, error: 'Cannot backup in-memory database' };
+  }
+
+  if (!db) {
+    return { ok: false, path: '', size: 0, error: 'Database connection is not open' };
+  }
+
+  // Generate backup path if not provided
+  const destPath = backupPath || (() => {
+    const backupDir = config.backupDir;
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    return path.join(backupDir, `blog-${timestamp}.db`);
+  })();
+
+  try {
+    // Ensure backup directory exists
+    const destDir = path.dirname(destPath);
+    if (!fs.existsSync(destDir)) {
+      fs.mkdirSync(destDir, { recursive: true });
+    }
+
+    // Use VACUUM INTO for online backup (non-blocking)
+    db.exec(`VACUUM INTO '${destPath.replace(/'/g, "''")}'`);
+
+    const stats = fs.statSync(destPath);
+    return {
+      ok: true,
+      path: destPath,
+      size: stats.size,
+      timestamp: new Date().toISOString(),
+    };
+  } catch (e) {
+    // Clean up partial backup file
+    try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch {}
+    return { ok: false, path: destPath, size: 0, error: e.message };
+  }
+}
+
+/**
+ * Get database statistics (file sizes, record counts, etc.)
+ * @returns {object} Database statistics
+ */
+function getStats() {
+  if (!db) return null;
+
+  const stats = {
+    dbPath: DB_PATH,
+    isMemory: config.isMemory,
+  };
+
+  if (!config.isMemory) {
+    try {
+      const dbStats = fs.statSync(DB_PATH);
+      stats.fileSize = dbStats.size;
+
+      // WAL file size
+      const walPath = DB_PATH + '-wal';
+      if (fs.existsSync(walPath)) {
+        stats.walSize = fs.statSync(walPath).size;
+      }
+    } catch {}
+  }
+
+  // Record counts
+  try {
+    stats.tables = {
+      users: db.prepare('SELECT COUNT(*) as c FROM users').get().c,
+      posts: db.prepare('SELECT COUNT(*) as c FROM posts').get().c,
+      categories: db.prepare('SELECT COUNT(*) as c FROM categories').get().c,
+      likes: db.prepare('SELECT COUNT(*) as c FROM likes').get().c,
+      comments: db.prepare('SELECT COUNT(*) as c FROM comments').get().c,
+      admin_sessions: db.prepare('SELECT COUNT(*) as c FROM admin_sessions').get().c,
+    };
+  } catch {}
+
+  return stats;
+}
+
+/**
  * Gracefully close the database connection.
- * Performs a final WAL checkpoint before closing.
+ * Stops health checks, performs a final WAL checkpoint, then closes.
  */
 function closeDb() {
+  // Stop periodic health checks
+  if (healthCheckInterval) {
+    clearInterval(healthCheckInterval);
+    healthCheckInterval = null;
+  }
+
   if (db) {
     checkpoint();
     db.close();
@@ -224,5 +431,10 @@ module.exports = {
   closeDb,
   resetDb,
   checkpoint,
-  DB_PATH
+  healthCheck,
+  startHealthChecks,
+  backup,
+  getStats,
+  DB_PATH,
+  config,
 };

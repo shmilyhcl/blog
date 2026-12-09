@@ -20,9 +20,10 @@
 - 无已知遗留问题
 
 ## 验证方式
-- `npm test` — 56 个测试全部通过（37 Jest 集成 + 19 持久化专用）
+- `npm test` — 78 个测试全部通过（37 Jest 集成 + 19 持久化 + 22 配置/健康检查）
 - 覆盖：认证→创建草稿→发布→前台可见→点赞→留言→下架→前台不可见
 - 持久化覆盖：schema 完整性、事务原子性、UNIQUE 约束、CASCADE DELETE、SET NULL、数据落盘
+- 配置层覆盖：环境变量覆盖、pragma 配置、健康检查、备份工具、API 端点
 
 ---
 
@@ -79,9 +80,13 @@
 - 测试环境使用 `:memory:` 隔离，生产环境使用文件数据库 + WAL 模式
 - 优雅关闭仅在非测试环境注册，避免干扰测试清理
 
-### 轮次 4（2026-12-09）— 任务 #4 续：数据库配置层与连接健康检查
-- 提取 DB 配置到独立 `src/db/config.js` 模块
-- 添加数据库连接健康检查（`healthCheck()`）
-- 添加数据库备份工具函数
-- 环境可配：DB_PATH、BUSY_TIMEOUT、CACHE_SIZE 等均可通过环境变量覆盖
-- 新增 `test/db-config.test.js` 覆盖配置层和健康检查
+### 轮次 4（2026-12-09）— 任务 #4 续：数据库配置层与连接健康管理
+- 新增 `src/db/config.js`：独立配置模块，支持环境变量覆盖（DB_PATH, DB_BUSY_TIMEOUT, DB_CACHE_SIZE, DB_WAL_ENABLED, DB_FOREIGN_KEYS, DB_SYNCHRONOUS 等）
+- 重构 `src/db/init.js`：使用配置模块驱动 pragma 设置，不再硬编码
+- 新增 `healthCheck()`：检查连接存活、schema 完整性、读写能力、PRAGMA quick_check
+- 新增 `startHealthChecks()`：定期健康检查 + onUnhealthy 回调
+- 新增 `backup()`：使用 SQLite VACUUM INTO 实现在线备份（不阻塞读写）
+- 新增 `getStats()`：获取数据库文件/表记录统计信息
+- 新增管理 API 端点：`GET /api/health`、`GET /api/db/stats`、`POST /api/db/backup`
+- 新增 `test/db-config.test.js`：22 个测试覆盖配置解析、pragma 应用、健康检查、备份、API 端点
+- 总计 78 个 Jest 测试全部通过（37 blog + 19 persistence + 22 db-config）
